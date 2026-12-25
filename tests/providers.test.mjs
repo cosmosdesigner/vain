@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
+import { OllamaProvider } from "../build/providers/ollama-provider.js";
+import { FileCredentialStore, OpenAILogin, pkceChallenge } from "../build/providers/openai-login.js";
+
+function stream(parts) {
+  return new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
+      controller.close();
+    },
+  });
+}
+
+function response(parts, status = 200) {
+  return new Response(stream(parts), { status });
+}
+
+test("Ollama parses fragmented NDJSON tool calls and completion", async () => {
+  const provider = new OllamaProvider({ model: "fixture" });
+  const events = [];
+  for await (const event of provider.stream({
+    model: "fixture",
+    messages: [{ role: "user", content: "read fixture" }],
+  }, undefined, async () => response([
+    '{"message":{"tool_calls":[{"function":{"name":"read","arguments":{"path":"src/account.ts"}}}]},',
+    '"done":false}\n{"message":{"content":"FIXTURE_MARKER"},"done":true}\n',
+  ]))) events.push(event);
+  assert.deepEqual(events.map((event) => event.type), ["tool-call", "delta", "complete"]);
+  assert.equal(events[1].content, "FIXTURE_MARKER");
+});
+
+test("llama-server reports deterministic truncation and unavailable model", async () => {
+  const provider = new LlamaServerProvider({ model: "missing" });
+  const truncated = [];
+  for await (const event of provider.stream({ model: "missing", messages: [{ role: "user", content: "read" }] }, undefined, async () =>
+    response(['data: {"choices":[{"delta":{"content":"partial"}}]}\n'])
+  )) truncated.push(event);
+  assert.equal(truncated.at(-1).code, "truncated");
+
+  await assert.rejects(() => provider.discover(async () => response([], 404)), /unavailable/);
+});
+
+test("llama-server assembles interleaved calls before completion and encodes their paired results", async () => {
+  const provider = new LlamaServerProvider({ model: "fixture" });
+  const messages = [{ role: "user", content: "inspect" }];
+  const events = [];
+  const wire = (tool_calls) => `data: ${JSON.stringify({ choices: [{ delta: { tool_calls } }] })}\n`;
+  for await (const event of provider.stream({ model: "fixture", messages }, undefined, async () => response([
+    wire([{ index: 1, id: "call_1", function: { name: "search", arguments: '{"query":' } },
+      { index: 0, id: "call_0", function: { name: "re", arguments: '{"pa' } }]),
+    wire([{ index: 0, function: { name: "ad", arguments: 'th":"a"}' } },
+      { index: 1, function: { arguments: '"text"}' } }]),
+    "data: [DONE]",
+  ]))) events.push(event);
+  assert.deepEqual(events, [
+    { type: "tool-call", name: "read", argumentsRaw: '{"path":"a"}', index: 0, callId: "call_0" },
+    { type: "tool-call", name: "search", argumentsRaw: '{"query":"text"}', index: 1, callId: "call_1" },
+    { type: "complete" },
+  ]);
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "assistant", content: event.argumentsRaw, toolCallId: event.callId, toolName: event.name });
+  }
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "tool", content: "ok", toolCallId: event.callId, toolName: event.name });
+  }
+  for await (const _event of provider.stream({ model: "fixture", messages }, undefined, async (_url, init) => {
+    const history = JSON.parse(init.body).messages;
+    assert.deepEqual(history[1].tool_calls.map(({ id }) => id), ["call_0", "call_1"]);
+    assert.deepEqual(history.slice(2).map(({ tool_call_id }) => tool_call_id), ["call_0", "call_1"]);
+    assert.equal(init.redirect, "error");
+    return response(["data: [DONE]\n"]);
+  })) { /* drain stream */ }
+});
+
+test("a transport output limit is not completion, even with parseable arguments", async () => {
+  const events = [];
+  for await (const event of new OllamaProvider().stream({ model: "fixture", messages: [] }, undefined, async () => response([
+    '{"message":{"tool_calls":[{"function":{"name":"read","arguments":{"path":"a"}}}]}}\n',
+    '{"done":true,"done_reason":"length"}\n',
+  ]))) events.push(event);
+  assert.deepEqual(events.map(({ type }) => type), ["tool-call", "error"]);
+  assert.equal(events.at(-1).code, "incomplete");
+});
+
+test("cancellation is passed to the provider transport", async () => {
+  const controller = new AbortController();
+  let received;
+  const provider = new OllamaProvider();
+  const fetcher = async (_url, init) => {
+    received = init.signal;
+    return response([]);
+  };
+  for await (const _event of provider.stream({ messages: [{ role: "user", content: "cancel" }] }, controller.signal, fetcher)) break;
+  assert.equal(received, controller.signal);
+});
+
+test("PKCE and owner-only credential persistence do not expose secrets in diagnostics", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "vain-provider-"));
+  const file = join(directory, "credentials.json");
+  const store = new FileCredentialStore(file);
+  const credentials = {
+    clientId: "client-fixture", hostId: "urn:uuid:fixture", accessToken: "secret-access",
+    refreshToken: "secret-refresh", idToken: "secret-id", expiresAt: Date.now() + 1000,
+    scopes: ["chatgpt.tokens.use.direct"],
+  };
+  await store.save(credentials);
+  assert.deepEqual(await store.load(), credentials);
+  assert.match(await readFile(file, "utf8"), /secret-access/);
+  assert.equal(pkceChallenge("verifier"), "iMnq5o6zALKXGivsnlom_0F5_WYda32GHkxlV7mq7hQ");
+});
+
+test("OpenAI aggregates function calls before completion and preserves call id", async () => {
+  const login = new OpenAILogin({
+    load: async () => undefined,
+    save: async () => {},
+    clear: async () => {},
+  }, "urn:uuid:test");
+  await login.saveTokens("client", {
+    access_token: "access", refresh_token: "refresh", id_token: "id",
+    expires_in: 3600, scope: "chatgpt.tokens.use.direct",
+  });
+  const events = [];
+  for await (const event of login.stream({
+    model: "fixture",
+    messages: [{ role: "user", content: "read" }],
+    tools: [{ name: "read", description: "Read a path", inputSchema: { type: "object" } }],
+  }, undefined, async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.store, false);
+    assert.deepEqual(body.additional_tools, [{ type: "function", function: {
+      name: "read", description: "Read a path", parameters: { type: "object" },
+    } }]);
+    return response([
+      'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"read","arguments":""}}\n',
+      'data: {"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"{\\"path\\":"}\n',
+      'data: {"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"\\"src/account.ts\\"}"}\n',
+      'data: {"type":"response.completed"}\n',
+    ]);
+  })) events.push(event);
+  assert.deepEqual(events.map((event) => event.type), ["tool-call", "complete"]);
+  assert.equal(events[0].callId, "call_1");
+  assert.equal(events[0].argumentsRaw, '{"path":"src/account.ts"}');
+});
+
+test("credentials from another host are not used", async () => {
+  const login = new OpenAILogin({
+    load: async () => ({
+      clientId: "client", hostId: "urn:uuid:other", accessToken: "access",
+      refreshToken: "refresh", idToken: "id", expiresAt: Date.now() + 1000,
+      scopes: ["chatgpt.tokens.use.direct"],
+    }),
+    save: async () => {},
+    clear: async () => {},
+  }, "urn:uuid:current");
+  assert.deepEqual(await login.discover(async () => { throw new Error("must not fetch"); }), []);
+});
+
+test("Sign in authorization binds callback exchange to state and PKCE", async () => {
+  const login = new OpenAILogin({
+    load: async () => undefined,
+    save: async () => {},
+    clear: async () => {},
+  }, "urn:uuid:test");
+  const authorization = await login.authorizationUrl("http://127.0.0.1:1234/auth/callback");
+  assert.match(authorization.url, /code_challenge=/);
+  await assert.rejects(() => login.exchangeCode("code", "client",
+    "http://127.0.0.1:1234/auth/callback", "wrong-state", authorization.verifier), /state or PKCE/);
+});

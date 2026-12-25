@@ -1,0 +1,164 @@
+# Vain daily interface
+
+Build with `pnpm run build`. Run `node /path/to/vain/build/terminal/cli.js` from
+the target workspace, or use `vain` when the package bin is installed. `vain --help`
+describes startup flags. Node 24 was used in development (`node:sqlite` and an
+interactive terminal are required). No Git repository or add-ons are required.
+
+Create a private `~/.vain` directory (`0700`) outside the workspace and copy
+`vain.config.example.json` to `config.json` there. `--state-dir DIR` selects a
+different private directory. Check serving origins, model IDs, the effective
+context and tested operations for your exact deployment; an empty catalogue
+lets you browse sessions without contacting any provider. Configuration is read
+once per launch. Do not put credentials in this file. Bind a workspace on first
+use with `/profile personal` or `/profile work` (or `--profile`). Vain remembers
+that binding and refuses to silently change it.
+
+- The default history shows your messages on the right and model responses on
+  the left, without technical logs. While the model works, the status names
+  the model and describes its current activity. Headings, unordered lists and
+  fenced code are formatted in the terminal. PgUp/PgDn scroll; End returns to
+  the latest response while browsing. Enter sends; Ctrl+J or Alt+Enter adds a
+  line. Bracketed paste keeps newlines.
+- In the default view, scroll the answer pane with the wheel or drag inside it.
+  Touch gestures work only if the terminal translates them into pointer events.
+  PgUp/PgDn remain available when the terminal does not forward the gesture.
+- On a touch terminal, start with `vain --scrollback` to put whole responses in
+  the terminal's native history instead of the full-screen view. Swipe to read
+  older text. Responses are printed when processing settles, rather than
+  streamed on screen. This uses the terminal's scrollback limit and leaves
+  responses visible there after exiting Vain. Use `/details` to browse older
+  pages of saved sessions inside Vain.
+- `/details` toggles technical history with prompts, routing, tool activity and
+  turn outcomes. `--details` starts in that view. In technical history, Tab,
+  arrows and Enter focus, select and expand rows.
+- Ctrl+T or `/models` opens the picker. `/pin KEY` or `--model KEY` selects a
+  model; `/auto` returns to automatic selection. Pins apply to this invocation.
+  Changing the pin during a turn affects only the next turn. `/config` shows
+  the config path, profile and last diagnostic.
+- Ctrl+D or `/tools` opens tool results; `/changes` lists edits in the loaded
+  transcript. Scroll detail with arrows or page keys; Escape returns to the
+  same draft and history position. Older history loads on PgUp at its boundary.
+- Approval displays the operation and its scope. Ctrl+Y allows once and Ctrl+N
+  denies; Ctrl+O reopens the details. For an unknown command outcome on resume,
+  Ctrl+Y requests a separately approved retry; Ctrl+N skips it. Escape dismisses
+  detail first, otherwise interrupts; Ctrl+C interrupts an active turn directly
+  and exits when idle.
+- Enter during a run queues a follow-up. The queue is FIFO, released at
+  successful turn boundaries. Interrupted/blocked runs pause queued work; use
+  `/go` to continue or `/drop` to discard the oldest queued request. Drafts and
+  queues are in memory; completed events and edits survive process exit.
+- Ctrl+R or `/sessions` opens saved conversations for this workspace and profile.
+  Type to filter session IDs. Use `/resume` to recover an unfinished turn on its
+  original backend. A cancelled turn is finished, not replayed; send a new
+  follow-up to rerun checks. No external effect is replayed merely by browsing.
+
+Auto uses local task rules (read, edit, verify), preferring a still-eligible local
+model and then catalogue order, intended to reflect benchmark results. It
+requires tested capabilities, context fit and on-demand availability; a pin
+does not bypass those checks. Digests are not inferred from model names: use
+the optional `digest` field to check the Ollama model identity at discovery.
+Ollama receives the configured `num_ctx`; for llama-server, record the actual
+server context and chat template in your evidence. Vain does not run inference
+to discover capabilities or classify requests.
+
+The optional `turnBudget` object can override `timeoutMs`, `modelRounds`,
+`toolCalls` and `repeatFailures` for new turns. Resume uses the journaled budget.
+
+Remote destinations are blocked by default and always blocked under work.
+Personal `allowRemoteInference: true` allows HTTPS candidates, but each request
+still requires consent to the displayed destination and outbound context.
+Changing backend happens only at a turn boundary (paired historical calls and
+results are carried together in portable history). OpenAI uses the existing
+adapter and requires an eligible login and its matching `openAIHostId` under
+`profiles.personal`. Milestone 6 does not implement login, Keychain migration
+or account management. A successful discovery is not evidence that editing
+works. No provider, repository scan or add-on runtime starts on ordinary launch.
+
+`--metrics` prints credential-free counters and provider timings on exit.
+`headersMs` is the HTTP wait to response headers (not raw TCP connect time);
+`firstOutputMs` is time to first *visible* text or complete tool call per
+observed round, and `ollamaLoadMs` is server-reported load time when available.
+
+Use `/addons` to inspect installed packages, change profile grants, or install a
+local bundle. See [Installable add-ons](add-ons.md) for the archive format and
+the CLI equivalent. `addonRunnerStarts` counts actual guest worker launches.
+
+## Milestone 6 verification
+
+Target: Apple M5 Pro (arm64), 48 GiB, macOS 27.2.1, Node 24.22.1, pnpm
+12.29.0, npm 11.19.1, Python 3.9.6. `pnpm run typecheck`, `pnpm test`
+(includes build: 43 passed, one non-macOS check skipped), and
+`pnpm exec tsc -p packages/sdk/tsconfig.json` passed. No lint script or lint
+configuration is present. The packed bin's `--help` and the POSIX PTY replay
+passed.
+
+| Packed bin measurement | Samples | Result |
+|---|---:|---|
+| Spawn to first rendered key, first use with no profile binding | 1 | 211.33 ms |
+| Spawn to first rendered key, warm filesystem, Auto and pin alternated | 30 | p95 **175.73 ms** (165.11–176.90 ms), target ≤300 ms |
+| Key to rendered echo with a noisy subprocess | 33 | p95 **20.59 ms** (max 23.12 ms), target <50 ms; **0 lost** |
+| Startup HTTP attempts, configured provider offline | 31 launches | **0** (independent Undici observer; also observed after config load) |
+| Routing inference, DTO turns via local wire fixture | 2 turns | **0**; one GET model discovery and four POST inference requests *within* each turn |
+
+First use is a clean Vain state directory; filesystem caches were not purged.
+The PTY replay used a saved journal of 420 turns (1,680 events), streamed a
+model answer while queuing a follow-up, and ran a noisy subprocess. Portuguese
+input, multiline paste, cursor insertion, the same history anchor, approval
+and expanded output survived resize and interruption; the already-completed
+edit and its diff were visible after relaunch. The replay recovered an
+unfinished approval on the original backend under a different pin, with one
+command effect. Normal exit restored cooked input, bracketed paste and the
+alternate screen; uncatchable SIGKILL itself cannot restore the terminal.
+
+Both routed DTO runs used the real Ollama adapter against a deterministic
+loopback wire fixture. The workspace changed in exactly four expected files,
+kept the pre-existing note, passed in-turn `npm test` and passed independent
+checks of both consumers. To repeat with an actual Ollama model, provision
+Ollama and install a tool-capable `qwen3.5:9b` at `127.0.0.1:11434`, then add
+`--live-only --live qwen3.5:9b` to the replay command below. The DTO replay
+only approves the exact command `npm test`.
+
+Ollama 0.40.19 with `qwen3.5:9b` also passed both modes on separate clean
+copies: exactly four expected files changed, original user note unchanged,
+`npm test` exited 0, and the independent consumer assertions passed. Each
+turn made one discovery GET and 13 inference POSTs; none classified the
+route. The first run with a 120 s wrapper timed out; the successful packed
+run used `turnBudget.timeoutMs: 480000` (20 model rounds) and a longer wrapper.
+The live run preceded the final recovery-output display correction; the
+complete deterministic packed replay was repeated after that correction.
+
+| First live model round | Response headers | First visible output | Ollama model load |
+|---|---:|---:|---:|
+| Auto | 1,240.72 ms | 2,989.21 ms | 611.51 ms |
+| Pinned | 74.28 ms | 2,199.44 ms | 0.56 ms |
+
+Real llama-server and OpenAI runs are unverified here; their protocol tests
+and a synthetic cloud-consent test passed. To test llama-server, serve a
+tool-tested model and template on numeric loopback, set its `llama-server`
+catalogue entry to the actual endpoint, model ID and context, and repeat the
+DTO fixture prompt in a clean personal workspace. For OpenAI, first provision
+an eligible account in the existing adapter with the matching host ID; add the
+tested model and enable `allowRemoteInference` in the personal profile. Use
+only the synthetic fixture and review the outbound context before each allow
+decision. Node 26 packaging is for the planned release environment; rerun the
+same checks under Node 26 when it is provisioned on this Mac.
+
+Reproduce without installing globally (choose a private test directory outside
+the workspace):
+
+```sh
+pnpm run typecheck
+pnpm test
+pnpm exec tsc -p packages/sdk/tsconfig.json
+# Set TEST_TMP to an existing private temporary directory.
+PACK_DIR=$(mktemp -d "$TEST_TMP/vain-pack.XXXXXXXX")
+npm pack --ignore-scripts --silent --pack-destination "$PACK_DIR" > "$PACK_DIR/tarname"
+tar -xzf "$PACK_DIR/$(cat "$PACK_DIR/tarname")" -C "$PACK_DIR"
+cp pnpm-lock.yaml "$PACK_DIR/package"
+pnpm --dir "$PACK_DIR/package" install --offline --prod --frozen-lockfile --ignore-scripts
+mkdir "$PACK_DIR/bin"
+ln -s "$PACK_DIR/package/build/terminal/cli.js" "$PACK_DIR/bin/vain"
+"$PACK_DIR/bin/vain" --help
+python3 tests/terminal-replay.py "$PACK_DIR/bin/vain" --temp-dir "$TEST_TMP" --launches 30
+```

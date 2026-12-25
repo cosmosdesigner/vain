@@ -1,0 +1,149 @@
+/**
+ * Vain · Versioned JSON Schemas for runtime validation
+ */
+
+import type {
+  ExtensionManifest,
+  ToolDefinition,
+  Message,
+  PolicyDecisionRequest,
+} from "./index.js";
+
+/** Manifest schema with $id, $schema and constraints. */
+export const MANIFEST_SCHEMA = {
+  $id: "vain-extension-manifest-1.0",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  type: "object",
+  required: ["id", "name", "version", "sdkVersion", "capabilities"],
+  properties: {
+    id: { type: "string", minLength: 1 },
+    name: { type: "string", minLength: 1 },
+    version: {
+      type: "string",
+      pattern: "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+    },
+    sdkVersion: { type: "integer", minimum: 1 },
+    capabilities: {
+      type: "array",
+      items: {
+        oneOf: [
+          { type: "object", required: ["type"], properties: { type: { const: "read" } }, additionalProperties: true },
+          { type: "object", required: ["type"], properties: { type: { const: "write" } }, additionalProperties: false },
+          { type: "object", required: ["type"], properties: { type: { const: "search" } }, additionalProperties: false },
+          { type: "object", required: ["type"], properties: { type: { const: "run" }, commandName: { type: "string" } } },
+          { type: "object", required: ["type"], properties: { type: { const: "unknown" }, kind: { type: "string" } } },
+        ],
+      },
+    },
+    description: { type: "string" },
+  },
+};
+
+/** Tool definition schema. */
+export const TOOL_SCHEMA = {
+  $id: "vain-tool-definition-1.0",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  type: "object",
+  required: ["name", "description", "inputSchema"],
+  properties: {
+    name: { type: "string", minLength: 1, pattern: "^[a-zA-Z][a-zA-Z0-9_]*$" },
+    description: { type: "string", minLength: 1 },
+    inputSchema: {
+      type: "object",
+      required: ["type"],
+      properties: {
+        type: { const: "object" },
+        properties: { type: "object", additionalProperties: { type: ["object", "boolean"] } },
+        required: { type: "array", items: { type: "string" } },
+        additionalProperties: { type: ["object", "boolean"] },
+      },
+    },
+    capabilityType: { type: "string", enum: ["read", "write", "search", "run"] },
+  },
+  additionalProperties: false,
+};
+
+/** Message schema. */
+export const MESSAGE_SCHEMA = {
+  $id: "vain-message-1.0",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  oneOf: [
+    {
+      type: "object",
+      required: ["role", "content"],
+      properties: {
+        role: { enum: ["system", "user", "assistant"] as const },
+        content: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      required: ["role", "content"],
+      properties: {
+        role: { enum: ["tool"] as const },
+        content: { type: "string" },
+        toolName: { type: "string" },
+        toolCallId: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  ],
+};
+
+/** Run event schema. */
+export const RUN_EVENT_SCHEMA = {
+  $id: "vain-run-event-1.0",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  type: "object",
+  required: ["id", "type", "sessionId"],
+  properties: {
+    id: { type: "string", minLength: 1 },
+    type: { enum: ["start", "delta", "tool-call", "approval", "tool-intent", "tool-output", "tool-result", "model-round", "compaction", "recovery", "complete", "error"] as const },
+    sessionId: { type: "string", minLength: 1 },
+    turnId: { type: "string" },
+    callId: { type: "string" },
+    data: {
+      type: "object",
+      anyOf: [
+        { required: ["delta"], properties: { delta: { type: "string" } } },
+        { required: ["toolName", "argumentsRaw"], properties: { toolName: { type: "string" }, argumentsRaw: { type: "string" } } },
+        { required: ["result"], properties: { result: { type: "string" } } },
+        { required: ["message"], properties: { message: { type: "string" } } },
+        { required: ["request", "decision"], properties: { request: { type: "object" }, decision: { enum: ["allow", "deny", "pending"] } } },
+        { required: ["toolName", "target"], properties: { toolName: { type: "string" }, target: { type: "object" } } },
+        { required: ["channel", "text"], properties: { channel: { enum: ["stdout", "stderr"] }, text: { type: "string" } } },
+        { required: ["instruction", "workspace", "profile", "provider", "model"] },
+        { required: ["round"], properties: { round: { type: "integer", minimum: 1 } } },
+        { required: ["through", "summary"], properties: { through: { type: "string" }, summary: { type: "string" } } },
+        { required: ["target", "resolution"], properties: { target: { type: "object" }, resolution: { enum: ["outcome_unknown", "skip", "retry"] } } },
+        { required: ["status", "reason", "rounds", "calls"], properties: {
+          status: { enum: ["completed", "blocked", "failed", "cancelled"] }, reason: { type: "string" },
+          rounds: { type: "integer", minimum: 0 }, calls: { type: "integer", minimum: 0 },
+        } },
+      ],
+    },
+  },
+};
+
+/** Policy decision request schema. */
+export const POLICY_DECISION_REQUEST_SCHEMA = {
+  $id: "vain-policy-decision-1.0",
+  $schema: "http://json-schema.org/draft-07/schema#",
+  type: "object",
+  required: ["sessionId", "turnId"],
+  properties: {
+    sessionId: { type: "string", minLength: 1 },
+    turnId: { type: "string", minLength: 1 },
+    capabilityType: { enum: ["read", "write", "search", "run"] as const },
+    pathPattern: { type: "string" },
+    commandName: { type: "string" },
+    reason: { type: "string" },
+  },
+};
+
+export type ManifestSchema = typeof MANIFEST_SCHEMA;
+export type ToolSchema = typeof TOOL_SCHEMA;
+export type MessageSchema = typeof MESSAGE_SCHEMA;
+export type RunEventSchema = typeof RUN_EVENT_SCHEMA;
+export type PolicyDecisionRequestSchema = typeof POLICY_DECISION_REQUEST_SCHEMA;

@@ -1,0 +1,295 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, opendirSync, readSync, realpathSync,
+  linkSync, renameSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ToolError, type CodingTool } from "../core/coding-turn.js";
+import { prepareCommand, type CommandMode } from "./workspace-command.js";
+import { sensitivePathName } from "./workspace-path-policy.js";
+
+const fileLimit = 128 * 1024;
+const excerptLimit = 12 * 1024;
+const resultLimit = 16 * 1024;
+const ignored = new Set([".git", ".hg", ".svn", "node_modules"]);
+const stageName = /^\.vain-patch-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const excluded = (name: string) => ignored.has(name.toLowerCase()) || stageName.test(name) || sensitivePathName.test(name);
+const pathSchema = { type: "string", minLength: 1, maxLength: 1024 };
+const textSchema = { type: "string", maxLength: 24000 };
+const lineSchema = { type: "integer", minimum: 1, maximum: fileLimit + 1 };
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const fail = (code: string, message: string): never => { throw new ToolError(code, message); };
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
+
+export class Workspace {
+  readonly root: string;
+
+  constructor(path: string) {
+    this.root = realpathSync(resolve(path));
+    if (!lstatSync(this.root).isDirectory()) fail("invalid_workspace", "Workspace must be a directory");
+  }
+
+  locate(path: string, allowMissing = false, recoveringCreate = false): string {
+    if (isAbsolute(path) || path.includes("\\") || /[\u0000-\u001f]/u.test(path) || /^[A-Za-z]:/.test(path)) {
+      fail("outside_workspace", "Expected a workspace-relative path");
+    }
+    const parts = path.split("/").filter((part) => part !== "." && part !== "");
+    let current = this.root;
+    if (realpathSync.native(current) !== current) fail("stale_workspace", "Workspace root changed");
+    for (const [index, part] of parts.entries()) {
+      if (part === "..") fail("outside_workspace", "Parent traversal is not allowed");
+      if (excluded(part)) fail("ignored_path", "Ignored or sensitive path");
+      current = join(current, part);
+      try {
+        const info = lstatSync(current);
+        if (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1 &&
+          !(recoveringCreate && info.nlink === 2 && index === parts.length - 1))) {
+          fail("unsafe_path", "Symbolic and hard links are not allowed");
+        }
+        if (index < parts.length - 1 && !info.isDirectory()) fail("invalid_path", "Parent is not a directory");
+      } catch (error) {
+        if (codeOf(error) !== "ENOENT") throw error;
+        if (allowMissing && index === parts.length - 1) {
+          if (realpathSync.native(dirname(current)) !== dirname(current)) fail("unsafe_path", "Workspace parent resolved through an alias");
+          return current;
+        }
+        fail("missing_path", "Workspace path does not exist");
+      }
+    }
+    if (realpathSync.native(current) !== current) fail("unsafe_path", "Workspace path resolved through an alias");
+    return current;
+  }
+
+  private text(path: string, links = 1) {
+    // O_NONBLOCK prevents a swapped FIFO from indefinitely blocking the turn.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.nlink !== links) fail("not_regular_file", "Unexpected workspace file type or link count");
+      if (info.size > fileLimit) fail("file_too_large", `File exceeds ${fileLimit} bytes`);
+      const buffer = Buffer.alloc(fileLimit + 1);
+      let size = 0;
+      while (size < buffer.length) {
+        const n = readSync(fd, buffer, size, buffer.length - size, null);
+        if (n === 0) break;
+        size += n;
+      }
+      if (size > fileLimit) fail("file_too_large", `File exceeds ${fileLimit} bytes`);
+      const bytes = buffer.subarray(0, size);
+      try {
+        if (bytes.includes(0)) throw new Error();
+        return { content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes), hash: hash(bytes), mode: info.mode & 0o777 };
+      } catch { return fail("binary_file", "File is not UTF-8 text"); }
+    } finally { closeSync(fd); }
+  }
+
+  read(path: string, startLine = 1, endLine = startLine + 199) {
+    if (endLine < startLine) fail("invalid_range", "endLine must not precede startLine");
+    const file = this.text(this.locate(path));
+    const lines = file.content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    if (startLine > Math.max(1, lines.length)) fail("invalid_range", "startLine is beyond end of file");
+    let content = "", end = startLine - 1;
+    for (const line of lines.slice(startLine - 1, endLine)) {
+      if (Buffer.byteLength(content) + Buffer.byteLength(line) > excerptLimit) break;
+      content += line;
+      end++;
+    }
+    if (!content && lines.length >= startLine) {
+      // Do not return an excerpt that could be mistaken for a full preimage line.
+      fail("line_too_large", `Requested first line exceeds ${excerptLimit} bytes`);
+    }
+    return { ok: true, path, hash: file.hash, startLine, endLine: end, totalLines: lines.length,
+      truncated: end < Math.min(endLine, lines.length) || end < lines.length, content };
+  }
+
+  search(path: string, query?: string) {
+    const entries: Array<{ path: string; line?: number; text?: string }> = [];
+    let visited = 0, skipped = 0, bytes = 0, truncated = false;
+    const add = (entry: typeof entries[number]) => {
+      bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (entries.length >= 100 || bytes > resultLimit) { truncated = true; return; }
+      entries.push(entry);
+    };
+    const walk = (filename: string, depth: number) => {
+      if (truncated || ++visited > 1000 || depth > 24) { truncated = true; return; }
+      const info = lstatSync(filename);
+      if (info.isSymbolicLink() || realpathSync.native(filename) !== filename) { skipped++; return; }
+      if (info.isDirectory()) {
+        const dir = opendirSync(filename);
+        try {
+          for (let entry; !truncated && (entry = dir.readSync());) {
+            if (excluded(entry.name)) {
+              skipped++;
+              if (++visited > 1000) truncated = true;
+              continue;
+            }
+            walk(join(filename, entry.name), depth + 1);
+          }
+        } finally { dir.closeSync(); }
+      } else if (info.isFile() && info.nlink === 1) {
+        const display = relative(this.root, filename).split(sep).join("/");
+        if (query === undefined) { add({ path: display }); return; }
+        try {
+          const lines = this.text(filename).content.split(/\r?\n/);
+          for (let i = 0; i < lines.length && !truncated; i++) {
+            if (lines[i].includes(query)) add({ path: display, line: i + 1, text: lines[i].slice(0, 400) });
+          }
+        } catch (error) {
+          if (!(error instanceof ToolError) && !["EACCES", "ENOENT", "ELOOP"].includes(codeOf(error) ?? "")) throw error;
+          skipped++;
+        }
+      } else skipped++;
+    };
+    walk(this.locate(path), 0);
+    return { ok: true, entries, skipped, truncated,
+      exclusions: "VCS metadata, node_modules, common credential paths, links; text search skips oversized and binary files" };
+  }
+
+  private planPatch(path: string, expectedHash: string | null, oldText: string, newText: string) {
+    const filename = this.locate(path, true);
+    let before: ReturnType<Workspace["text"]> | undefined;
+    try { before = this.text(filename); }
+    catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+    if ((before?.hash ?? null) !== expectedHash) fail("stale_file", "File changed; read it again before editing");
+    const crlf = before?.content.includes("\r\n") && !before.content.replaceAll("\r\n", "").includes("\n");
+    if (crlf) {
+      oldText = oldText.replace(/\r?\n/g, "\r\n");
+      newText = newText.replace(/\r?\n/g, "\r\n");
+    }
+    let index = 0;
+    if (before) {
+      if (oldText) {
+        index = before.content.indexOf(oldText);
+        if (index < 0 || before.content.indexOf(oldText, index + 1) >= 0) fail("ambiguous_preimage", "Preimage must occur exactly once");
+      } else if (before.content) {
+        fail("invalid_preimage", "An empty preimage is only allowed for a new or empty file");
+      }
+      if (index === 0 && oldText.startsWith("\uFEFF") && !newText.startsWith("\uFEFF")) newText = "\uFEFF" + newText;
+    } else if (oldText) fail("invalid_preimage", "Creation requires empty oldText");
+    const prefix = before?.content.slice(0, index) ?? "";
+    const bytes = Buffer.from(prefix + newText + (before?.content.slice(index + oldText.length) ?? ""));
+    if (bytes.length > fileLimit) fail("file_too_large", `Result exceeds ${fileLimit} bytes`);
+    if (bytes.includes(0) || Buffer.from(newText).toString() !== newText) fail("binary_file", "Replacement must be valid UTF-8 text");
+    const afterHash = hash(bytes);
+    const result = { ok: true, path, created: !before, changed: afterHash !== expectedHash, beforeHash: expectedHash, afterHash,
+      diff: { startLine: prefix.split("\n").length, offset: index, before: oldText, after: newText } };
+    const stage = `.vain-patch-${randomUUID()}`;
+    return { filename, bytes, mode: before?.mode, stage, result };
+  }
+
+  private applyPatch(path: string, plan: ReturnType<Workspace["planPatch"]>) {
+    const { filename, bytes, mode, stage, result } = plan;
+    if (!result.changed) return result;
+    const temporary = join(dirname(filename), stage);
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      try {
+        writeFileSync(fd, bytes);
+        fchmodSync(fd, mode ?? (0o644 & ~process.umask()));
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      if (this.locate(path, true) !== filename) fail("stale_file", "Workspace path changed while preparing edit");
+      if (!result.created) {
+        try {
+          const current = this.text(filename);
+          if (current.hash !== result.beforeHash || current.mode !== mode) fail("stale_file", "File changed while preparing edit");
+        } catch (error) {
+          if (codeOf(error) === "ENOENT") fail("stale_file", "File disappeared while preparing edit");
+          throw error;
+        }
+        renameSync(temporary, filename);
+      } else {
+        // Atomic create-if-absent: do not replace a concurrent user's new file.
+        try { linkSync(temporary, filename); }
+        catch (error) {
+          if (codeOf(error) === "EEXIST") fail("stale_file", "File appeared while preparing creation");
+          throw error;
+        }
+      }
+    } finally {
+      try { unlinkSync(temporary); }
+      catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+    }
+    return result;
+  }
+
+  reconcilePatch(target: Record<string, unknown>, intent?: Record<string, unknown>) {
+    const plan = intent?.patch as ReturnType<Workspace["planPatch"]>["result"] | undefined;
+    const stage = intent?.stage;
+    if (!plan || typeof stage !== "string" || !stageName.test(stage) || plan.path !== target.path) {
+      return { ...target, ok: false, code: "patch_outcome_unknown", message: "No recorded after-hash. Read the file; the patch was not replayed." };
+    }
+    let currentHash: string | null = null;
+    try {
+      const filename = this.locate(plan.path, true, plan.created);
+      let info: ReturnType<typeof lstatSync> | undefined;
+      try { info = lstatSync(filename); }
+      catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+      if (info?.nlink === 2 && plan.created) {
+        // A crash between link and unlink left the create visible with two names.
+        // Only remove the staging link when it is this operation's identical inode and bytes.
+        const temporary = join(dirname(filename), stage);
+        const staged = lstatSync(temporary);
+        if (!staged.isFile() || staged.dev !== info.dev || staged.ino !== info.ino ||
+          this.text(filename, 2).hash !== plan.afterHash) throw new Error("Cannot verify staging link");
+        unlinkSync(temporary);
+      }
+      if (info) currentHash = this.text(filename).hash;
+    } catch {
+      return { ...target, ok: false, code: "patch_outcome_unknown", message: "File could not be inspected safely; no patch was replayed." };
+    }
+    if (currentHash === plan.afterHash) return { ...plan, reconciled: true };
+    return { ...target, ok: false, beforeHash: plan.beforeHash, afterHash: plan.afterHash, currentHash,
+      code: currentHash === plan.beforeHash ? "patch_not_applied" : "patch_conflict",
+      message: "No patch was replayed. Read the current file before editing." };
+  }
+
+  tools(commandMode: CommandMode): readonly CodingTool[] {
+    const schema = (properties: Record<string, unknown>, required: string[]) =>
+      ({ type: "object", properties, required, additionalProperties: false });
+    return [
+      {
+        definition: { name: "read", description: "Read a bounded UTF-8 file excerpt, with line numbers as range metadata and full-file SHA-256 hash.",
+          capabilityType: "read", inputSchema: schema({ path: pathSchema, startLine: lineSchema, endLine: lineSchema }, ["path"]) },
+        prepare: (input) => {
+          const { path, startLine, endLine } = input as { path: string; startLine?: number; endLine?: number };
+          return { request: { capabilityType: "read", pathPattern: this.locate(path) }, target: { path },
+            execute: async () => this.read(path, startLine, endLine) };
+        },
+      },
+      {
+        definition: { name: "search", description: "List workspace files or find literal text with line numbers. Path defaults to '.'.",
+          capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 } }, []) },
+        prepare: (input) => {
+          const { path = ".", query } = input as { path?: string; query?: string };
+          return { request: { capabilityType: "search", pathPattern: this.locate(path) }, target: { path },
+            execute: async () => this.search(path, query) };
+        },
+      },
+      {
+        definition: { name: "patch", description: "Replace a unique exact oldText with newText using expectedHash from read. Use empty oldText for an empty file. To create a file use null expectedHash and empty oldText; parent must exist.",
+          capabilityType: "write", inputSchema: schema({ path: pathSchema, expectedHash: { anyOf: [{ type: "string", pattern: "^[0-9a-f]{64}$" }, { type: "null" }] }, oldText: textSchema, newText: textSchema },
+            ["path", "expectedHash", "oldText", "newText"]) },
+        prepare: (input) => {
+          const { path, expectedHash, oldText, newText } = input as { path: string; expectedHash: string | null; oldText: string; newText: string };
+          let plan: ReturnType<Workspace["planPatch"]>;
+          return { request: { capabilityType: "write", pathPattern: this.locate(path, true) }, target: { path },
+            plan: () => {
+              plan = this.planPatch(path, expectedHash, oldText, newText);
+              return { patch: plan.result, stage: plan.stage };
+            },
+            execute: async () => this.applyPatch(path, plan) };
+        },
+      },
+      {
+        definition: { name: "run", description: "Run an executable with literal arguments (no implicit shell) in a workspace directory. Example: command npm, args [\"test\"], cwd \".\".",
+          capabilityType: "run", inputSchema: schema({
+            command: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$" },
+            args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 1024, pattern: "^[^\\u0000]*$" } },
+            cwd: pathSchema,
+          }, ["command", "args"]) },
+        prepare: (input) => prepareCommand(this, commandMode, input as { command: string; args: string[]; cwd?: string }),
+      },
+    ];
+  }
+}

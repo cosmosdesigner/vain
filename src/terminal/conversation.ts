@@ -1,0 +1,425 @@
+import type { Approval, RecoveryRequest } from "../core/coding-turn.js";
+import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../host/daily-application.js";
+import type { ProfileKind } from "../host/daily-config.js";
+import { rowDetail, Transcript, type Row } from "./transcript.js";
+import { thinkingActivity, toolActivity } from "./activity.js";
+
+type Configuration = Awaited<ReturnType<typeof openDailyApplication>>;
+export type Choice = { label: string; choose: () => void | Promise<void> };
+export type Sheet = { title: string; choices: Choice[] } | { title: string; detail: () => string; back?: () => void; markdown?: boolean } |
+  { title: string; prompt: (value: string) => void | Promise<void> };
+const errorText = (error: unknown) => error instanceof Error ? error.message : "Unexpected error";
+
+export class Conversation {
+  transcript = new Transcript();
+  client?: DailyClient;
+  config?: Configuration;
+  metrics?: Metrics;
+  providerRequested = false;
+  opening?: Promise<void>;
+  state = "idle";
+  notice = "/help · Ctrl+T models · Ctrl+R sessions";
+  feedback = "";
+  feedbackTone: "info" | "warning" | "error" = "info";
+  private activeModel?: string;
+  private thinking?: string;
+  private toolAction?: string;
+  get activity() {
+    if (this.state === "routing") return "Selecting a model…";
+    const phrase = this.toolAction ?? this.thinking;
+    return this.activeModel && phrase ? `${this.activeModel} ${phrase}` : "";
+  }
+  queued: string[] = [];
+  paused = false;
+  pin?: string;
+  model?: string;
+  provider?: string;
+  remaining?: number;
+  session?: string;
+  before?: number;
+  sheet?: Sheet;
+  decision?: { title: string; detail: string; yes: () => void; no: () => void };
+  private load?: AbortController;
+  private turn?: AbortController;
+  private running?: Promise<void>;
+  private closing?: Promise<void>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private exiting = false;
+  private version = 0;
+  private listeners = new Set<() => void>();
+  constructor(readonly workspace: string, private directory: string, readonly requestedProfile?: ProfileKind, pin?: string) {
+    this.pin = pin;
+  }
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
+  snapshot = () => this.version;
+  changed = () => {
+    this.version++;
+    for (const listener of this.listeners) listener();
+  };
+  private message(text: string, tone: "info" | "warning" | "error" = "info") {
+    this.notice = this.feedback = text;
+    this.feedbackTone = tone;
+    this.changed();
+  }
+  report(error: unknown) { this.message(errorText(error), "error"); }
+  open() {
+    return this.opening ??= (async () => {
+      try {
+        const host = await import("../host/daily-application.js");
+        this.metrics = host.metrics;
+        this.config = await host.openDailyApplication(this.workspace, this.directory, this.requestedProfile);
+        this.client = this.config.client;
+        if (!this.client) this.message("Bind this workspace: /profile personal or /profile work (drafts can queue first).");
+        else this.changed();
+      } catch (error) { this.report(error); }
+    })();
+  }
+  async bind(kind: ProfileKind) {
+    await this.open();
+    if (this.client) throw new Error(`Workspace already bound to ${this.client.kind}.`);
+    if (!this.config) throw new Error("Fix the configuration and restart Vain.");
+    this.client = await this.config.bind(kind);
+    this.message(`Workspace bound to ${kind}.`);
+    this.pump();
+  }
+  private clientRequired() {
+    if (!this.client) throw new Error("Bind a profile first: /profile personal or /profile work.");
+    return this.client;
+  }
+  send(text: string) {
+    if (this.exiting || !text.trim() || this.queued.length >= 16) return false;
+    this.queued.push(text);
+    this.changed();
+    void this.open().then(() => this.pump());
+    return true;
+  }
+  private pump() {
+    if (!this.client || this.turn || this.paused || this.exiting || !this.queued.length) return;
+    const text = this.queued.shift()!;
+    const pin = this.pin;
+    let started = false;
+    this.run((signal, hooks) => this.clientRequired().run({ instruction: text, ...hooks, onEvent: (event) => {
+      if (event.type === "start") started = true;
+      hooks.onEvent(event);
+    } }, this.session, pin, signal, (info) => this.routed(info)), () => {
+      // Route/availability failures must not silently discard the submitted instruction.
+      if (!started) this.queued.unshift(text);
+    });
+  }
+  go() { this.paused = false; this.changed(); this.pump(); }
+  drop() { this.queued.shift(); this.changed(); }
+  interrupt() {
+    if (!this.turn) return false;
+    this.paused = true;
+    this.state = "interrupting";
+    this.turn.abort();
+    this.changed();
+    return true;
+  }
+  shutdown() {
+    return this.closing ??= (async () => {
+      this.exiting = true;
+      this.dismiss();
+      this.interrupt();
+      await this.running;
+      await this.opening;
+      await this.client?.close();
+      clearTimeout(this.timer);
+    })();
+  }
+  private routed(info: RouteInfo) {
+    this.session = info.session;
+    this.model = info.model;
+    this.provider = info.provider;
+    this.remaining = info.remaining;
+    this.state = "working";
+    this.activeModel = info.modelId;
+    this.thinking = thinkingActivity();
+    this.notice = info.reason;
+    this.changed();
+  }
+  private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
+    if (event.type === "tool-intent" && event.data && "toolName" in event.data) {
+      this.toolAction = toolActivity(event.data.toolName);
+    } else if (event.type === "tool-result" || event.type === "model-round") {
+      this.toolAction = undefined;
+    }
+    this.transcript.append(event);
+    this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
+  };
+  private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T): Promise<T> {
+    return new Promise((resolve) => {
+      const finish = (answer: T) => {
+        signal.removeEventListener("abort", abort);
+        this.decision = undefined;
+        if (this.sheet && "detail" in this.sheet && this.sheet.title === title) this.sheet = undefined;
+        this.state = "working";
+        this.changed();
+        resolve(answer);
+      };
+      const abort = () => finish(no);
+      if (signal.aborted) { resolve(no); return; }
+      signal.addEventListener("abort", abort, { once: true });
+      this.decision = { title, detail, yes: () => finish(yes), no: () => finish(no) };
+      this.state = "approval";
+      this.inspectDecision();
+      this.changed();
+    });
+  }
+  private hooks = {
+    onEvent: this.onEvent,
+    approve: (request: Approval, signal: AbortSignal) => this.ask(signal, request.preview
+      ? `Send context to ${request.target.destination}` : `Approve ${request.capabilityType ?? "operation"}`,
+    JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const),
+    recoverCommand: (request: RecoveryRequest, signal: AbortSignal) => this.ask(signal, "Previous command outcome unknown",
+      JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
+  };
+  private run(action: (signal: AbortSignal, hooks: typeof this.hooks) => ReturnType<DailyClient["resume"]>, onError?: () => void) {
+    if (this.turn || this.exiting) return;
+    this.providerRequested = true;
+    const controller = this.turn = new AbortController();
+    this.state = "routing";
+    this.feedback = "";
+    this.changed();
+    this.running = (async () => {
+      try {
+        const result = await action(controller.signal, this.hooks);
+        if (result.status !== "completed") this.paused = this.queued.length > 0;
+         this.notice = `${result.status} · ${result.reason}` +
+          (result.reason.includes("failure") || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
+          (this.paused ? " · /go to release queue" : "");
+         this.feedback = result.status === "completed" ? "" :
+           result.reason === "empty_response" ? "The model did not return a final answer." :
+           result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.";
+         this.feedbackTone = result.status === "cancelled" ? "warning" : result.status === "completed" ? "info" : "error";
+       } catch (error) {
+        onError?.();
+        this.paused = this.queued.length > 0;
+        this.notice = controller.signal.aborted ? "cancelled · /go to release queue" : errorText(error);
+         this.feedback = controller.signal.aborted ? "Response interrupted." : this.notice;
+         this.feedbackTone = controller.signal.aborted ? "warning" : "error";
+      } finally {
+        this.turn = undefined;
+        this.state = "idle";
+        this.activeModel = this.thinking = this.toolAction = undefined;
+        this.changed();
+        this.pump();
+      }
+    })();
+  }
+  resume() {
+    const client = this.clientRequired();
+    const id = this.session;
+    if (!id) throw new Error("Choose a session with /sessions first.");
+    if (this.turn) throw new Error("Wait for the current turn.");
+    this.run((signal, hooks) => client.resume({ sessionId: id, signal, ...hooks }, this.routed.bind(this)));
+  }
+  setPin(key?: string) {
+    this.pin = key;
+    this.dismiss();
+    this.message(key ? `Pinned ${key} for the next turn.` : "Auto for the next turn.");
+  }
+  dismiss() {
+    this.load?.abort();
+    this.load = undefined;
+    this.sheet = undefined;
+    this.changed();
+  }
+  inspectDecision() {
+    if (!this.decision) return;
+    const { title, detail } = this.decision;
+    this.showDetail(title, () => detail);
+  }
+  showDetail(title: string, detail: () => string, markdown = false) {
+    this.dismiss();
+    this.sheet = { title, detail, markdown };
+    this.changed();
+  }
+  async models() {
+    await this.open();
+    const client = this.clientRequired();
+    this.providerRequested = true;
+    this.dismiss();
+    const controller = this.load = new AbortController();
+    const automatic = { label: "Auto · deterministic, local first", choose: () => this.setPin() };
+    this.sheet = { title: "Models · checking availability…", choices: [automatic] };
+    this.changed();
+    try {
+      const models = await client.models(controller.signal);
+      if (controller.signal.aborted) return;
+      const connect = { label: "Ligar conta ChatGPT", choose: async () => {
+        this.dismiss();
+        const controller = this.load = new AbortController();
+        try { await client.login(controller.signal); this.message("Conta ChatGPT ligada. Modelos atualizados."); await this.models(); }
+        catch (error) { this.report(error); }
+        finally { if (this.load === controller) this.load = undefined; }
+      } };
+      this.sheet = { title: "Models · applies at next turn boundary", choices: [automatic, connect, ...models.map(({ model, reason }) => ({
+        label: `${model.runtime} · ${model.key} (${model.model}) · ${reason ?? `tested ${model.tested.join("+")}; ${model.contextTokens} context`}`,
+        choose: () => reason ? this.message(reason) : this.setPin(model.key),
+      }))] };
+      this.changed();
+    } finally { if (this.load === controller) this.load = undefined; }
+  }
+  async addons() {
+    await this.open();
+    this.canSwitch();
+    const host = await this.clientRequired().addons();
+    const list = () => this.addons();
+    const choose = (title: string, choices: Choice[]) => {
+      this.dismiss();
+      this.sheet = { title, choices };
+      this.changed();
+    };
+    const prompt = (title: string, submit: (value: string) => void | Promise<void>) => {
+      this.dismiss();
+      this.sheet = { title, prompt: submit };
+      this.changed();
+    };
+    const json = (title: string, value: unknown) => this.showDetail(title, () => JSON.stringify(value, null, 2));
+    const review = async (action: "install" | "update" | "rollback", source: string, selectedId?: string) => {
+      this.canSwitch();
+      const { apply, ...preview } = await host.review(action, source, { id: selectedId });
+      const { id, version } = preview.manifest;
+      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? " · review new read grants" : "");
+      const activate = async (grants: "allow" | "deny") => {
+        this.canSwitch();
+        const installed = apply(grants);
+        json(`${id} @ ${installed.manifest.version} · ${action}`, installed);
+      };
+      const confirm = () => choose(heading, [
+        { label: "Inspect manifest, digest and requested scopes", choose: () => {
+          this.dismiss();
+          // Detail is read-only; Enter returns to the choices without changing the decision.
+          this.sheet = { title: "Manifest and requested grants · Enter back", detail: () => JSON.stringify(preview, null, 2), back: confirm };
+          this.changed();
+        } },
+        { label: preview.requested.length ? "Apply without granting new read scopes" : "Apply", choose: () => activate("deny") },
+        ...(preview.requested.length ? [{ label: "Apply and grant all listed new read scopes", choose: () => activate("allow") }] : []),
+        { label: "Cancel", choose: list },
+      ]);
+      confirm();
+    };
+    const manage = (id: string) => {
+      this.canSwitch();
+      const item = host.installed(id);
+      const { enabled, grants, manifest } = item;
+      choose(`${id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${item.trust}`, [
+        { label: "Inspect installed manifest, digest and grants", choose: () => json(id, item) },
+        { label: enabled ? "Disable" : "Enable", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
+        { label: "Update · select archive or bundle", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
+        ...(item.previous ? [{ label: `Roll back to ${item.previous}`, choose: () => review("rollback", id) }] : []),
+        ...manifest.capabilities.map(({ pathPattern }) => ({
+          label: `${grants.includes(pathPattern) ? "Revoke" : "Grant"} read: ${pathPattern}`,
+          choose: () => { this.canSwitch(); host.grant(id, pathPattern, !grants.includes(pathPattern)); manage(id); },
+        })),
+        ...(enabled ? manifest.contributions.commands.map(({ name, description }) => ({
+          label: `Run ${name} · ${description}`,
+          choose: () => prompt(`${name} · enter JSON arguments`, async (input) => {
+            this.canSwitch();
+            this.showDetail(`${id} / ${name} · running`, () => "Esc cancels the add-on invocation.");
+            const controller = this.load = new AbortController();
+            try {
+              const result = await host.command(id, name, JSON.parse(input || "{}") as unknown, controller.signal);
+              if (!controller.signal.aborted) json(`${id} / ${name}`, result);
+            } catch (error) {
+              if (!controller.signal.aborted) { this.dismiss(); this.report(error); }
+            } finally { if (this.load === controller) this.load = undefined; }
+          }),
+        })) : []),
+        { label: "Remove", choose: () => choose(`Remove ${id} and its grants?`, [
+          { label: "Cancel", choose: () => manage(id) },
+          { label: "Remove package and rollback version", choose: () => { this.canSwitch(); host.remove(id); return list(); } },
+        ]) },
+        { label: "Back to add-ons", choose: list },
+      ]);
+    };
+    const packages = host.list();
+    choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} installed`, [
+      { label: "Inspect a bundle or archive", choose: () => prompt("Bundle or archive path", async (path) =>
+        json("Package inspection", await host.inspect(path))) },
+      { label: "Install a bundle or archive", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
+      ...packages.map(({ manifest, enabled, grants }) => ({
+        label: `${manifest.id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${grants.length} grants`,
+        choose: () => manage(manifest.id),
+      })),
+    ]);
+  }
+  private canSwitch() {
+    if (this.turn || this.queued.length) throw new Error("Finish the turn and clear queued follow-ups before switching sessions.");
+  }
+  async sessions() {
+    await this.open();
+    this.canSwitch();
+    const client = this.clientRequired();
+    const sessions = await client.listSessions();
+    this.dismiss();
+    this.sheet = { title: "Sessions · type to filter", choices: [
+      { label: "New conversation", choose: () => this.newSession() },
+      ...sessions.map((item) => ({
+        label: `${item.sessionId} · ${item.resumable ? "unfinished" : "saved"}`,
+        choose: () => void this.selectSession(item.sessionId, item.resumable).catch((error: unknown) => this.report(error)),
+      })),
+    ] };
+    this.changed();
+  }
+  private newSession() {
+    this.canSwitch();
+    this.session = this.model = this.provider = undefined;
+    this.remaining = this.before = undefined;
+    this.transcript = new Transcript();
+    this.dismiss();
+    this.message("New conversation.");
+  }
+  private async selectSession(id: string, resumable: boolean) {
+    const client = this.clientRequired();
+    this.canSwitch();
+    const page = await client.historyPage(id);
+    this.canSwitch();
+    this.session = id;
+    this.transcript = new Transcript();
+    this.transcript.prepend(page.events);
+    this.before = page.before;
+    this.model = this.provider = undefined;
+    this.remaining = undefined;
+    this.dismiss();
+    this.message(resumable ? "Session opened · /resume continues the original turn." : "Session opened.");
+  }
+  async older() {
+    if (!this.session || this.before === undefined) return;
+    const { session, before, transcript } = this;
+    const page = await this.clientRequired().historyPage(session, before);
+    if (this.transcript !== transcript || this.before !== before) return;
+    this.before = page.before;
+    this.transcript.prepend(page.events);
+    this.changed();
+  }
+  tools(changes: boolean) {
+    this.dismiss();
+    const rows = this.transcript.rows.filter((row) => row.kind === "tool" && (!changes || row.tool === "patch" && row.text === "changed"));
+    this.sheet = { title: changes ? "Changes · loaded transcript" : "Tools · loaded transcript", choices: rows.toReversed()
+      .map((row) => ({ label: `${row.tool} ${row.target ?? ""} · ${row.text}`, choose: () => void this.expand(row).catch((e: unknown) => this.report(e)) })) };
+    this.changed();
+  }
+  async expand(row: Row) {
+    const client = this.client;
+    const session = this.session;
+    const transcript = this.transcript;
+    this.showDetail(row.kind === "tool" ? `${row.tool ?? "Tool"} detail` : "Transcript detail", () => rowDetail(row));
+    const sheet = this.sheet;
+    if (client && session && row.ref) {
+      const full = await client.output(session, row.ref);
+      if (this.transcript === transcript && this.sheet === sheet && sheet && "detail" in sheet && full !== null) {
+        sheet.detail = () => rowDetail(row, full);
+        this.changed();
+      }
+    }
+    if (client && session && (!row.result || row.resultCode === "outcome_unknown") && !row.log && row.turnId && row.callId) {
+      const saved = await client.toolOutput(session, row.turnId, row.callId);
+      if (this.transcript === transcript && this.sheet === sheet && saved && !row.log) {
+        row.log = saved;
+        this.changed();
+      }
+    }
+  }
+}

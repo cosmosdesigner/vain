@@ -1,0 +1,226 @@
+/**
+ * Vain · Public SDK for extensions
+ * 
+ * This is the ONLY contract an extension needs. Add-ons import this package
+ * and receive a narrow interface for tool/command registration, capability grants
+ * and run event observation. Core types, provider adapters, database handles and
+ * UI components are private to the host implementation.
+ */
+
+// =============================================================================
+// VERSIONED MANIFEST (runtime validation)
+// =============================================================================
+
+/** Extension manifest with SDK version compatibility. */
+export interface ExtensionManifest {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string; // semver, e.g. "1.0.0"
+  readonly sdkVersion: number; // protocol version - current is 1
+  readonly capabilities: ReadonlyArray<ExtensionCapability>;
+  readonly description?: string;
+}
+
+/** Extension capability types declared in manifests. */
+export type ExtensionCapability =
+  | { type: "read"; pathPattern: string }
+  | { type: "write"; pathPattern: string }
+  | { type: "search"; pathPattern?: string }
+  | { type: "run"; commandName: string }
+  | { type: "unknown"; kind: string };
+
+// =============================================================================
+// TOOL DEFINITIONS (model prompt input)
+// =============================================================================
+
+/** A tool definition that will appear in the model's context. */
+export interface ToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, any>; // JSON Schema object
+  readonly capabilityType?: ExtensionCapability["type"];
+}
+
+/** Portable SDK 1 contributions are declared ahead of execution. */
+export type PortableContribution = Pick<ToolDefinition, "name" | "description" | "inputSchema">;
+
+export interface PortableManifest extends ExtensionManifest {
+  readonly entry: string;
+  readonly entrySha256: string;
+  readonly capabilities: ReadonlyArray<Extract<ExtensionCapability, { type: "read" }>>;
+  readonly contributions: {
+    readonly tools: ReadonlyArray<PortableContribution>;
+    readonly commands: ReadonlyArray<PortableContribution>;
+  };
+}
+
+export interface PortableReadResult {
+  readonly content: string;
+  readonly totalLines: number;
+  readonly truncated: boolean;
+}
+
+/** A script assigns this shape to globalThis.vainAddon. No imports are loaded. */
+export interface PortableAddon {
+  invoke(name: string, input: Readonly<Record<string, unknown>>, host: {
+    read(path: string): PortableReadResult;
+  }): { ok: boolean; code?: string; [key: string]: unknown };
+}
+
+// =============================================================================
+// MESSAGE SCHEMAS (AJV validation at host boundary)
+// =============================================================================
+
+export interface Message {
+  readonly role: "system" | "user" | "assistant" | "tool";
+  readonly content: string;
+  readonly toolName?: string;
+  readonly toolCallId?: string;
+}
+
+export interface RunEvent {
+  readonly id: string;
+  readonly type: RunEventType;
+  readonly sessionId: string;
+  readonly turnId?: string;
+  readonly callId?: string;
+  readonly data?: RunEventData;
+}
+
+export type RunEventType =
+  | "start"
+  | "delta"
+  | "tool-call"
+  | "approval"
+  | "tool-intent"
+  | "tool-output"
+  | "tool-result"
+  | "model-round"
+  | "compaction"
+  | "recovery"
+  | "complete"
+  | "error";
+
+export type RunEventData =
+  | { delta: string }
+  | { toolName: string; argumentsRaw: string; index?: number }
+  | { result: string; target?: Record<string, unknown>; outputRef?: { id: string; bytes: number }; elapsedMs?: number }
+  | { request: PolicyDecisionRequest & { callId?: string; target: Record<string, unknown> }; decision: Decision }
+  | { toolName: string; target: Record<string, unknown>; intent?: Record<string, unknown> }
+  | { channel: "stdout" | "stderr"; text: string; outputRef?: { id: string; bytes: number } }
+  | { instruction: string; workspace: string; profile: string; provider: string; model: string;
+      destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string }
+  | { round: number }
+  | { through: string; summary: string }
+  | { target: Record<string, unknown>; resolution: "outcome_unknown" | "skip" | "retry"; retryCallId?: string }
+  | { status: "completed" | "blocked" | "failed" | "cancelled"; reason: string; rounds: number; calls: number }
+  | { message: string; code?: string };
+
+// =============================================================================
+// POLICY DECISION INTERFACE (host-owned)
+// =============================================================================
+
+/** Policy decision outcome for capability grants or tool invocations. */
+export type Decision = "allow" | "deny" | "pending";
+
+/** Requested policy decision for a tool invocation or capability grant. */
+export interface PolicyDecisionRequest {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly capabilityType?: ExtensionCapability["type"];
+  readonly pathPattern?: string;
+  readonly commandName?: string;
+  readonly reason?: string;
+}
+
+// =============================================================================
+// SESSION STORE PORT (host-owned)
+// =============================================================================
+
+/** Append events for a session atomically. */
+export interface SessionStore {
+  appendEvents(
+    sessionId: string,
+    turnId: string,
+    events: ReadonlyArray<RunEvent>
+  ): Promise<void>;
+
+  /** Read events by session and turn IDs. */
+  readSession(sessionId: string, turnId: string): Promise<ReadonlyArray<RunEvent> | null>;
+
+  /** List sessions that can be resumed. */
+  listResumable(): Promise<ReadonlyArray<{ sessionId: string; turnId: string }>>;
+}
+
+// =============================================================================
+// TOOL REGISTRY (host-owned)
+// =============================================================================
+
+export type RegistryListener = (tools: ReadonlyArray<ToolDefinition>) => void;
+
+/** Register tools that will appear in the model prompt. Fails if duplicate names. */
+export interface ToolRegistry {
+  /** Register a tool. Fails if the name is already registered. */
+  register(tools: ReadonlyArray<ToolDefinition>): Promise<void>;
+
+  /** Get all registered tools, or subscribe to registry updates. */
+  onReady(listener: RegistryListener): Disposable;
+}
+
+// =============================================================================
+// EXTENSION HOST INTERFACE (host-owned)
+// =============================================================================
+
+/** Activate an extension by manifest ID and return the extension instance. */
+export interface ExtensionHost {
+  /** Activate an extension by manifest and return its services. */
+  activateExtension(
+    manifest: ExtensionManifest
+  ): Promise<readonly [ExtensionHostServices]>;
+
+  /** Deactivate all extensions before shutdown. */
+  deactivateExtensions(): Promise<void>;
+
+  /** Get the tool registry for extension registration. */
+  getToolRegistry(): ToolRegistry;
+
+  /** Observe policy decisions for capability grants and tool invocations. */
+  onPolicyDecision(listener: (request: PolicyDecisionRequest) => Decision): Disposable;
+
+  /** Subscribe to run events from the active model turn. */
+  onRunEvents(listener: (events: AsyncIterable<RunEvent>) => void): Disposable;
+}
+
+/** Services provided by an activated extension to the host. */
+export interface ExtensionHostServices {
+  readonly host: ExtensionHost;
+  
+  /** Register tools that will appear in the model prompt. */
+  registerTools(tools: ReadonlyArray<ToolDefinition>): Promise<void>;
+
+  /** Observe policy decisions for this extension. */
+  onPolicyDecision(listener: (request: PolicyDecisionRequest) => Decision): Disposable;
+}
+
+// =============================================================================
+// DISPOSABLE (for subscription cleanup)
+// =============================================================================
+
+/** An object with a dispose method for cleanup. */
+export interface Disposable {
+  readonly dispose: () => void | Promise<void>;
+}
+
+// =============================================================================
+// POLICY (re-export)
+// =============================================================================
+
+export type { ExtensionPolicy } from "./policy.js";
+export {
+  validateManifest,
+  validateTool,
+  validateMessage,
+  validateRunEvent,
+  validatePolicyDecisionRequest,
+  assertValid,
+} from "./validation.js";

@@ -1,0 +1,33 @@
+{
+  "name": "@vain/sdk",
+  "version": "1.0.0",
+  "description": "Public SDK for Vain extensions - add tools, commands and observe runs without importing core or providers",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas.d.ts",
+      "import": "./dist/schemas.js"
+    }
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "!dist/**/*.map"
+  ],
+  "scripts": {
+    "build": "cd ../.. && pnpm exec tsc -p packages/sdk/tsconfig.json",
+    "test": "echo 'SDK has no self-tests'"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "ajv": "^8.20.0"
+  }
+}

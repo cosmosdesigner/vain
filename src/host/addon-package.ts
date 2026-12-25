@@ -1,0 +1,143 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { validateManifest, validateTool, type PortableManifest } from "../sdk/index.js";
+import { ToolError } from "../core/coding-turn.js";
+
+const manifestLimit = 24 * 1024;
+const sourceLimit = 256 * 1024;
+const archiveLimit = 384 * 1024;
+export const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+export const digestPattern = /^[a-f0-9]{64}$/;
+const entryPattern = /^[a-zA-Z0-9_-]{1,60}\.js$/;
+const identifier = /^[a-z][a-z0-9-]{0,62}$/;
+const toolName = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
+const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*))*))?(?:\+[\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*)?$/;
+const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export type Package = { manifest: PortableManifest; source: string; digest: string; manifestText: string };
+export const addonError = (code: string, message: string): never => { throw new ToolError(code, message); };
+export const object = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+export const fields = (value: unknown, required: string[], optional: string[] = []): value is Record<string, unknown> =>
+  object(value) && required.every((key) => Object.hasOwn(value, key)) &&
+  Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
+export const text = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+export function relativePath(path: unknown): path is string {
+  return text(path, 1024) && !/[\\:]/.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
+}
+
+const invalid = (reason: string): never => addonError("invalid_package", reason);
+function validateInputSchema(value: unknown) {
+  // Bounded, non-recursive and without regex, refs or executable schema extensions.
+  if (!fields(value, ["type", "properties", "additionalProperties"], ["required"]) ||
+      value.type !== "object" || value.additionalProperties !== false || !object(value.properties) ||
+      Object.keys(value.properties).length > 16) invalid("Expected a flat contribution input schema");
+  const { properties, required } = value as { properties: Record<string, unknown>; required?: unknown };
+  for (const [key, property] of Object.entries(properties)) {
+    if (!toolName.test(key) || ["constructor", "prototype"].includes(key) ||
+        !fields(property, ["type"], ["maxLength", "minLength"]) ||
+        (property.type !== "string" && property.type !== "integer" && property.type !== "boolean") ||
+        (property.type !== "string" && Object.keys(property).length !== 1) ||
+        [property.minLength, property.maxLength].some((bound) => bound !== undefined &&
+          (typeof bound !== "number" || !Number.isInteger(bound) || bound < 0 || bound > 4096))) invalid("Invalid input property");
+  }
+  if (required !== undefined && (!Array.isArray(required) || required.length > 16 ||
+      new Set(required).size !== required.length || required.some((key) => typeof key !== "string" || !Object.hasOwn(properties, key)))) {
+    invalid("Invalid required input properties");
+  }
+}
+
+function parseJSON(source: string): unknown {
+  try { return JSON.parse(source); } catch { return invalid("Invalid package JSON"); }
+}
+
+function manifestOf(raw: string): PortableManifest {
+  if (Buffer.byteLength(raw) > manifestLimit || !raw.isWellFormed()) invalid("Manifest exceeds size or encoding limits");
+  const m = parseJSON(raw);
+  if (!fields(m, ["id", "name", "version", "sdkVersion", "capabilities", "entry", "entrySha256", "contributions"], ["description"]) ||
+      !text(m.id, 63) || !identifier.test(m.id) || !text(m.name, 100) || !text(m.version, 64) || !semver.test(m.version) ||
+      !text(m.entry, 63) || !entryPattern.test(m.entry) || !text(m.entrySha256, 64) || !digestPattern.test(m.entrySha256) ||
+      (m.description !== undefined && !text(m.description, 512)) || !Array.isArray(m.capabilities) ||
+      m.capabilities.length > 16 || !fields(m.contributions, ["tools", "commands"]) || !validateManifest(m)) {
+    return invalid("Invalid portable SDK manifest");
+  }
+  if (m.sdkVersion !== 1) addonError("sdk_mismatch", `Unsupported SDK version ${m.sdkVersion}; expected 1`);
+  const scopes = new Set<string>();
+  for (const cap of m.capabilities) {
+    if (!fields(cap, ["type", "pathPattern"]) || cap.type !== "read" ||
+        (cap.pathPattern !== "." && !relativePath(cap.pathPattern)) || scopes.has(cap.pathPattern as string)) {
+      return invalid("Expected distinct workspace-relative read scopes");
+    }
+    scopes.add(cap.pathPattern as string);
+  }
+  const names = new Set<string>();
+  for (const entries of [m.contributions.tools, m.contributions.commands]) {
+    if (!Array.isArray(entries) || entries.length > 8) return invalid("Too many contributions or invalid contributions list");
+    for (const entry of entries) {
+      if (!fields(entry, ["name", "description", "inputSchema"]) || !text(entry.name, 64) || !toolName.test(entry.name) ||
+          !text(entry.description, 256) || names.has(entry.name)) return invalid("Invalid or duplicate contribution");
+      validateInputSchema(entry.inputSchema);
+      if (!validateTool(entry)) return invalid("Invalid SDK tool definition");
+      names.add(entry.name);
+    }
+  }
+  return m as unknown as PortableManifest;
+}
+
+export function verifiedPackage(manifestText: string, source: string, expected?: string): Package {
+  const manifest = manifestOf(manifestText);
+  if (!source || !source.isWellFormed() || source.includes("\0") || Buffer.byteLength(source) > sourceLimit) {
+    return invalid("Entry is empty or exceeds size or encoding limits");
+  }
+  if (sha256(source) !== manifest.entrySha256) addonError("digest_mismatch", "Entry digest does not match the manifest");
+  const digest = sha256(JSON.stringify([manifestText, manifest.entry, source]));
+  if (expected !== undefined && digest !== expected) addonError("digest_mismatch", "Package digest does not match the expected digest");
+  return { manifest, source, digest, manifestText };
+}
+
+async function boundedFile(path: string, limit: number) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) return invalid("Package file is not a bounded regular file");
+    const data = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < data.length) {
+      const { bytesRead } = await file.read(data, size, data.length - size, null);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > limit) return invalid("Package file exceeds its byte limit");
+    try { return decode.decode(data.subarray(0, size)); } catch { return invalid("Package file must be UTF-8"); }
+  } finally { await file.close(); }
+}
+
+/** Decode the archive into an in-memory staging area, not to archive-selected paths. */
+export async function inspectPackage(path: string, pin?: string): Promise<Package> {
+  path = await realpath(resolve(path));
+  const stat = await lstat(path);
+  if (stat.isDirectory()) {
+    const raw = await boundedFile(join(path, "manifest.json"), manifestLimit);
+    const { entry } = manifestOf(raw);
+    const source = await boundedFile(join(path, entry), sourceLimit);
+    if (await realpath(path) !== path) return invalid("Bundle directory changed during inspection");
+    return verifiedPackage(raw, source, pin);
+  }
+  const envelope = parseJSON(await boundedFile(path, archiveLimit));
+  if (!fields(envelope, ["format", "sha256", "files"]) || envelope.format !== 1 ||
+      !text(envelope.sha256, 64) || !digestPattern.test(envelope.sha256) || !object(envelope.files) ||
+      !Object.hasOwn(envelope.files, "manifest.json") || typeof envelope.files["manifest.json"] !== "string") {
+    return invalid("Invalid versioned Vain archive");
+  }
+  const raw = envelope.files["manifest.json"];
+  const { entry } = manifestOf(raw);
+  if (!fields(envelope.files, ["manifest.json", entry]) || typeof envelope.files[entry] !== "string") {
+    return invalid("Archive must contain only manifest.json and the contained JavaScript entry");
+  }
+  const pkg = verifiedPackage(raw, envelope.files[entry], envelope.sha256);
+  if (pin !== undefined && pkg.digest !== pin) addonError("digest_mismatch", "Archive does not match the selected digest");
+  return pkg;
+}

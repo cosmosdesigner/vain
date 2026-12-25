@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { channel } from "node:diagnostics_channel";
+
+async function main() {
+  const stateDirectory = (path?: string) => resolve(path ?? join(homedir(), ".vain"));
+  if (process.argv[2] === "login" || process.argv[2] === "logout") {
+    const { values } = parseArgs({ args: process.argv.slice(3), options: {
+      profile: { type: "string" }, "state-dir": { type: "string" },
+    } });
+    if (values.profile && values.profile !== "personal") throw new Error("ChatGPT login requires --profile personal");
+    const { openDailyConfig } = await import("../host/daily-config.js");
+    const { OpenAILogin } = await import("../providers/openai-login.js");
+    const state = await openDailyConfig(stateDirectory(values["state-dir"]), realpathSync(process.cwd()), { readOnly: process.argv[2] === "logout" });
+    const personal = state.config.profiles?.personal;
+    if (process.argv[2] === "login" && (!personal?.allowRemoteInference || !personal.openAIHostId)) {
+      throw new Error("Enable personal cloud inference and configure profiles.personal.openAIHostId first.");
+    }
+    const login = new OpenAILogin(undefined, personal?.openAIHostId);
+    if (process.argv[2] === "login") {
+      const granted = await login.login();
+      if (!granted) throw new Error("ChatGPT plan access was not granted; no models are available.");
+      const models = await login.discover();
+      if (!models.length) throw new Error("ChatGPT account connected, but no models are available.");
+      console.log(`Conta ChatGPT ligada. ${models.length} modelo(s) disponível(eis).`);
+    } else {
+      await login.logout();
+      console.log("Ligação ChatGPT terminada localmente.");
+    }
+    return;
+  }
+  if (process.argv[2] === "doctor") {
+    const { values } = parseArgs({ args: process.argv.slice(3), options: {
+      profile: { type: "string" }, "state-dir": { type: "string" },
+    } });
+    const { doctor } = await import("../host/doctor.js");
+    const report = await doctor(realpathSync(process.cwd()), stateDirectory(values["state-dir"]), values.profile);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.runtime.supported || ["invalid-or-unreadable", "profile-conflict"].includes(report.config)) process.exitCode = 1;
+    return;
+  }
+  if (process.argv[2] === "addons") {
+    const { addonCli } = await import("./addon-cli.js");
+    console.log(JSON.stringify(await addonCli(process.argv.slice(3), realpathSync(process.cwd()), stateDirectory), null, 2));
+    return;
+  }
+  const { values } = parseArgs({ options: {
+    help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" },
+    profile: { type: "string" }, model: { type: "string" },
+    "state-dir": { type: "string" }, metrics: { type: "boolean" }, details: { type: "boolean" }, scrollback: { type: "boolean" },
+  } });
+  if (values.help) {
+    console.log(`Usage: vain [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
+Run in a repository with an interactive terminal. In Vain, type /help or /addons.
+      --scrollback writes answers to the terminal history for native scrolling.
+  vain --version
+  vain login [--profile personal] [--state-dir DIR]
+  vain logout [--profile personal] [--state-dir DIR]
+  vain doctor [--profile personal|work] [--state-dir DIR]
+vain addons list | info ID | inspect PATH | install PATH | update PATH | rollback ID
+vain addons enable ID | disable ID | remove ID | grant ID SCOPE | revoke ID SCOPE | invoke ID COMMAND JSON
+Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/install/update),
+--grants allow|deny (install/update/rollback), --trusted (install label only).`);
+    return;
+  }
+  if (values.version) {
+    console.log(JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version);
+    return;
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Vain needs an interactive terminal. See vain --help.");
+  const profile = values.profile;
+  if (profile !== undefined && profile !== "personal" && profile !== "work") throw new Error("Use --profile personal or work");
+  if (values.model !== undefined && !/^[\w-]{1,48}$/.test(values.model)) throw new Error("Invalid --model key");
+  const workspace = realpathSync(process.cwd());
+  const directory = stateDirectory(values["state-dir"]);
+  const outbound = channel("undici:request:create");
+  let startupRequests = 0;
+  let providerRequested: (() => boolean) | undefined;
+  const observe = () => { if (!providerRequested?.()) startupRequests++; };
+  if (values.metrics) outbound.subscribe(observe);
+  try {
+    const [{ render }, { createElement }, { Interface }, { Conversation }] = await Promise.all([
+      import("ink"), import("react"), import("./interface.js"), import("./conversation.js"),
+    ]);
+    const conversation = new Conversation(workspace, directory, profile, values.model);
+    providerRequested = () => conversation.providerRequested;
+    const instance = render(createElement(Interface, { conversation, initialDetails: values.details, scrollback: values.scrollback }), {
+      // We already require a TTY. Do not let Ink's CI autodetection place this
+      // interactive UI in the primary buffer above the user's shell history.
+      interactive: true, exitOnCtrlC: false, alternateScreen: !values.scrollback, incrementalRendering: true, concurrent: true,
+      // Ink's cursor-based renderer can clear the primary scrollback and replay
+      // Static output after resize. Its screen-reader renderer only erases live lines.
+      isScreenReaderEnabled: values.scrollback || undefined,
+      maxFps: 60, patchConsole: false,
+    });
+    try { await instance.waitUntilExit(); }
+    finally {
+      await conversation.shutdown();
+      if (values.metrics) console.log(`VAIN_METRICS ${JSON.stringify({
+         discoveryRequests: 0, routingInferenceCalls: 0, turnInferenceCalls: 0, ...conversation.metrics, startupRequests,
+         addonRunnerStarts: conversation.client?.runnerStarts ?? 0,
+      })}`);
+    }
+  } finally { if (values.metrics) outbound.unsubscribe(observe); }
+}
+void main().catch((error: unknown) => {
+  process.exitCode = 1;
+  const text = error instanceof Error ? error.message : "Unexpected error";
+  console.error(`vain: ${text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}`);
+});

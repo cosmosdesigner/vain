@@ -1,0 +1,382 @@
+import { Box, Static, Text, useApp, useInput, usePaste, useStdout, useWindowSize, type Key } from "ink";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { basename } from "node:path";
+import { answerLines, wrapProse } from "./answer.js";
+import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
+import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
+import type { Conversation, Sheet } from "./conversation.js";
+import { rowTitle, type Row } from "./transcript.js";
+import { glyph, theme } from "./theme.js";
+
+const help = `# Conversation
+- Enter — send or queue a message.
+- Ctrl+J / Alt+Enter — add a line. Bracketed paste keeps line breaks.
+- Arrows, Home, End, Delete — edit your draft.
+- PgUp / PgDn — browse. End — jump to the latest message while browsing.
+- Wheel or drag — scroll when the terminal supports pointer events.
+- /go — restart a paused queue. /drop — remove its oldest message.
+- Esc — close a panel or interrupt. Ctrl+C — interrupt or exit when idle.
+- /quit — exit Vain.
+
+# Models and sessions
+- /models or Ctrl+T — choose a model.
+- /pin KEY — pin a model. /auto — select automatically.
+- /sessions or Ctrl+R — open a saved conversation.
+- /resume — continue an unfinished turn.
+
+# Approvals
+- Ctrl+O — show approval details.
+- Ctrl+Y — allow once or request a retry.
+- Ctrl+N — deny or skip a retry.
+
+# Tools and diagnostics
+- /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
+- /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
+- /addons — manage add-ons.
+- /profile personal|work — bind the workspace to a profile.
+- /config — show configuration diagnostics.`;
+type Position = { top?: string; selected?: string };
+type PrintedAnswer = Pick<Row, "id" | "text">;
+const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
+const safe = (text: string) => printable(text);
+
+const History = memo(function History({ rows, position, width, count }: {
+  rows: Row[]; version: number; position: Position; width: number; count: number;
+}) {
+  const start = position.top ? Math.max(0, rows.findIndex(({ id }) => id === position.top)) : Math.max(0, rows.length - count);
+  return <Box flexDirection="column">{rows.slice(start, start + count).map((row, i) => {
+    const tag = row.kind === "you" ? "you" : row.kind === "vain" ? "vain" : row.kind === "tool" ? "tool" : "·";
+    const title = rowTitle(row);
+    const available = Math.max(1, width - 7);
+    // Keep transcript rows to two lines. Full content is selectable in a detail sheet.
+    const end = row.kind === "vain" && start + i === rows.length - 1 ? title.slice(-available * 4) : title.slice(0, available * 4);
+    const lines = wrap(safe(end), available);
+    return <Box key={row.id} flexDirection="column">
+       <Text inverse={position.selected === row.id}><Text color={row.kind === "tool" ? theme.tool : theme.accent}>{tag.padEnd(6)}</Text>{lines[0]?.before}</Text>
+      <Text dimColor>{"      "}{lines[1]?.before}{lines.length > 2 || end !== title ? "…" : ""}</Text>
+    </Box>;
+  })}</Box>;
+});
+
+export function Interface({ conversation: c, initialDetails = false, scrollback = false }: {
+  conversation: Conversation; initialDetails?: boolean; scrollback?: boolean;
+}) {
+  const version = useSyncExternalStore(c.subscribe, c.snapshot);
+  const { columns, rows: terminalHeight } = useWindowSize();
+  // Ink terminates frames with a newline; reserve that row to avoid scrolling
+  // the top of the alternate screen off the terminal.
+  const height = Math.max(1, terminalHeight - 1);
+  const { exit } = useApp();
+  const { stdout } = useStdout();
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [position, setPosition] = useState<Position>({});
+  const [details, setDetails] = useState(initialDetails);
+  const priorTranscript = useRef(c.transcript);
+  const [view, setView] = useState<{ sheet?: Sheet; index: number; offset: number; filter: string }>({ index: 0, offset: 0, filter: "" });
+  const shutdown = useRef(false);
+  const run = (action: () => void | Promise<void>) => {
+    try { void Promise.resolve(action()).catch((error: unknown) => c.report(error)); }
+    catch (error) { c.report(error); }
+  };
+  const quit = () => {
+    if (shutdown.current) return;
+    shutdown.current = true;
+    void c.shutdown().then(() => exit(), (error: unknown) => exit(error instanceof Error ? error : new Error("Shutdown failed")));
+  };
+  useEffect(() => {
+    // Mount raw input and paint the composer before loading config/application modules.
+    const timer = setTimeout(() => { void c.open(); }, 120);
+    return () => clearTimeout(timer);
+  }, [c]);
+  useEffect(() => {
+    process.on("SIGTERM", quit);
+    process.on("SIGINT", quit);
+    process.on("SIGHUP", quit);
+    return () => { process.off("SIGTERM", quit); process.off("SIGINT", quit); process.off("SIGHUP", quit); };
+  }, [c, exit]);
+  if (priorTranscript.current !== c.transcript) {
+    priorTranscript.current = c.transcript;
+    setPosition({});
+  }
+  if (view.sheet !== c.sheet) setView({ sheet: c.sheet, index: 0, offset: 0, filter: view.sheet?.title.startsWith("Models") && c.sheet?.title.startsWith("Models") ? view.filter : "" });
+
+  const width = Math.max(8, columns - 1);
+  const composed = useMemo(() => wrap(draft.text, Math.max(2, width - 3), draft.cursor), [draft, width]);
+  const caretLine = composed.findIndex((line) => line.caret !== "");
+  const composerHeight = Math.min(4, Math.max(1, height - 7));
+  const firstComposer = Math.max(0, caretLine - composerHeight + 1);
+  const composer = composed.slice(firstComposer, firstComposer + composerHeight);
+  const activity = c.state === "routing" || c.state === "working" ? c.activity :
+    c.state === "interrupting" ? "Interrupting…" : "";
+  const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "", activity, c.feedback]
+    .filter(Boolean).flatMap((text) => safe(text).split("\n").flatMap((line) => wrapProse(line, width)))
+    .slice(0, Math.min(3, Math.max(1, height - composer.length - 4)));
+  const bodyHeight = Math.max(1, height - composer.length -
+    (details ? 4 : 2 + feedbackLines.length) - Number(Boolean(c.decision)));
+  const historyCount = Math.max(1, Math.floor(bodyHeight / 2));
+  const rows = c.transcript.rows;
+  const partialAnswer = c.before === undefined ? undefined : c.transcript.leadingDeltaId;
+  const [printed, setPrinted] = useState<PrintedAnswer[]>([]);
+  const printedIds = useRef(new Set<string>());
+  useEffect(() => {
+    if (!scrollback || c.state !== "idle") return;
+    const batch: PrintedAnswer[] = [];
+    for (const { id, kind, text } of rows) {
+      if (kind !== "vain" || !text.trim() || id === partialAnswer || printedIds.current.has(id)) continue;
+      printedIds.current.add(id);
+      batch.push({ id, text });
+    }
+    if (batch.length) setPrinted((previous) => [...previous, ...batch]);
+  }, [scrollback, c.state, rows, partialAnswer, version]);
+  const tail = Math.max(0, rows.length - historyCount);
+  const top = position.top ? Math.max(0, rows.findIndex(({ id }) => id === position.top)) : tail;
+  const answers = useMemo(() => {
+    if (details || scrollback) return [];
+    return rows.filter(({ kind }) => kind === "you" || kind === "vain").flatMap(({ id, text, historical, kind }, index) => {
+      // The missing prefix may contain an opening code fence; show the fragment verbatim.
+      const prompt = kind === "you";
+      const formatted = prompt || id === partialAnswer
+        ? wrap(safe(text), prompt ? Math.max(1, width - 8) : width)
+          .map(({ before }) => ({ text: before, style: "prose" as const }))
+        : answerLines(text, width);
+      // Older pages can add lines at the start of a saved answer.
+      const lines = formatted.map((line, i) => ({ ...line, prompt, key: `${id}:${historical ? i - formatted.length : i}` }));
+      if (index > 0) lines.unshift({ key: `${id}:separator`, text: "", style: "prose", prompt: false });
+      return lines;
+    });
+  }, [details, partialAnswer, rows, scrollback, width, version]);
+  const answerTail = Math.max(0, answers.length - bodyHeight);
+  const answerAnchor = answers.findIndex(({ key }) => key === position.top);
+  const answerTop = answerAnchor < 0 ? answerTail : Math.min(answerTail, answerAnchor);
+  const sheet = c.sheet;
+  const pointerActive = !details && !scrollback && !sheet && !c.decision && (answerTail > 0 || c.before !== undefined);
+  const dragY = useRef<number | undefined>(undefined);
+  const loadingHistory = useRef(false);
+  useEffect(() => {
+    if (!pointerActive) return;
+    stdout.write(enablePointer);
+    return () => {
+      dragY.current = undefined;
+      stdout.write(disablePointer);
+    };
+  }, [pointerActive, stdout]);
+  const prompt = sheet && "prompt" in sheet ? sheet.prompt : undefined;
+  const promptInput = useRef<{ sheet?: Sheet; value: string }>({ value: "" });
+  if (promptInput.current.sheet !== sheet) promptInput.current = { sheet, value: "" };
+  const choices = sheet && "choices" in sheet ? sheet.choices.filter(({ label }) => label.toLowerCase().includes(view.filter.toLowerCase())) : undefined;
+  const detail = useMemo(() => sheet && "detail" in sheet
+    ? sheet.markdown ? answerLines(sheet.detail(), width)
+      : wrap(safe(sheet.detail()), width).map(({ before }) => ({ text: before, style: "prose" as const }))
+    : [], [sheet, version, width]);
+  const selectHeight = Math.max(1, bodyHeight - 2);
+  const choiceIndex = Math.max(0, Math.min(view.index, (choices?.length ?? 0) - 1));
+  const choiceTop = Math.max(0, choiceIndex - selectHeight + 1);
+  const maxDetail = Math.max(0, detail.length - selectHeight);
+  const detailTop = Math.min(view.offset, maxDetail);
+
+  const moveAnswers = (lines: number) => {
+    setPosition((previous) => {
+      const anchor = answers.findIndex(({ key }) => key === previous.top);
+      const from = anchor < 0 ? answerTail : Math.min(answerTail, anchor);
+      const offset = Math.max(0, Math.min(answerTail, from + lines));
+      return { top: offset === answerTail && lines > 0 ? undefined : answers[offset]?.key };
+    });
+    if (answerTop + lines <= 0 && lines < 0 && c.before !== undefined && !loadingHistory.current) {
+      loadingHistory.current = true;
+      run(async () => {
+        try { await c.older(); } finally { loadingHistory.current = false; }
+      });
+    }
+  };
+  const page = (direction: -1 | 1) => {
+    if (!details) { if (!scrollback) moveAnswers(direction * bodyHeight); return; }
+    if (!rows.length) return;
+    const offset = Math.max(0, Math.min(tail, top + direction * historyCount));
+    setPosition({ top: offset >= tail && direction === 1 ? undefined : rows[offset]?.id,
+      selected: position.selected ? rows[offset]?.id : undefined });
+    if (offset === 0 && direction < 0 && c.before !== undefined) run(() => c.older());
+  };
+  const command = (text: string) => {
+    const [name, arg, ...extra] = text.trim().split(/\s+/);
+    if (extra.length) throw new Error("Too many slash-command arguments. See /help.");
+    switch (name) {
+      case "/help": return c.showDetail("Keys and commands", () => help, true);
+      case "/details": setDetails((value) => !value); setPosition({}); return;
+      case "/models": return c.models();
+      case "/auto": return c.setPin();
+      case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
+      case "/sessions": return c.sessions();
+      case "/resume": return c.resume();
+      case "/tools": return c.tools(false);
+      case "/changes": return c.tools(true);
+      case "/addons": return c.addons();
+      case "/go": return c.go();
+      case "/drop": return c.drop();
+      case "/config": return c.showDetail("Configuration", () =>
+        `${c.config?.file ?? "Config did not load"}\nWorkspace: ${c.workspace}\nProfile: ${c.client?.kind ?? "not bound"}\n${c.notice}\nUse /models to probe configured providers; startup does not contact them.`);
+      case "/profile": if (arg === "personal" || arg === "work") return c.bind(arg); throw new Error("Use /profile personal or /profile work.");
+      case "/quit": return quit();
+      default: throw new Error("Unknown Vain command. See /help.");
+    }
+  };
+  // Keep draft edits local to React. Functional updates preserve batched key/paste events.
+  const draftRef = useRef(draft);
+  const changeDraft = (action: Parameters<typeof edit>[1], text?: string) => {
+    const next = edit(draftRef.current, action, text);
+    draftRef.current = next;
+    setDraft(next);
+  };
+  const clearDraft = () => { draftRef.current = emptyDraft; setDraft(emptyDraft); };
+  const editPrompt = (text: string, backspace = false) => {
+    const old = promptInput.current.value;
+    const value = backspace ? Array.from(old).slice(0, -1).join("") : (old + printable(text).replace(/[\r\n]/g, "")).slice(0, 4096);
+    promptInput.current.value = value;
+    setView((v) => ({ ...v, filter: value }));
+  };
+  usePaste((text) => { if (prompt) editPrompt(text); else if (!choices) changeDraft("insert", text); });
+  const receive = (input: string, key: Key) => {
+    if (shutdown.current || key.eventType === "release") return;
+    const pointer = pointerReport(input);
+    if (pointer) {
+      if (!pointerActive || pointer.released) { dragY.current = undefined; return; }
+      const inside = pointer.x > 0 && pointer.x <= width && pointer.y >= 2 && pointer.y <= bodyHeight + 1;
+      if (!inside) { dragY.current = undefined; return; }
+      if (pointer.button === 64 || pointer.button === 65) moveAnswers(pointer.button === 64 ? -3 : 3);
+      else if (pointer.button === 0) dragY.current = pointer.y;
+      else if (pointer.button === 32 && dragY.current !== undefined) {
+        const offset = dragY.current - pointer.y;
+        dragY.current = pointer.y;
+        if (offset) moveAnswers(offset);
+      } else dragY.current = undefined;
+      return;
+    }
+    // Ink groups ordinary bytes within a read (including CR and control keys).
+    // Bracketed paste takes the separate usePaste path and is never submitted.
+    if (input.length > 1 && /[\x01-\x1a]/.test(input) && !key.ctrl && !key.meta) {
+      for (const part of input.split(/([\x01-\x1a])/).filter(Boolean)) {
+        const code = part.length === 1 ? part.charCodeAt(0) : 0;
+        if (part === "\r") receive("", { ...key, return: true, shift: false });
+        else if (part === "\t") receive("", { ...key, tab: true });
+        else if (part === "\n") receive(part, key);
+        else if (code > 0 && code <= 26) receive(String.fromCharCode(96 + code), { ...key, ctrl: true });
+        else receive(part, key);
+      }
+      return;
+    }
+    if (key.ctrl) {
+      switch (input.toLowerCase()) {
+        case "c": if (!c.interrupt()) quit(); return;
+        case "t": return run(() => c.models());
+        case "r": return run(() => c.sessions());
+        case "d": return c.tools(false);
+        case "o": return c.inspectDecision();
+        case "y": if (c.decision) c.decision.yes(); return;
+        case "n": if (c.decision) c.decision.no(); return;
+        case "j": if (!choices && !prompt) changeDraft("insert", "\n"); return;
+      }
+    }
+    if (key.escape) {
+      if (c.sheet) c.dismiss();
+      else if (position.selected) setPosition(({ top }) => ({ top }));
+      else c.interrupt();
+      return;
+    }
+    if (choices) {
+      if (key.return) return run(() => choices[choiceIndex]?.choose());
+      if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+        const offset = key.pageUp ? -selectHeight : key.pageDown ? selectHeight : key.upArrow ? -1 : 1;
+        setView((v) => ({ ...v, index: Math.max(0, Math.min(choiceIndex + offset, choices.length - 1)) }));
+      } else if (key.backspace) setView((v) => ({ ...v, index: 0, filter: v.filter.slice(0, -1) }));
+      else if (input && !key.ctrl && !key.meta) setView((v) => ({ ...v, index: 0, filter: (v.filter + safe(input)).slice(0, 100) }));
+      return;
+    }
+    if (prompt) {
+      if (key.return) return run(() => prompt(promptInput.current.value));
+      if (key.backspace) return editPrompt("", true);
+      if (input && !key.ctrl && !key.meta) editPrompt(input);
+      return;
+    }
+    if (sheet && "detail" in sheet && sheet.back && key.return) return sheet.back();
+    if (sheet && "detail" in sheet && (key.pageUp || key.pageDown || key.upArrow || key.downArrow)) {
+      const by = key.pageUp ? -selectHeight : key.pageDown ? selectHeight : key.upArrow ? -1 : 1;
+      setView((v) => ({ ...v, offset: Math.max(0, Math.min(maxDetail, detailTop + by)) }));
+      return;
+    }
+    if (key.pageUp || key.pageDown) return page(key.pageUp ? -1 : 1);
+    if (!details && key.end && position.top && !sheet) { setPosition({}); return; }
+    if (key.tab && !sheet) {
+      if (details) setPosition(position.selected ? { top: position.top } : { top: rows[top]?.id, selected: rows[top]?.id });
+      return;
+    }
+    if (position.selected && !sheet) {
+      const index = rows.findIndex((row) => row.id === position.selected);
+      if (key.return && rows[index]) return run(() => c.expand(rows[index]));
+      if (key.end) { setPosition({}); return; }
+      if (key.upArrow || key.downArrow) {
+        const next = Math.max(0, Math.min(rows.length - 1, index + (key.upArrow ? -1 : 1)));
+        const first = next < top ? next : next >= top + historyCount ? next - historyCount + 1 : top;
+        setPosition({ selected: rows[next]?.id, top: rows[first]?.id });
+        if (next === 0 && key.upArrow && c.before !== undefined) run(() => c.older());
+      }
+      return;
+    }
+    if (key.return && !key.shift && !key.meta) {
+      const value = draftRef.current.text;
+      if (value.startsWith("/") && !value.includes("\n")) {
+        clearDraft();
+        run(() => command(value));
+      } else if (c.send(value)) clearDraft();
+      return;
+    }
+    if (key.return || input === "\n") { changeDraft("insert", "\n"); return; }
+    for (const [pressed, action] of [
+      [key.leftArrow, "left"], [key.rightArrow, "right"], [key.home, "home"], [key.end, "end"],
+      [key.upArrow, "up"], [key.downArrow, "down"], [key.backspace, "backspace"], [key.delete, "delete"],
+    ] as const) if (pressed) { changeDraft(action); return; }
+    if (input && !key.ctrl && !key.meta) changeDraft("insert", input);
+  };
+  useInput(receive);
+
+   const mode = c.pin ? `pin:${c.pin}` : "Auto";
+   const route = [c.model, c.provider].filter(Boolean).join(" ");
+   const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip" : "Ctrl+Y allow once · Ctrl+N deny";
+   return <Box flexDirection="column" height={scrollback ? undefined : Math.max(1, height)} width={width}>
+    {scrollback && <Static items={printed}>{({ id, text }) =>
+      <Box key={id} flexDirection="column" width={width}>
+        {answerLines(text, width).map(({ text: line, style }, i) =>
+          <Text key={i} bold={style === "heading"} color={style === "code" ? "cyan" : undefined}>{line || " "}</Text>)}
+        <Text>{" "}</Text>
+      </Box>}
+    </Static>}
+     <Text bold color={theme.accent}>{cut(`vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "unbound"}`, width)}</Text>
+    {(sheet || details || !scrollback) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
+      {sheet ? <>
+         <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>
+         {choices ? <>
+           <Text color={theme.muted}>{cut(`${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>
+           {choices.slice(choiceTop, choiceTop + selectHeight).map(({ label }, i) =>
+             <Text key={choiceTop + i} inverse={choiceTop + i === choiceIndex}>{cut(`${choiceTop + i === choiceIndex ? glyph.selected : " "} ${label}`, width)}</Text>)}
+           {!choices.length && <Text color={theme.muted}>No matches.</Text>}
+         </> : prompt ? <>
+           <Text color={theme.muted}>Enter submit  ·  Esc back</Text>
+           <Text><Text color={theme.accent}>{glyph.prompt} </Text>{cut(promptInput.current.value.slice(-Math.max(1, width - 3)), width - 2)}</Text>
+         </> : <>
+           <Text color={theme.muted}>{cut(`Esc back  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>
+          {detail.slice(detailTop, detailTop + selectHeight).map(({ text, style }, i) =>
+            <Text key={i} bold={style === "heading"}>{text || " "}</Text>)}
+        </>}
+      </> : details ? (rows.length
+        ? <History rows={rows} version={version} position={position} width={width} count={historyCount} />
+         : <Text color={theme.muted}>No messages yet  ·  /help for keys</Text>)
+        : answers.slice(answerTop, answerTop + bodyHeight).map(({ key, text, style, prompt }) => prompt
+           ? <Box key={key} justifyContent="flex-end"><Text color={theme.accent}>{text || " "}</Text></Box>
+           : <Text key={key} bold={style === "heading"} color={style === "code" ? theme.code : undefined}>{text || " "}</Text>)}
+     </Box>}
+     {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
+       : feedbackLines.map((line, i) => <Text key={i} color={theme.muted}>{line || " "}</Text>)}
+     {c.decision && <Text bold color={theme.warning}>{cut(`${glyph.warning} ${approval}  ·  Ctrl+O details  ·  ${c.decision.title}`, width)}</Text>}
+     {composer.map((line, index) => <Text key={firstComposer + index}><Text color={theme.accent}>{index === 0 ? `${glyph.prompt}  ` : "   "}</Text>
+       {line.before}<Text inverse={!choices && !prompt && !position.selected}>{line.caret}</Text>{line.after}</Text>)}
+     {details && <Text color={theme.muted}>{cut(`${mode}${route ? `  ·  ${route}` : ""}  ·  ${c.state}${c.queued.length ? `  ·  queue:${c.queued.length}${c.paused ? " paused" : ""}` : ""}${c.remaining === undefined ? "" : `  ·  ~${c.remaining} context at route`}`, width)}</Text>}
+  </Box>;
+}

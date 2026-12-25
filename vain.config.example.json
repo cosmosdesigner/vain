@@ -1,0 +1,18 @@
+{
+  "profiles": {
+    "personal": { "commands": "personal", "allowRemoteInference": false },
+    "work": { "commands": "restricted", "approveWrites": true }
+  },
+  "models": [
+    {
+      "key": "local",
+      "runtime": "ollama",
+      "model": "qwen3.5:9b",
+      "endpoint": "http://127.0.0.1:11434",
+      "contextTokens": 32768,
+      "reserveTokens": 4096,
+      "tested": ["read", "edit", "run"],
+      "evidence": "Milestone 4 Ollama DTO fixture; revalidate model digest and context on this server."
+    }
+  ]
+}

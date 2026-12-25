@@ -1,0 +1,132 @@
+import { createHash } from "node:crypto";
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
+import * as AjvNamespace from "ajv";
+import type { CatalogModel } from "../core/routing.js";
+import { checkModelBudget } from "../core/session-context.js";
+import type { TurnBudget } from "../core/coding-turn.js";
+import type { Profile } from "./coding-application.js";
+
+export type ProfileKind = Profile["kind"];
+export type DailyConfig = {
+  models: CatalogModel[];
+  turnBudget?: Partial<TurnBudget>;
+  profiles?: {
+    personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string };
+    work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean };
+  };
+};
+const text = { type: "string", minLength: 1, maxLength: 256 };
+const bool = { type: "boolean" };
+const profiles = (commands: string[], extra = {}) => ({ type: "object", additionalProperties: false,
+  properties: { commands: { enum: commands }, approveWrites: bool, ...extra } });
+const validate = new AjvNamespace.default().compile<DailyConfig>({
+  type: "object", required: ["models"], additionalProperties: false,
+  properties: {
+    turnBudget: { type: "object", additionalProperties: false, properties: {
+      modelRounds: { type: "integer", minimum: 1, maximum: 100 },
+      toolCalls: { type: "integer", minimum: 1, maximum: 200 },
+      timeoutMs: { type: "integer", minimum: 1000, maximum: 900000 },
+      repeatFailures: { type: "integer", minimum: 1, maximum: 20 },
+    } },
+    profiles: { type: "object", additionalProperties: false, properties: {
+      personal: profiles(["personal", "restricted", "disabled"], { allowRemoteInference: bool, openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" } }),
+      work: profiles(["restricted", "disabled"]),
+    } },
+    models: { type: "array", maxItems: 40, items: {
+      type: "object", additionalProperties: false,
+      required: ["key", "runtime", "model", "contextTokens", "reserveTokens", "evidence", "tested"],
+      properties: {
+        key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "openai"] },
+        model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
+        contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
+        tested: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+      },
+    } },
+  },
+});
+
+export const isProfile = (value: unknown): value is ProfileKind => value === "personal" || value === "work";
+const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+async function trustedFile(path: string) {
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 64 * 1024) {
+      throw new Error("Untrusted Vain configuration file; require a small owner-controlled regular file");
+    }
+    return await readFile(path, "utf8");
+  } catch (error) { if (!absent(error)) throw error; }
+}
+export async function openDailyConfig(path: string, workspace: string, { readOnly = false } = {}) {
+  const outside = (directory: string) => {
+    const rel = relative(workspace, directory);
+    if (rel !== ".." && !rel.startsWith(`..${sep}`)) throw new Error("Vain state must be outside the workspace");
+  };
+  outside(path);
+  // Resolve the closest existing ancestor before creating anything; a symlink can otherwise
+  // redirect a new state directory into the untrusted workspace.
+  let existing = path;
+  while (true) {
+    try { outside(await realpath(existing)); break; }
+    catch (error) {
+      if (!absent(error)) throw error;
+      existing = join(existing, "..");
+    }
+  }
+  if (!readOnly) await mkdir(path, { mode: 0o700, recursive: true });
+  const directory = await realpath(path).catch((error: unknown) => {
+    if (readOnly && absent(error)) return undefined;
+    throw error;
+  });
+  if (directory) {
+    outside(directory);
+    const info = await lstat(directory);
+    if (!info.isDirectory() || (info.mode & 0o077) || info.uid !== process.getuid?.()) {
+      throw new Error("Vain state directory must be owned by you and private (0700)");
+    }
+  }
+  const location = directory ?? path;
+  const file = join(location, "config.json");
+  const raw = directory ? await trustedFile(file) : undefined;
+  let config: unknown = { models: [] };
+  if (raw !== undefined) {
+    try { config = JSON.parse(raw); } catch { throw new Error("Invalid JSON in Vain config.json"); }
+  }
+  if (!validate(config)) throw new Error(`Invalid Vain config.json: ${validate.errors?.[0]?.instancePath || "/"} ${validate.errors?.[0]?.message}`);
+  const keys = new Set<string>();
+  const identities = new Set<string>();
+  for (const model of config.models) {
+    checkModelBudget(model);
+    if (keys.has(model.key)) throw new Error(`Duplicate model key: ${model.key}`);
+    keys.add(model.key);
+    const endpoint = model.endpoint ? new URL(model.endpoint) : undefined;
+    if ((model.runtime === "openai" && endpoint) || (endpoint &&
+      (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password ||
+       endpoint.pathname !== "/" || endpoint.search || endpoint.hash))) {
+      throw new Error(`Invalid provider origin for ${model.key}`);
+    }
+    const origin = endpoint?.origin ?? (model.runtime === "ollama" ? "http://127.0.0.1:11434" :
+      model.runtime === "llama-server" ? "http://127.0.0.1:9931" : "https://api.openai.com");
+    const identity = JSON.stringify([model.runtime, model.model, origin]);
+    if (identities.has(identity)) throw new Error(`Duplicate model/backend identity: ${model.key}`);
+    identities.add(identity);
+  }
+  const bindingFile = join(location, `profile-${createHash("sha256").update(workspace).digest("hex")}`);
+  const readBinding = async () => {
+    if (!directory) return undefined;
+    const binding = (await trustedFile(bindingFile))?.trim();
+    if (binding !== undefined && !isProfile(binding)) throw new Error("Invalid Vain workspace profile binding");
+    return binding;
+  };
+  return {
+    config, file, directory: location, database: join(location, "sessions.sqlite"),
+    configPresent: raw !== undefined,
+    binding: await readBinding(),
+    async bind(profile: ProfileKind) {
+      if (readOnly) throw new Error("Cannot bind a profile in read-only mode");
+      try { await writeFile(bindingFile, `${profile}\n`, { flag: "wx", mode: 0o600 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      if (await readBinding() !== profile) throw new Error("This workspace is already bound to another profile");
+    },
+  };
+}
