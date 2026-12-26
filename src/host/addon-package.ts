@@ -57,7 +57,7 @@ function parseJSON(source: string): unknown {
 function manifestOf(raw: string): PortableManifest {
   if (Buffer.byteLength(raw) > manifestLimit || !raw.isWellFormed()) invalid("Manifest exceeds size or encoding limits");
   const m = parseJSON(raw);
-  if (!fields(m, ["id", "name", "version", "sdkVersion", "capabilities", "entry", "entrySha256", "contributions"], ["description"]) ||
+  if (!fields(m, ["id", "name", "version", "sdkVersion", "capabilities", "entry", "entrySha256", "contributions"], ["description", "services"]) ||
       !text(m.id, 63) || !identifier.test(m.id) || !text(m.name, 100) || !text(m.version, 64) || !semver.test(m.version) ||
       !text(m.entry, 63) || !entryPattern.test(m.entry) || !text(m.entrySha256, 64) || !digestPattern.test(m.entrySha256) ||
       (m.description !== undefined && !text(m.description, 512)) || !Array.isArray(m.capabilities) ||
@@ -82,6 +82,29 @@ function manifestOf(raw: string): PortableManifest {
       validateInputSchema(entry.inputSchema);
       if (!validateTool(entry)) return invalid("Invalid SDK tool definition");
       names.add(entry.name);
+    }
+  }
+  if (m.services !== undefined) {
+    const s = m.services;
+    if (!fields(s, [], ["processes", "storage", "search"])) return invalid("Invalid service declarations");
+    if (s.storage !== undefined && s.storage !== true) return invalid("Invalid storage declaration");
+    if (s.search !== undefined && (!Array.isArray(s.search) || s.search.length > 16 ||
+        new Set(s.search).size !== s.search.length || s.search.some(path => path !== "." && !relativePath(path)))) {
+      return invalid("Invalid search scopes");
+    }
+    if (s.processes !== undefined) {
+      if (!Array.isArray(s.processes) || s.processes.length > 16) return invalid("Invalid process declarations");
+      const used = new Set<string>();
+      for (const op of s.processes) {
+        if (!fields(op, ["contribution", "executable", "args"], ["metadata"]) ||
+            typeof op.contribution !== "string" || !names.has(op.contribution) || used.has(op.contribution) ||
+            !text(op.executable, 256) || !/^\/(?:usr\/bin|bin|Library\/Developer\/CommandLineTools\/usr\/bin)\/[a-zA-Z0-9_-]+$/.test(op.executable) ||
+            !Array.isArray(op.args) || op.args.length > 48 || op.args.some(arg => !text(arg, 256) || !/^[ -~]+$/.test(arg)) ||
+            (op.metadata !== undefined && (!text(op.metadata, 48) || !/^\.[a-z][a-z0-9_-]+$/.test(op.metadata)))) {
+          return invalid("Expected a distinct contribution and literal process specification");
+        }
+        used.add(op.contribution);
+      }
     }
   }
   return m as unknown as PortableManifest;

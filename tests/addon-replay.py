@@ -13,7 +13,7 @@ ENTER, ESC = (replay[key] for key in ("ENTER", "ESC"))
 
 def pick(terminal, label, title):
     terminal.send(label)
-    terminal.wait(f"filter: {label}")
+    terminal.wait(f"⌕ {label}")
     terminal.send(ENTER)
     terminal.wait(title)
 
@@ -51,7 +51,7 @@ def main():
 
         def reopen():
             terminal.send(ESC)
-            terminal.wait(lambda screen: "filter:" not in screen and "Esc back" not in screen)
+            terminal.wait(lambda screen: "⌕ " not in screen and "Esc back" not in screen)
             terminal.command("/addons")
             terminal.wait("1 installed")
             pick(terminal, "line-count", "line-count @ 1.0.0 · enabled")

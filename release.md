@@ -31,7 +31,7 @@ PREFIX="$HOME/.local/vain/0.3.0"
 (cd "$RELEASE" && shasum -a 256 -c SHA256SUMS) &&
   mkdir -p "$PREFIX" &&
   pnpm --dir "$PREFIX" add --ignore-scripts \
-    "$RELEASE/vain-0.3.0.tgz" "$RELEASE/vain-sdk-1.0.0.tgz"
+    "$RELEASE/vain-0.3.0.tgz" "$RELEASE/vain-sdk-1.1.0.tgz"
 "$PREFIX/node_modules/.bin/vain" --version
 ```
 

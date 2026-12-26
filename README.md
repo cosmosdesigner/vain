@@ -207,6 +207,10 @@ profiles, approvals and recovery are documented in
 
 For add-on format and broker limits, see [Installable add-ons](add-ons.md).
 
+The [optional Git add-on](addons/vain-git/README.md) is a standalone SDK 1.1
+example for macOS. It exposes five local queries, requires a personal profile
+and asks before each process. It is not installed with the CLI.
+
 ## Development
 
 ```sh

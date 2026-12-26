@@ -34,6 +34,7 @@ const help = `# Conversation
 - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
 - /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
 - /addons — manage add-ons.
+- /addon ID.COMMAND — invoke an enabled command.
 - /profile personal|work — bind the workspace to a profile.
 - /config — show configuration diagnostics.`;
 type Position = { top?: string; selected?: string };
@@ -211,6 +212,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/tools": return c.tools(false);
       case "/changes": return c.tools(true);
       case "/addons": return c.addons();
+      case "/addon": if (arg) return c.addons(arg); throw new Error("Use /addon ID.COMMAND.");
       case "/go": return c.go();
       case "/drop": return c.drop();
       case "/config": return c.showDetail("Configuration", () =>

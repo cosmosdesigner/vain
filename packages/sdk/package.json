@@ -1,11 +1,15 @@
 {
   "name": "@vain/sdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Public SDK for Vain extensions - add tools, commands and observe runs without importing core or providers",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
+    "./bundle": {
+      "types": "./dist/bundle.d.ts",
+      "import": "./dist/bundle.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

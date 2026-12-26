@@ -27,13 +27,13 @@ async function run() {
   using vm = runtime.newContext();
   let invoking = false;
   let count = 0;
-  using read = vm.newAsyncifiedFunction("vainRead", async (pathHandle) => {
-    if (!invoking || ++count > brokerLimit || vm.typeof(pathHandle) !== "string") throw new Error("Read unavailable");
-    const raw = vm.getString(pathHandle);
-    if (Buffer.byteLength(raw) > 6146) throw new Error("Read path too large");
-    const path: unknown = JSON.parse(raw);
-    if (typeof path !== "string" || path.length > 1024) throw new Error("Invalid read path");
-    await send({ v: protocol, type: "read", id: count, path });
+  using read = vm.newAsyncifiedFunction("vainBroker", async (handle) => {
+    if (!invoking || ++count > brokerLimit || vm.typeof(handle) !== "string") throw new Error("Broker unavailable");
+    const raw = vm.getString(handle);
+    if (Buffer.byteLength(raw) > payloadLimit) throw new Error("Request too large");
+    const request: unknown = JSON.parse(raw);
+    if (!object(request) || !jsonValue(request)) throw new Error("Invalid broker request");
+    await send({ v: protocol, type: "request", id: count, request });
     const { value: reply } = await input.next();
     if (!object(reply) || Object.keys(reply).length !== 4 || reply.v !== protocol || reply.type !== "reply" ||
         reply.id !== count || !object(reply.data) || !jsonValue(reply.data)) throw new Error("Invalid broker reply");
@@ -41,11 +41,17 @@ async function run() {
   });
   vm.setProp(vm.global, "__vainRead", read);
   const bootstrap = vm.evalCode(`
-    const __vainInvoke = ((read, parse, stringify, freeze) => {
-      const host = freeze({ read(path) {
-        if (typeof path !== "string" || path.length > 1024) throw new Error("Expected a bounded file path");
-        return parse(read(stringify(path)));
-      } });
+    const __vainInvoke = ((broker, parse, stringify, freeze) => {
+      const request = data => parse(broker(stringify(data)));
+      const host = freeze({
+        read: path => request({ op: "read", path }),
+        search: (path, query) => request({ op: "search", path, query }),
+        process: () => request({ op: "process" }),
+        storage: freeze({
+          get: key => request({ op: "get", key }).value,
+          set: (key, value) => { request({ op: "set", key, value }); },
+        }),
+      });
       return (name, json) => {
         const result = globalThis.vainAddon.invoke(name, parse(json), host);
         const serialized = result !== null && typeof result === "object" ? stringify(result) : undefined;

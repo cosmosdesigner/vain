@@ -3,12 +3,20 @@ import { channel } from "node:diagnostics_channel";
 import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { addonError, verifiedPackage, type Package } from "./addon-package.js";
+import type { PortableManifest } from "../sdk/index.js";
 
 type Trust = "trusted" | "third-party";
 export type LockedAddon = {
   package: Package; previous?: Package; trust: Trust; enabled: boolean; grants: string[]; revision: string;
 };
-export const scopes = (pkg: Package) => pkg.manifest.capabilities.map(({ pathPattern }) => pathPattern);
+// ':' cannot occur in a portable read scope. New process code requires fresh grants.
+export const grantScopes = (manifest: PortableManifest, digest: string) => [
+  ...manifest.capabilities.map(({ pathPattern }) => pathPattern),
+  ...(manifest.services?.search ?? []).map(path => `search:${path}`),
+  ...(manifest.services?.storage ? ["storage:local"] : []),
+  ...(manifest.services?.processes ?? []).map(op => `process:${op.contribution}:${digest}`),
+];
+export const scopes = (pkg: Package) => grantScopes(pkg.manifest, pkg.digest);
 type Row = {
   manifest: string; source: string; digest: string;
   previous_manifest: string | null; previous_source: string | null; previous_digest: string | null;
@@ -82,11 +90,34 @@ export class AddonLock {
   list() { return this.db(false, (db) => this.rows(db)); }
   get(id: string) { return this.db(false, (db) => this.rows(db, id)[0]); }
 
+  storage(id: string, revision: string, workspace: string, key: string, value?: string) {
+    return this.db(value !== undefined, db => {
+      const current = this.rows(db, id)[0];
+      if (!db || !current?.enabled || current.revision !== revision || !current.grants.includes("storage:local")) {
+        return addonError("capability_denied", "Storage access denied");
+      }
+      if (value === undefined) {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='addon_data' AND type='table'").get()) return null;
+        return (db.prepare("SELECT value FROM addon_data WHERE id=? AND workspace=? AND key=?")
+          .get(id, workspace, key)?.value as string | undefined) ?? null;
+      }
+      db.exec("CREATE TABLE IF NOT EXISTS addon_data(id TEXT, workspace TEXT, key TEXT, value TEXT, PRIMARY KEY(id,workspace,key)) STRICT");
+      db.prepare("INSERT OR REPLACE INTO addon_data VALUES (?,?,?,?)").run(id, workspace, key, value);
+      if (Number(db.prepare("SELECT COUNT(*) AS n FROM addon_data WHERE id=?").get(id)?.n) > 128) {
+        return addonError("storage_limit", "Add-on storage quota exceeded");
+      }
+      return value;
+    });
+  }
+
   change(id: string, change: (rows: LockedAddon[], current?: LockedAddon) => Omit<LockedAddon, "revision"> | undefined) {
     this.db(true, (db) => {
       const rows = this.rows(db);
       const item = change(rows, rows.find(({ package: pkg }) => pkg.manifest.id === id));
       if (!item) {
+        if (db!.prepare("SELECT 1 FROM sqlite_schema WHERE name='addon_data' AND type='table'").get()) {
+          db!.prepare("DELETE FROM addon_data WHERE id=?").run(id);
+        }
         db!.prepare("DELETE FROM addons_v1 WHERE id = ?").run(id);
         return;
       }

@@ -4,3 +4,4 @@ const sensitiveNames = String.raw`\.env(\.[^/]*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.
 export const sensitivePathName = new RegExp(`^(${sensitiveNames})$`, "i");
 const sandboxNames = String.raw`\.git|\.hg|\.svn|` + sensitiveNames;
 export const sandboxSensitivePath = `/(${sandboxNames.replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`)})(/|$)`;
+export const sandboxSecrets = `/(${sensitiveNames.replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`)})(/|$)`;

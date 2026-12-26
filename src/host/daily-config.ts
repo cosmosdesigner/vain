@@ -8,11 +8,13 @@ import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
 
 export type ProfileKind = Profile["kind"];
+export type AddonExecutable = { addon: string; executable: string; metadata?: string };
 export type DailyConfig = {
   models: CatalogModel[];
   turnBudget?: Partial<TurnBudget>;
   profiles?: {
-    personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string };
+    personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
+      addonExecutables?: AddonExecutable[] };
     work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean };
   };
 };
@@ -30,7 +32,13 @@ const validate = new AjvNamespace.default().compile<DailyConfig>({
       repeatFailures: { type: "integer", minimum: 1, maximum: 20 },
     } },
     profiles: { type: "object", additionalProperties: false, properties: {
-      personal: profiles(["personal", "restricted", "disabled"], { allowRemoteInference: bool, openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" } }),
+      personal: profiles(["personal", "restricted", "disabled"], { allowRemoteInference: bool,
+        openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" },
+        addonExecutables: { type: "array", maxItems: 32, uniqueItems: true, items: {
+          type: "object", required: ["addon", "executable"], additionalProperties: false,
+          properties: { addon: text, executable: text, metadata: text },
+        } },
+      }),
       work: profiles(["restricted", "disabled"]),
     } },
     models: { type: "array", maxItems: 40, items: {

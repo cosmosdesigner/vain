@@ -282,7 +282,7 @@ export class Conversation {
       this.changed();
     } finally { if (this.load === controller) this.load = undefined; }
   }
-  async addons() {
+  async addons(selected?: string) {
     await this.open();
     this.canSwitch();
     const host = await this.clientRequired().addons();
@@ -302,7 +302,8 @@ export class Conversation {
       this.canSwitch();
       const { apply, ...preview } = await host.review(action, source, { id: selectedId });
       const { id, version } = preview.manifest;
-      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? " · review new read grants" : "");
+      const label = preview.manifest.services ? "service" : "read";
+      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · review new ${label} grants` : "");
       const activate = async (grants: "allow" | "deny") => {
         this.canSwitch();
         const installed = apply(grants);
@@ -315,11 +316,36 @@ export class Conversation {
           this.sheet = { title: "Manifest and requested grants · Enter back", detail: () => JSON.stringify(preview, null, 2), back: confirm };
           this.changed();
         } },
-        { label: preview.requested.length ? "Apply without granting new read scopes" : "Apply", choose: () => activate("deny") },
-        ...(preview.requested.length ? [{ label: "Apply and grant all listed new read scopes", choose: () => activate("allow") }] : []),
+        { label: preview.requested.length ? `Apply without granting new ${label} scopes` : "Apply", choose: () => activate("deny") },
+        ...(preview.requested.length ? [{ label: `Apply and grant all listed new ${label} scopes`, choose: () => activate("allow") }] : []),
         { label: "Cancel", choose: list },
       ]);
       confirm();
+    };
+    const invoke = async (id: string, name: string, input: string) => {
+      this.canSwitch();
+      const args: unknown = JSON.parse(input || "{}");
+      this.showDetail(`${id} / ${name} · running`, () => "Ctrl+C interrupts the add-on invocation.");
+      const controller = this.turn = new AbortController();
+      this.running = (async () => {
+        try {
+          const result = await host.command(id, name, args, controller.signal, target =>
+            this.ask(controller.signal, "Approve restricted process", JSON.stringify(target, null, 2), true, false));
+          if (!controller.signal.aborted) {
+            if (result.ok && typeof result.text === "string") this.showDetail(`${id} / ${name}`, () => String(result.text));
+            else json(`${id} / ${name}`, result);
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) { this.dismiss(); this.report(error); }
+        } finally {
+          if (controller.signal.aborted) this.dismiss();
+          this.turn = undefined;
+          this.state = "idle";
+          this.changed();
+          this.pump();
+        }
+      })();
+      await this.running;
     };
     const manage = (id: string) => {
       this.canSwitch();
@@ -330,23 +356,13 @@ export class Conversation {
         { label: enabled ? "Disable" : "Enable", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
         { label: "Update · select archive or bundle", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
         ...(item.previous ? [{ label: `Roll back to ${item.previous}`, choose: () => review("rollback", id) }] : []),
-        ...manifest.capabilities.map(({ pathPattern }) => ({
-          label: `${grants.includes(pathPattern) ? "Revoke" : "Grant"} read: ${pathPattern}`,
-          choose: () => { this.canSwitch(); host.grant(id, pathPattern, !grants.includes(pathPattern)); manage(id); },
+        ...item.scopes.map(scope => ({
+          label: `${grants.includes(scope) ? "Revoke" : "Grant"} ${scope.includes(":") ? scope : `read: ${scope}`}`,
+          choose: () => { this.canSwitch(); host.grant(id, scope, !grants.includes(scope)); manage(id); },
         })),
         ...(enabled ? manifest.contributions.commands.map(({ name, description }) => ({
           label: `Run ${name} · ${description}`,
-          choose: () => prompt(`${name} · enter JSON arguments`, async (input) => {
-            this.canSwitch();
-            this.showDetail(`${id} / ${name} · running`, () => "Esc cancels the add-on invocation.");
-            const controller = this.load = new AbortController();
-            try {
-              const result = await host.command(id, name, JSON.parse(input || "{}") as unknown, controller.signal);
-              if (!controller.signal.aborted) json(`${id} / ${name}`, result);
-            } catch (error) {
-              if (!controller.signal.aborted) { this.dismiss(); this.report(error); }
-            } finally { if (this.load === controller) this.load = undefined; }
-          }),
+          choose: () => prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input)),
         })) : []),
         { label: "Remove", choose: () => choose(`Remove ${id} and its grants?`, [
           { label: "Cancel", choose: () => manage(id) },
@@ -356,6 +372,14 @@ export class Conversation {
       ]);
     };
     const packages = host.list();
+    if (selected) {
+      const [id, name, ...extra] = selected.split(".");
+      const item = packages.find(p => p.enabled && p.manifest.id === id);
+      if (!item || extra.length || !item.manifest.contributions.commands.some(c => c.name === name)) {
+        throw new Error("Unknown or disabled add-on command. See /addons.");
+      }
+      return prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input));
+    }
     choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} installed`, [
       { label: "Inspect a bundle or archive", choose: () => prompt("Bundle or archive path", async (path) =>
         json("Package inspection", await host.inspect(path))) },

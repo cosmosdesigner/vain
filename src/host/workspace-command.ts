@@ -4,7 +4,7 @@ import { delimiter, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { ToolError, type PreparedTool, type ToolResult } from "../core/coding-turn.js";
 import type { Workspace } from "./workspace.js";
-import { sandboxSensitivePath } from "./workspace-path-policy.js";
+import { sandboxSecrets, sandboxSensitivePath } from "./workspace-path-policy.js";
 
 export type CommandMode = "disabled" | "restricted" | "personal";
 const sandbox = "/usr/bin/sandbox-exec";
@@ -35,7 +35,28 @@ function macPolicy(root: string) {
 (deny network*)`;
 }
 
-export function prepareCommand(workspace: Workspace, mode: CommandMode, options: { command: string; args: string[]; cwd?: string }): PreparedTool {
+// A distinct, opt-in sandbox for a single approved executable. No fork, shell,
+// inherited environment, writable files, network or unrestricted fallback.
+function addonPolicy(root: string, executable: string, metadata?: string) {
+  const allowed = metadata ? `(require-not (subpath ${JSON.stringify(join(root, metadata))}))` : "";
+  const excluded = `(regex #"${sandboxSensitivePath}")`;
+  return `(version 1)
+(deny default)
+(allow process-exec (literal ${JSON.stringify(executable)}))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (subpath ${JSON.stringify(root)}) (literal "/") (literal "/dev/null") (literal "/dev/urandom")
+  (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System/Library")
+  (subpath "/Library/Developer/CommandLineTools/usr") (literal ${JSON.stringify(executable)}))
+(allow file-map-executable (literal ${JSON.stringify(executable)}) (subpath "/usr/lib")
+  (subpath "/System/Library") (subpath "/Library/Developer/CommandLineTools/usr/lib"))
+(allow file-write-data (literal "/dev/null"))
+(deny file-read-data (regex #"${sandboxSecrets}") ${allowed ? `(require-all ${excluded} ${allowed})` : excluded})
+(deny network*)`;
+}
+
+export function prepareCommand(workspace: Workspace, mode: CommandMode, options: { command: string; args: string[]; cwd?: string },
+  addon?: { metadata?: string }): PreparedTool {
   const { command, args, cwd = "." } = options;
   const directory = workspace.locate(cwd);
   if (!lstatSync(directory).isDirectory()) throw new ToolError("invalid_cwd", "Command cwd is not a directory");
@@ -61,9 +82,16 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
         HOME: "/var/empty", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8",
         npm_config_update_notifier: "false", npm_config_logs_max: "0",
       };
+      if (addon) {
+        if (mode !== "restricted" || realpathSync(command) !== command || lstatSync(command).uid !== 0) {
+          return failed("command_unavailable", "Expected a system executable");
+        }
+        env.PATH = "/usr/bin:/bin";
+      }
       return new Promise<ToolResult>((complete) => {
         const child = spawn(mode === "restricted" ? sandbox : command,
-          mode === "restricted" ? ["-p", macPolicy(workspace.root), command, ...args] : args,
+          mode === "restricted" ? ["-p", addon ? addonPolicy(workspace.root, command, addon.metadata) :
+            macPolicy(workspace.root), command, ...args] : args,
           { cwd: directory, env, shell: false, detached: true, stdio: ["ignore", "pipe", "pipe"] });
         const buffers = {
           stdout: { decoder: new StringDecoder("utf8"), text: "", size: 0, truncated: false },

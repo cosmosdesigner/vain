@@ -44,7 +44,23 @@ export interface ToolDefinition {
 /** Portable SDK 1 contributions are declared ahead of execution. */
 export type PortableContribution = Pick<ToolDefinition, "name" | "description" | "inputSchema">;
 
+/** Literal commands only. Neither model input nor guest code supplies argv. */
+export interface PortableProcess {
+  readonly contribution: string;
+  readonly executable: string;
+  readonly args: readonly string[];
+  /** One explicitly approved hidden metadata directory under the workspace. */
+  readonly metadata?: string;
+}
+
+export interface PortableServices {
+  readonly processes?: readonly PortableProcess[];
+  readonly search?: readonly string[];
+  readonly storage?: boolean;
+}
+
 export interface PortableManifest extends ExtensionManifest {
+  readonly services?: PortableServices;
   readonly entry: string;
   readonly entrySha256: string;
   readonly capabilities: ReadonlyArray<Extract<ExtensionCapability, { type: "read" }>>;
@@ -64,6 +80,9 @@ export interface PortableReadResult {
 export interface PortableAddon {
   invoke(name: string, input: Readonly<Record<string, unknown>>, host: {
     read(path: string): PortableReadResult;
+    search(path: string, query: string): { entries: { path: string; line?: number; text?: string }[]; truncated: boolean };
+    process(): { ok: boolean; stdout: string; stderr: string; exitCode: number | null; truncated: { stdout: boolean; stderr: boolean } };
+    storage: { get(key: string): string | null; set(key: string, value: string): void };
   }): { ok: boolean; code?: string; [key: string]: unknown };
 }
 

@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ToolError, type ToolResult } from "../core/coding-turn.js";
-import type { PortableReadResult } from "../sdk/index.js";
 import { brokerLimit, frame, frames, jsonValue, payloadLimit, protocol, toolResult, wallMs } from "../extension-runner/protocol.js";
-import { addonError, fields, object, relativePath } from "./addon-package.js";
+import { addonError, fields, object } from "./addon-package.js";
 
 const entry = new URL("../extension-runner/worker.js", import.meta.url);
 const codes = {
@@ -15,7 +14,7 @@ const codes = {
 /** One guest per child. A child is never kept idle or shared across calls. */
 export async function runAddon(options: {
   source: string; name: string; args: Record<string, unknown>; signal: AbortSignal;
-  read(path: string): PortableReadResult; started(): void;
+  broker(request: Record<string, unknown>): object; started(): void;
 }): Promise<ToolResult> {
   const { source, name, args, signal } = options;
   signal.throwIfAborted();
@@ -43,12 +42,12 @@ export async function runAddon(options: {
     let count = 0;
     for await (const response of frames(child.stdout, payloadLimit)) {
       if (!object(response) || response.v !== protocol) break;
-      if (response.type === "read" && fields(response, ["v", "type", "id", "path"]) &&
-          response.id === ++count && count <= brokerLimit && relativePath(response.path)) {
-        const data = options.read(response.path);
+      if (response.type === "request" && fields(response, ["v", "type", "id", "request"]) &&
+          response.id === ++count && count <= brokerLimit && object(response.request) && jsonValue(response.request)) {
+        const data = options.broker(response.request);
         let reply: string;
         try { reply = frame({ v: protocol, type: "reply", id: count, data }, payloadLimit); }
-        catch { return addonError("addon_payload", "Read result exceeds the broker payload limit"); }
+        catch { return addonError("addon_payload", "Result exceeds the broker payload limit"); }
         child.stdin.write(reply);
       } else if (response.type === "result" && fields(response, ["v", "type", "data"]) && toolResult(response.data)) {
         try { frame(response, payloadLimit); } catch { throw addonFailure("addon_result"); }
@@ -56,8 +55,8 @@ export async function runAddon(options: {
       } else if (response.type === "error" && fields(response, ["v", "type", "code"]) &&
           typeof response.code === "string" && Object.hasOwn(codes, response.code)) {
         throw addonFailure(response.code as keyof typeof codes);
-      } else if (response.type === "read") {
-        return addonError("capability_denied", "Invalid or out-of-scope add-on read request");
+      } else if (response.type === "request") {
+        return addonError("capability_denied", "Invalid or out-of-scope broker request");
       } else break;
     }
     return addonError("addon_protocol", "Add-on worker ended without a valid result");

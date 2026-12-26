@@ -39,7 +39,9 @@ export async function openDailyApplication(workspace: string, directory: string,
     let addonHost: Promise<import("./addons.js").Addons> | undefined;
     let openedAddons: import("./addons.js").Addons | undefined;
     const addons = () => addonHost ??= import("./addons.js").then(({ Addons }) =>
-      openedAddons = new Addons(state.directory, kind, workspace, profile.grants));
+      openedAddons = new Addons(state.directory, kind, workspace, profile.grants,
+        profile.commands ?? (kind === "work" ? "restricted" : "personal"),
+        kind === "personal" ? state.config.profiles?.personal?.addonExecutables : []));
     let populated: ReturnType<typeof entries> | undefined;
     const getApp = () => app ??= addons().then((addons) => createCodingApplication({
       workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),

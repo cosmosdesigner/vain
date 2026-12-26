@@ -34,7 +34,7 @@ export async function addonCli(args: string[], workspace: string, directory: (pa
       const { apply, ...review } = await addons.review(action, source, { digest, trusted });
       if (review.requested.length && grants === undefined) {
         console.log(JSON.stringify(review, null, 2));
-        throw new Error("Review new read scopes, then select --grants allow|deny (pin the inspected package with --digest)");
+        throw new Error("Review new read scopes and services, then select --grants allow|deny (pin the inspected package with --digest)");
       }
       return apply(grants);
     }
