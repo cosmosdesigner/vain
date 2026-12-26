@@ -224,3 +224,4 @@ export {
   validatePolicyDecisionRequest,
   assertValid,
 } from "./validation.js";
+export * from "./inspection.js";

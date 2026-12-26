@@ -22,7 +22,7 @@ export type StreamEvent =
   | { type: "delta"; content: string; thinking?: string }
   | { type: "tool-call"; name: string; argumentsRaw: string; index?: number; callId?: string }
   | { type: "tool-result"; name: string; result: string; index?: number }
-  | { type: "complete" }
+  | { type: "complete"; usage?: { input: number; output: number } }
   | { type: "error"; message: string; code?: string };
 
 // =============================================================================

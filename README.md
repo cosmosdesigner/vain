@@ -157,6 +157,13 @@ and keep that host ID stable. Then sign in:
 vain login --profile personal
 ```
 
+On macOS, Vain stores the session in Keychain under the configured host ID.
+If upgrading from file-based login, sign in again. Vain does not import or
+delete the legacy file. Use `vain logout --profile personal` before changing
+the host ID. `doctor` does not unlock Keychain or verify the stored session.
+Expired sessions refresh on demand. Newly discovered models are listed but
+cannot be routed until you configure their context and tested capabilities.
+
 The first request to a remote destination still shows the destination and
 outbound context for consent. Cloud inference is always blocked for `work`.
 Credentials are stored separately from `config.json`; do not copy them into

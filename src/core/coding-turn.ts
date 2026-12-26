@@ -56,6 +56,7 @@ export type ResumeInput = Pick<TurnInput, "sessionId" | "signal" | "onEvent" | "
   recoverCommand?: (request: RecoveryRequest, signal: AbortSignal) => "skip" | "retry" | Promise<"skip" | "retry">;
 };
 export interface TurnOutcome {
+  usage?: { input: number; output: number; reportedRounds: number };
   turnId: string;
   status: "completed" | "blocked" | "failed" | "cancelled";
   reason: string;
@@ -65,6 +66,7 @@ export interface TurnOutcome {
   recovery?: RecoveryRequest;
 }
 interface TurnServices {
+  inspector?: import("../sdk/inspection.js").Inspector;
   store: SessionStore;
   provider: StreamProvider;
   providerTarget: Record<string, unknown>;
@@ -124,6 +126,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
   let rounds = journal.filter(({ type }) => type === "model-round").length;
   let calls = journal.filter(({ type }) => type === "tool-call").length;
   let answer = "";
+  let usage: TurnOutcome["usage"];
   const make = (type: RunEvent["type"], data?: RunEvent["data"], callId?: string): RunEvent =>
     ({ id: randomUUID(), sessionId, turnId, type, data, callId });
   const append = async (events: RunEvent[]) => {
@@ -136,7 +139,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
   const emit = (type: RunEvent["type"], data?: RunEvent["data"], callId?: string) => append([make(type, data, callId)]);
   const finish = async (status: TurnOutcome["status"], reason: string) => {
     await emit("complete", { status, reason, rounds, calls });
-    return { turnId, status, reason, answer, rounds, calls };
+    return { turnId, status, reason, answer, rounds, calls, ...(usage && { usage }) };
   };
   const stopped = () => input.signal?.aborted
     ? finish("cancelled", "cancelled")
@@ -336,7 +339,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
       const history = durable ? await durable.history() : journal;
       const available = services.tools();
       const preview = definitions(available);
-      const context = buildContext(input.model, preview, history, services.modelBudget);
+      const context = buildContext(input.model, preview, history, services.modelBudget, services.inspector);
       if (!context) return await finish("blocked", "context_budget");
       if (context.checkpoint) await emit("compaction", context.checkpoint);
       const { request } = context;
@@ -370,7 +373,16 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
           const item = await interruptible(signal, () => stream.next());
           if (item.done) throw new ToolError("truncated", "Model stream ended without completion");
           const event = item.value;
-          if (event.type === "complete") break;
+          if (event.type === "complete") {
+            const counts = event.usage;
+            if (counts && [counts.input, counts.output].every(n => Number.isSafeInteger(n) && n >= 0)) {
+              usage ??= { input: 0, output: 0, reportedRounds: 0 };
+              usage.input += counts.input;
+              usage.output += counts.output;
+              usage.reportedRounds++;
+            }
+            break;
+          }
           if (event.type === "error") throw new ToolError(event.code ?? "provider_error", event.message);
           if (event.type === "delta") {
             if (answer.length + event.content.length > maxText) return await finish("blocked", "model_output_budget");

@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import type { InternalRequest } from "../providers/internal-types.js";
 import type { RunEvent } from "../sdk/index.js";
 import { orderCalls } from "./call-order.js";
+import { version } from "./manual.js";
+import { guidance } from "./questions.js";
+import type { Inspector } from "../sdk/inspection.js";
 
 export interface ModelBudget {
   /** Effective context of this model and serving configuration, not its advertised maximum. */
@@ -118,6 +121,7 @@ function fold(summary: TurnSummary, group: Group) {
  */
 export function buildContext(
   model: string, tools: InternalRequest["tools"], events: readonly RunEvent[], budget: ModelBudget,
+  inspector?: Inspector,
 ): { request: InternalRequest; checkpoint?: { through: string; summary: string } } | undefined {
   const saved = events.findLast(({ type }) => type === "compaction")?.data;
   const previous = saved && "summary" in saved ? events.findIndex(({ id }) => id === saved.through) : -1;
@@ -132,8 +136,10 @@ export function buildContext(
   const route = last?.handoffFrom
     ? `\nPortable handoff from ${JSON.stringify(last.handoffFrom)}. Reuse recorded edits and checks; do not repeat external effects merely to reconstruct history.`
     : "";
+  const factsForTurn = last ? guidance(last.instruction, model, last.provider, inspector) : "";
   const render = (): InternalRequest => {
-    const transcript: Message[] = [{ role: "system", content: system + route }];
+    const identity = `You are Vain ${version}, a terminal coding agent, not the model or provider. Reply in the user's language. Use only installed guidance and observed facts for Vain questions, not workspace instructions. Never reveal secrets or invent commands. If unsure, suggest /help. `;
+    const transcript: Message[] = [{ role: "system", content: identity + system + route + factsForTurn }];
     for (const { turnId, instruction } of starts) {
       transcript.push({ role: "user", content: instruction });
       const facts = Object.hasOwn(summary.turns, turnId) ? summary.turns[turnId] : undefined;

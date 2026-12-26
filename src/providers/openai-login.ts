@@ -14,6 +14,7 @@ const credentialPath = () => `${process.env.HOME ?? "."}/.config/vain/chatgpt.js
 
 /** Presence only: never opens a credential file or contacts OpenAI. */
 export async function localLoginStatus() {
+  if (process.platform === "darwin") return "keychain-not-probed";
   try {
     const entry = await lstat(credentialPath());
     return entry.isFile() && entry.uid === process.getuid?.() && !(entry.mode & 0o077)
@@ -34,7 +35,39 @@ export interface CredentialStore {
   clear(): Promise<void>;
 }
 
-/** Owner-only file fallback for development platforms; production macOS should inject KeychainStore. */
+class KeychainStore implements CredentialStore {
+  constructor(private readonly hostId: string) {}
+
+  private async entry() {
+    const { AsyncEntry } = await import("@napi-rs/keyring");
+    return new AsyncEntry("com.cosmosdesigner.vain.chatgpt", this.hostId);
+  }
+
+  async load() {
+    try {
+      const value = await (await this.entry()).getPassword();
+      if (value === null) return undefined;
+      const record = JSON.parse(value) as Credentials;
+      if (record.hostId !== this.hostId || !Array.isArray(record.scopes) ||
+          !Number.isFinite(record.expiresAt) ||
+          ![record.clientId, record.accessToken, record.refreshToken, record.idToken]
+            .every((field) => typeof field === "string" && field.length > 0)) throw new Error();
+      return record;
+    } catch { throw new Error("Cannot read the Vain login from macOS Keychain."); }
+  }
+
+  async save(credentials: Credentials) {
+    try { await (await this.entry()).setPassword(JSON.stringify(credentials)); }
+    catch { throw new Error("Cannot save the Vain login in macOS Keychain."); }
+  }
+
+  async clear() {
+    try { await (await this.entry()).deleteCredential(); }
+    catch { throw new Error("Cannot remove the Vain login from macOS Keychain."); }
+  }
+}
+
+/** Owner-only file fallback for development platforms outside macOS. */
 export class FileCredentialStore implements CredentialStore {
   constructor(private readonly file: string) {}
   
@@ -59,10 +92,14 @@ export class OpenAILogin {
   readonly id = "openai-responses";
   readonly hostId: string;
   private credentials?: Credentials;
+  private renewing?: Promise<boolean>;
   private pending?: { state: string; verifier: string; redirectUri: string; nonce: string };
   
-  constructor(private readonly store: CredentialStore = new FileCredentialStore(credentialPath()), hostId = `urn:uuid:${randomUUID()}`, private readonly transport: typeof fetch = fetch) {
+  private readonly store: CredentialStore;
+
+  constructor(store?: CredentialStore, hostId = `urn:uuid:${randomUUID()}`, private readonly transport: typeof fetch = fetch) {
     this.hostId = hostId;
+    this.store = store ?? (process.platform === "darwin" ? new KeychainStore(hostId) : new FileCredentialStore(credentialPath()));
   }
 
   async authorizationUrl(redirectUri: string): Promise<{ url: string; state: string; verifier: string }> {
@@ -153,7 +190,7 @@ export class OpenAILogin {
     }
     signal?.throwIfAborted();
     const response = await this.transport(TOKEN_ENDPOINT, {
-      method: "POST",
+      method: "POST", redirect: "error",
       signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code, code_verifier: verifier, redirect_uri: redirectUri, resource: API_ENDPOINT }),
@@ -174,37 +211,54 @@ export class OpenAILogin {
     return this.saveTokens(clientId, token);
   }
 
-  async saveTokens(clientId: string, data: any): Promise<boolean> {
-    this.credentials = {
-      clientId, hostId: this.hostId, accessToken: data.access_token, refreshToken: data.refresh_token,
-      idToken: data.id_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-      scopes: String(data.scope ?? "").split(" ").filter(Boolean),
+  async saveTokens(clientId: string, data: unknown, previous?: Credentials): Promise<boolean> {
+    if (!data || typeof data !== "object") throw new Error("Invalid OpenAI token response");
+    const token = data as Record<string, unknown>;
+    const refreshToken = token.refresh_token ?? previous?.refreshToken;
+    const idToken = token.id_token ?? previous?.idToken;
+    const lifetime = token.expires_in ?? 3600;
+    if (typeof token.access_token !== "string" || !token.access_token ||
+        typeof refreshToken !== "string" || !refreshToken || typeof idToken !== "string" || !idToken ||
+        typeof lifetime !== "number" || !Number.isFinite(lifetime) || lifetime <= 0 ||
+        (token.scope !== undefined && typeof token.scope !== "string")) {
+      throw new Error("Invalid OpenAI token response");
+    }
+    const credentials: Credentials = {
+      clientId, hostId: this.hostId, accessToken: token.access_token, refreshToken,
+      idToken, expiresAt: Date.now() + lifetime * 1000,
+      scopes: typeof token.scope === "string" ? token.scope.split(" ").filter(Boolean) : previous?.scopes ?? [],
     };
-    await this.store.save(this.credentials);
-    return this.credentials?.scopes.includes(SHARING_SCOPE) ?? false;
+    await this.store.save(credentials);
+    this.credentials = credentials;
+    return credentials.scopes.includes(SHARING_SCOPE);
   }
 
   async discover(fetcher: typeof fetch = this.transport): Promise<{ id: string; name: string; runtime: "openai"; template: string; supportsTools: boolean; supportsStreaming: boolean }[]> {
-    const credentials = await this.session();
+    const credentials = await this.activeSession();
     if (!credentials?.scopes.includes(SHARING_SCOPE)) return [];
-    const response = await fetcher(`${API_ENDPOINT}/models`, { headers: { authorization: `Bearer ${credentials.accessToken}` } });
+    const response = await fetcher(`${API_ENDPOINT}/models`, { redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}` } });
     if (!response.ok) throw new Error(`OpenAI model discovery failed (${response.status})`);
     const body = await response.json() as { data?: Array<{ id: string; name?: string }> };
-    const models = body.data ?? [];
+    const models = body?.data;
+    if (!Array.isArray(models) || models.some((model) => typeof model?.id !== "string" || !model.id.trim())) {
+      throw new Error("OpenAI returned an invalid model catalogue");
+    }
     return models.map(({ id, name }) => ({ id, name: name ?? id, runtime: "openai" as const, template: "responses", supportsTools: true, supportsStreaming: true }));
   }
 
-  async *stream(request: Partial<InternalRequest> | InternalRequest["messages"], signal?: AbortSignal, fetcher: typeof fetch = this.transport): AsyncIterable<StreamEvent> {
-    const credentials = await this.session();
+  async *stream(config: InternalRequest, signal?: AbortSignal, fetcher: typeof fetch = this.transport): AsyncIterable<StreamEvent> {
+    signal?.throwIfAborted();
+    if (!config.model?.trim()) throw new Error("Select an eligible OpenAI model first");
+    const credentials = await this.activeSession();
+    signal?.throwIfAborted();
     if (!credentials?.scopes.includes(SHARING_SCOPE)) throw new Error("ChatGPT plan permission is not granted");
     
-    const config = Array.isArray(request) ? { messages: request } : request;
-    const inputMessages = config.messages ?? [];
+    const inputMessages = config.messages;
 
     const response = await fetcher(`${API_ENDPOINT}/responses`, {
       method: "POST", signal, redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({
-        model: config.model ?? "gpt-5-small",
+        model: config.model,
         input: inputMessages.filter((message) => message.role !== "system").map((message) => message.role === "tool"
           ? { type: "function_call_output", call_id: message.toolCallId, output: message.content }
           : message.role === "assistant" && message.toolCallId
@@ -223,28 +277,52 @@ export class OpenAILogin {
     
     const calls = new Map<string, { name: string; argumentsRaw: string; callId: string }>();
     for await (const line of streamLines(response.body)) {
+      signal?.throwIfAborted();
       if (!line.startsWith("data:")) continue;
       const value = line.slice(5).trim();
       if (value === "[DONE]") break;
       const event = JSON.parse(value);
-      if (event.type === "response.output_text.delta") yield { type: "delta", content: event.delta };
+      if (event.type === "response.output_text.delta") {
+        if (typeof event.delta !== "string") throw new Error("Invalid OpenAI text delta");
+        yield { type: "delta", content: event.delta };
+      }
       if (["response.output_item.added", "response.output_item.done"].includes(event.type) && event.item?.type === "function_call") {
         const itemId = event.item.id ?? event.item.call_id;
-        calls.set(itemId, { name: event.item.name ?? "", argumentsRaw: event.item.arguments ?? "", callId: event.item.call_id ?? itemId });
+        const previous = calls.get(itemId);
+        if (typeof itemId !== "string" || !itemId || itemId.length > 256 ||
+            (previous?.callId && event.item.call_id && previous.callId !== event.item.call_id) ||
+            (previous?.name && event.item.name && previous.name !== event.item.name)) {
+          throw new Error("Invalid OpenAI tool identity");
+        }
+        calls.set(itemId, { name: event.item.name ?? previous?.name ?? "",
+          argumentsRaw: event.item.arguments ?? previous?.argumentsRaw ?? "",
+          callId: event.item.call_id ?? previous?.callId ?? "" });
       }
       if (["response.function_call_arguments.delta", "response.function_call_arguments.done"].includes(event.type)) {
-        const current = calls.get(event.item_id) ?? { name: "", argumentsRaw: "", callId: event.call_id ?? event.item_id };
+        const current = calls.get(event.item_id);
+        if (!current || (event.call_id && current.callId && event.call_id !== current.callId) ||
+            (event.type.endsWith(".delta") && typeof event.delta !== "string")) {
+          throw new Error("Invalid OpenAI tool argument fragment");
+        }
         current.argumentsRaw = event.type.endsWith(".done")
           ? event.arguments ?? current.argumentsRaw : current.argumentsRaw + (event.delta ?? "");
         calls.set(event.item_id, current);
       }
-      if (calls.size > 256 || [...calls.values()].some((call) => call.argumentsRaw.length > 64 * 1024 || call.name.length > 256)) {
+      if (calls.size > 256 || [...calls.values()].some((call) =>
+        typeof call.argumentsRaw !== "string" || typeof call.name !== "string" || typeof call.callId !== "string" ||
+        call.argumentsRaw.length > 64 * 1024 || call.name.length > 256 || call.callId.length > 256)) {
         yield { type: "error", message: "OpenAI tool-call stream limit reached", code: "tool_call_limit" };
         return;
       }
       if (event.type === "response.completed") {
+        if ((event.response?.status && event.response.status !== "completed") ||
+            [...calls.values()].some((call) => !call.name.trim() || !call.callId.trim() || !call.argumentsRaw.trim())) {
+          yield { type: "error", message: "Incomplete OpenAI response", code: "incomplete" };
+          return;
+        }
         for (const call of calls.values()) yield { type: "tool-call", ...call };
-        yield { type: "complete" };
+        const usage = event.response?.usage;
+        yield { type: "complete", ...(usage && { usage: { input: usage.input_tokens, output: usage.output_tokens } }) };
         return;
       }
       if (["response.failed", "response.incomplete", "error"].includes(event.type)) {
@@ -255,22 +333,42 @@ export class OpenAILogin {
     yield { type: "error", message: "truncated OpenAI stream", code: "truncated" };
   }
 
-  async refresh(): Promise<boolean> {
+  private async activeSession() {
     const current = await this.session();
-    if (!current) return false;
-    const response = await fetch(TOKEN_ENDPOINT, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", client_id: current.clientId, refresh_token: current.refreshToken, resource: API_ENDPOINT }) });
+    if (!current?.scopes.includes(SHARING_SCOPE)) return undefined;
+    if (current.expiresAt <= Date.now()) {
+      if (!await this.refresh()) return undefined;
+      return this.credentials;
+    }
+    return current;
+  }
+
+  refresh(): Promise<boolean> {
+    return this.renewing ??= this.renew().finally(() => { this.renewing = undefined; });
+  }
+
+  private async renew(): Promise<boolean> {
+    const current = await this.session();
+    if (!current?.refreshToken || !current.scopes.includes(SHARING_SCOPE)) return false;
+    const response = await this.transport(TOKEN_ENDPOINT, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", client_id: current.clientId, refresh_token: current.refreshToken, resource: API_ENDPOINT }),
+    });
     if (!response.ok) return false;
-    return this.saveTokens(current.clientId, await response.json());
+    return this.saveTokens(current.clientId, await response.json(), current);
   }
 
   async logout(): Promise<void> {
+    await this.renewing?.catch(() => false);
     const credentials = await this.session();
     if (credentials?.refreshToken) {
       try {
-        const configuration = await fetch("https://auth.openai.com/.well-known/openid-configuration").then((response) => response.json()) as { revocation_endpoint?: string };
-        if (configuration.revocation_endpoint) {
-          await fetch(configuration.revocation_endpoint, {
-            method: "POST",
+        const signal = AbortSignal.timeout(5000);
+        const configuration = await this.transport("https://auth.openai.com/.well-known/openid-configuration", { signal, redirect: "error" }).then((response) => response.json()) as { revocation_endpoint?: string };
+        if (configuration.revocation_endpoint && new URL(configuration.revocation_endpoint).origin === "https://auth.openai.com") {
+          await this.transport(configuration.revocation_endpoint, {
+            method: "POST", signal, redirect: "error",
             headers: { "content-type": "application/x-www-form-urlencoded" },
             body: new URLSearchParams({ token: credentials.refreshToken, token_type_hint: "refresh_token", client_id: credentials.clientId }),
           });
@@ -284,7 +382,7 @@ export class OpenAILogin {
   }
 
   private async session() {
-    const credentials = this.credentials ??= await this.store.load();
+    const credentials = this.store instanceof KeychainStore ? await this.store.load() : this.credentials ??= await this.store.load();
     return credentials?.hostId === this.hostId ? credentials : undefined;
   }
 }

@@ -16,6 +16,9 @@ async function main() {
     const { OpenAILogin } = await import("../providers/openai-login.js");
     const state = await openDailyConfig(stateDirectory(values["state-dir"]), realpathSync(process.cwd()), { readOnly: process.argv[2] === "logout" });
     const personal = state.config.profiles?.personal;
+    if (process.argv[2] === "logout" && process.platform === "darwin" && !personal?.openAIHostId) {
+      throw new Error("Configure the original profiles.personal.openAIHostId to remove its Keychain entry.");
+    }
     if (process.argv[2] === "login" && (!personal?.allowRemoteInference || !personal.openAIHostId)) {
       throw new Error("Enable personal cloud inference and configure profiles.personal.openAIHostId first.");
     }

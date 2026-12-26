@@ -59,7 +59,7 @@ export class OllamaProvider {
       }
       if (item.done) {
         if (typeof item.load_duration === "number") this.onLoadMs?.(item.load_duration / 1e6);
-        yield { type: "complete" };
+        yield { type: "complete", usage: { input: item.prompt_eval_count, output: item.eval_count } };
         return;
       }
     }

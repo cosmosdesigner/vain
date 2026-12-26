@@ -15,6 +15,8 @@ import { SqliteSessionStore } from "./sqlite-session-store.js";
 import { Workspace } from "./workspace.js";
 import type { CommandMode } from "./workspace-command.js";
 import type { Addons } from "./addons.js";
+import { inspectionTool } from "../core/questions.js";
+import type { Inspector } from "../sdk/inspection.js";
 
 export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
   | { kind: "work"; commands?: "restricted" | "disabled" }
@@ -34,7 +36,7 @@ export function providerPolicy(provider: StreamProvider, profile: Profile): { de
     ? "pending" : "deny", target };
 }
 
-type Selection = { provider: StreamProvider; budget: ModelBudget; reason?: string };
+type Selection = { provider: StreamProvider; budget: ModelBudget; reason?: string; inspector?: Inspector };
 
 function sourceOf(history: readonly RunEvent[]) {
   const started = new Set(history.filter(({ type }) => type === "model-round").map(({ turnId }) => turnId));
@@ -87,7 +89,8 @@ export async function createCodingApplication(options: {
     if (sqlite) throw new Error(`Configure the effective context budget for model ${JSON.stringify(model)}`);
     return { contextTokens: 32768, reserveTokens: 2048 }; // Legacy, non-durable callers.
   };
-  const services = (model: string, selection?: Selection) => {
+  const services = (model: string, selection?: Selection, instruction = "") => {
+    const inspect = selection?.inspector && inspectionTool(selection.inspector, instruction);
     const provider = selection?.provider ?? options.provider;
     const { target, decision } = providerPolicy(provider, profile);
     return {
@@ -95,7 +98,9 @@ export async function createCodingApplication(options: {
       store, provider, providerTarget: target, providerDecision: decision,
       modelBudget: selection?.budget ?? modelBudget(model),
       route: selection?.reason,
-      tools: () => [...registry.getTools().map(({ name }) => byName.get(name)!), ...(options.addons?.tools() ?? [])],
+      inspector: selection?.inspector,
+      tools: () => [...registry.getTools().map(({ name }) => byName.get(name)!), ...(options.addons?.tools() ?? []),
+        ...(inspect ? [inspect] : [])],
       decide(request: Parameters<typeof validateCapability>[0]): Decision {
         if (request.capabilityType === "run" && mode === "disabled") return "deny";
         // Add-on effects are checked separately at the broker with the actual path and grant.
@@ -117,7 +122,7 @@ export async function createCodingApplication(options: {
     reconcilePatch: workspace.reconcilePatch.bind(workspace),
   });
   const begin = (input: TurnInput, handoff: boolean | "auto", selection?: Selection) => exclusive(async () => {
-    const configured = services(input.model, selection);
+    const configured = services(input.model, selection, input.instruction);
     if (!sqlite) {
       if (handoff) requireStore();
       return runCodingTurn(input, configured);
@@ -146,7 +151,7 @@ export async function createCodingApplication(options: {
       return { events, previous: sourceOf(events), active: !!events.length && events.at(-1)?.type !== "complete" };
     },
     contextRemaining(input: Pick<TurnInput, "sessionId" | "instruction" | "model">, history: readonly RunEvent[], selection: Selection) {
-      const s = services(input.model, selection);
+      const s = services(input.model, selection, input.instruction);
       const previous = sourceOf(history);
       const changing = previous && (previous.provider !== s.provider.id || previous.model !== input.model ||
         (previous.destination !== undefined && previous.destination !== s.providerTarget.destination));
@@ -154,7 +159,7 @@ export async function createCodingApplication(options: {
         ({ name, description, inputSchema })), [...history, { type: "start", id: "route-preview", turnId: "route-preview",
           sessionId: input.sessionId, data: { instruction: input.instruction, workspace: workspace.root, profile: profile.kind,
             provider: s.provider.id, model: input.model, handoffFrom: changing && previous
-              ? { provider: previous.provider, model: previous.model } : undefined } }], s.modelBudget);
+              ? { provider: previous.provider, model: previous.model } : undefined } }], s.modelBudget, s.inspector);
       return context && s.modelBudget.contextTokens - s.modelBudget.reserveTokens - contextCost(context.request);
     },
     async createSession() {
@@ -180,7 +185,7 @@ export async function createCodingApplication(options: {
         if (!start || !("instruction" in start) || start.workspace !== workspace.root || start.profile !== profile.kind) {
           throw new Error("Invalid stored turn binding");
         }
-        const configured = services(start.model, selection);
+        const configured = services(start.model, selection, start.instruction);
         if (start.provider !== configured.provider.id || (start.destination !== undefined &&
           start.destination !== configured.providerTarget.destination)) {
           throw new Error("Resume using the original provider destination and model");

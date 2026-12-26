@@ -3,6 +3,8 @@ import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../h
 import type { ProfileKind } from "../host/daily-config.js";
 import { rowDetail, Transcript, type Row } from "./transcript.js";
 import { thinkingActivity, toolActivity } from "./activity.js";
+import { answer, redactDisclosure } from "../core/questions.js";
+import { randomUUID } from "node:crypto";
 
 type Configuration = Awaited<ReturnType<typeof openDailyApplication>>;
 export type Choice = { label: string; choose: () => void | Promise<void> };
@@ -11,6 +13,7 @@ export type Sheet = { title: string; choices: Choice[] } | { title: string; deta
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Unexpected error";
 
 export class Conversation {
+  private readonly subjects = new Map<string, NonNullable<ReturnType<typeof answer>>["subject"]>();
   transcript = new Transcript();
   client?: DailyClient;
   config?: Configuration;
@@ -95,8 +98,26 @@ export class Conversation {
   }
   private pump() {
     if (!this.client || this.turn || this.paused || this.exiting || !this.queued.length) return;
-    const text = this.queued.shift()!;
+    const submitted = this.queued.shift()!;
+    const secret = redactDisclosure(submitted);
+    const text = secret?.work ?? submitted;
+    if (secret) {
+      this.transcript.rows.push({ id: randomUUID(), kind: "vain", text: secret.refusal });
+      this.changed();
+      if (!text) { queueMicrotask(() => this.pump()); return; }
+    }
     const pin = this.pin;
+    const key = this.session ?? "";
+    const local = answer(text, this.client.inspection(this.session, pin), this.subjects.get(key));
+    if (local) {
+      this.subjects.set(key, local.subject);
+      this.transcript.rows.push({ id: randomUUID(), kind: "you", text: local.subject ? text : "…" },
+        { id: randomUUID(), kind: "vain", text: local.text });
+      this.changed();
+      queueMicrotask(() => this.pump());
+      return;
+    }
+    this.subjects.delete(key);
     let started = false;
     this.run((signal, hooks) => this.clientRequired().run({ instruction: text, ...hooks, onEvent: (event) => {
       if (event.type === "start") started = true;
@@ -365,6 +386,7 @@ export class Conversation {
   }
   private newSession() {
     this.canSwitch();
+    this.subjects.delete("");
     this.session = this.model = this.provider = undefined;
     this.remaining = this.before = undefined;
     this.transcript = new Transcript();

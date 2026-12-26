@@ -9,6 +9,7 @@ import { rowTitle, type Row } from "./transcript.js";
 import { glyph, theme } from "./theme.js";
 
 const help = `# Conversation
+- /help — show commands and shortcuts.
 - Enter — send or queue a message.
 - Ctrl+J / Alt+Enter — add a line. Bracketed paste keeps line breaks.
 - Arrows, Home, End, Delete — edit your draft.

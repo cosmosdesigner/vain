@@ -32,6 +32,7 @@ export class Addons {
     this.lock = new AddonLock(join(directory, `addons-${profile}.lock.sqlite`));
     this.workspace = new Workspace(workspace);
     this.reserved = this.workspace.tools("disabled").map(({ definition }) => definition.name);
+    this.reserved.push("vain_inspect");
   }
 
   list() { return this.lock.list().map(summary); }

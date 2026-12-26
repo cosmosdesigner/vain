@@ -56,7 +56,8 @@ test("doctor reports availability and configured capabilities without exposing i
     const { stdout, stderr } = await run(profile);
     assert(!/private-|fab46612|wrong-digest|other-backend/.test(stdout + stderr));
     const report = JSON.parse(stdout);
-    const login = profile === "personal" ? "local-record-present-unverified" : "disabled-by-profile";
+    const login = profile === "work" ? "disabled-by-profile" :
+      process.platform === "darwin" ? "keychain-not-probed" : "local-record-present-unverified";
     assert.equal(report.login, login);
     assert.equal(report.profile, profile);
     assert.equal(report.runtime.supported, true);

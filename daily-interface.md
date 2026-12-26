@@ -162,3 +162,19 @@ ln -s "$PACK_DIR/package/build/terminal/cli.js" "$PACK_DIR/bin/vain"
 "$PACK_DIR/bin/vain" --help
 python3 tests/terminal-replay.py "$PACK_DIR/bin/vain" --temp-dir "$TEST_TMP" --launches 30
 ```
+## Installed product knowledge
+
+Ask “Quem és e como mudo de modelo?” or “How do I switch models?” in the
+composer. `/pin KEY` selects a candidate; “E agora?” distinguishes this from
+the last observed model. “Porque escolheste o anterior?” refers to the last
+work turn, not the help question. These local replies stay in the current
+view, not SQLite or the model transcript. After a restart, observations may
+be unavailable. Context remaining is the routing preview estimate, not usage.
+Use `manual sdk`, `manual auto` or `manual models` to request one topic.
+
+Set `VAIN_SELF_KNOWLEDGE=0` before launch to disable automatic resolution and
+mixed-request enrichment. Basic identity, secret refusal and explicit SDK
+queries remain. A trusted host passes a session-bound `Inspector` to
+`vain_inspect(reader, { scope: "model" })` or
+`vain_inspect(reader, { topic: "models" }, "pt")` from `@vain/sdk`. This does
+not add a guest capability. No query accepts a session ID or filesystem path.
