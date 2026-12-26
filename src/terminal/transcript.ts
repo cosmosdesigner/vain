@@ -69,6 +69,16 @@ export class Transcript {
     if (type === "error" && "message" in data) this.rows.push({ id, kind: "mark", text: data.message });
     if (type === "complete" && "status" in data) this.rows.push({ id, kind: "mark", text: `${data.status} · ${data.reason}` });
   }
+  /** Compact glanceable count of tool operations in the most recent turn. */
+  summary(): string {
+    let start = this.rows.length;
+    for (let i = this.rows.length - 1; i >= 0; i--) {
+      if (this.rows[i].kind === "you") { start = i + 1; break; }
+    }
+    const ops = this.rows.slice(start).filter((row) => row.kind === "tool").length;
+    return ops ? `${ops} operation${ops === 1 ? "" : "s"} this turn` : "";
+  }
+
   prepend(events: readonly RunEvent[]) {
     const older = new Transcript();
     for (const event of events) older.append(event);
@@ -106,7 +116,7 @@ export function rowDetail(row: Row, full?: string) {
   const header = rowTitle(row);
   if (row.kind !== "tool") return header;
   const diff = value.diff as { before?: string; after?: string; startLine?: number } | undefined;
-  if (row.tool === "patch" && diff && typeof diff.before === "string" && typeof diff.after === "string") {
+  if ((row.tool === "patch" || row.tool === "write") && diff && typeof diff.before === "string" && typeof diff.after === "string") {
     return `${header}\n@@ line ${typeof diff.startLine === "number" ? diff.startLine : "?"} @@\n${diff.before.split("\n").map((x) => `− ${x}`).join("\n")}\n${diff.after.split("\n").map((x) => `+ ${x}`).join("\n")}`;
   }
   if (row.tool === "run" && (typeof value.stdout === "string" || typeof value.stderr === "string")) {

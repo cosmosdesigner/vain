@@ -39,6 +39,16 @@ try {
       assert.match(await ask("Porque escolheste o anterior?"), /Sem observação/);
     }
     assert.equal(ui.providerRequested, false);
+    // Install from the packed catalog, with no SDK compiler or source checkout in the project.
+    await ui.addons();
+    const pick = label => ui.sheet.choices.find(choice => choice.label.includes(label)).choose();
+    await pick("Browse bundled");
+    await pick("vain-git");
+    await pick("Apply without granting");
+    const installed = (await ui.client.addons()).installed("vain-git");
+    assert.deepEqual(installed.grants, []);
+    assert.equal(ui.client.runnerStarts, 0);
+    console.log("PASS installed offline catalog: vain-git, no grants or runner starts");
   } finally { await ui.shutdown(); }
   execFileSync("python3", [join(original, "tests/knowledge-pty.py"), join(modules, ".bin/vain"), project, dir],
     { stdio: "inherit", timeout: 30000 });

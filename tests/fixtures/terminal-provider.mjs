@@ -49,7 +49,7 @@ if (process.argv[2] === "seed") {
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const { model, messages, tools, options } = JSON.parse(raw);
-      assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "run"]);
+      assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "run"]);
       assert.equal(options.num_ctx, 131072);
       const last = messages.findLast(({ role }) => role === "user").content;
       const allCalls = messages.flatMap(({ tool_calls }) => tool_calls ?? []);

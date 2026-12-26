@@ -31,6 +31,7 @@ try {
   }
   await chmod(join(stage, "build/terminal/cli.js"), 0o755);
   execFileSync(process.execPath, [join(root, "scripts/knowledge-index.mjs"), stage], { stdio: "inherit" });
+  execFileSync(process.execPath, [join(root, "scripts/addon-catalog.mjs"), stage], { stdio: "inherit" });
   const hashes = [];
   for (const cwd of [stage, join(stage, "packages/sdk")]) {
     const [{ filename }] = JSON.parse(execFileSync("npm", [
@@ -38,7 +39,7 @@ try {
     ], { cwd, encoding: "utf8" }));
     if (cwd === stage) {
       const entries = execFileSync("tar", ["-tzf", join(output, filename)], { encoding: "utf8" }).split("\n");
-      for (const file of ["manual.json", "build/product-index.json", "build/core/manual.js"]) {
+      for (const file of ["manual.json", "build/product-index.json", "build/core/manual.js", "build/addon-catalog.json"]) {
         if (!entries.includes(`package/${file}`)) throw new Error(`Missing package asset: ${file}`);
       }
     }

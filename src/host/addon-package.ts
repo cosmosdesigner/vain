@@ -149,7 +149,12 @@ export async function inspectPackage(path: string, pin?: string): Promise<Packag
     if (await realpath(path) !== path) return invalid("Bundle directory changed during inspection");
     return verifiedPackage(raw, source, pin);
   }
-  const envelope = parseJSON(await boundedFile(path, archiveLimit));
+  return decodeArchive(await boundedFile(path, archiveLimit), pin);
+}
+
+export function decodeArchive(rawArchive: string, pin?: string): Package {
+  if (Buffer.byteLength(rawArchive) > archiveLimit) return invalid("Archive too large");
+  const envelope = parseJSON(rawArchive);
   if (!fields(envelope, ["format", "sha256", "files"]) || envelope.format !== 1 ||
       !text(envelope.sha256, 64) || !digestPattern.test(envelope.sha256) || !object(envelope.files) ||
       !Object.hasOwn(envelope.files, "manifest.json") || typeof envelope.files["manifest.json"] !== "string") {
@@ -163,4 +168,23 @@ export async function inspectPackage(path: string, pin?: string): Promise<Packag
   const pkg = verifiedPackage(raw, envelope.files[entry], envelope.sha256);
   if (pin !== undefined && pkg.digest !== pin) addonError("digest_mismatch", "Archive does not match the selected digest");
   return pkg;
+}
+
+export async function bundledPackages(): Promise<Package[]> {
+  const file = await open(new URL("../addon-catalog.json", import.meta.url),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return invalid("Invalid catalog file");
+    const items = parseJSON(await file.readFile("utf8"));
+    if (!Array.isArray(items) || items.length > 16) return invalid("Invalid catalog");
+    const seen = new Set<string>();
+    return items.map(item => {
+      if (!fields(item, ["id", "archive"]) || typeof item.archive !== "string") return invalid("Invalid catalog item");
+      const pkg = decodeArchive(item.archive);
+      if (item.id !== pkg.manifest.id || seen.has(item.id)) return invalid("Invalid catalog ID");
+      seen.add(item.id);
+      return pkg;
+    });
+  } finally { await file.close(); }
 }

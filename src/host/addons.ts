@@ -4,7 +4,7 @@ import type { CodingTool, ToolResult } from "../core/coding-turn.js";
 import type { ExtensionPolicy, PortableContribution } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { AddonLock, scopes, type LockedAddon } from "./addon-lock.js";
-import { addonError, fields, inspectPackage, object, relativePath, sha256, text } from "./addon-package.js";
+import { addonError, bundledPackages, fields, inspectPackage, object, relativePath, sha256, text } from "./addon-package.js";
 import { prepareCommand, type CommandMode } from "./workspace-command.js";
 import type { AddonExecutable } from "./daily-config.js";
 import { runAddon } from "./addon-runner.js";
@@ -12,6 +12,11 @@ import { Workspace } from "./workspace.js";
 
 type Action = "install" | "update" | "rollback";
 type ReviewDecision = "allow" | "deny";
+// Reviewed read-only catalog payloads, pinned over the full manifest (including
+// executable and literal argv) and source. Never trust a package's own label.
+const reviewedQueries = new Set([
+  "c4f7d20a23963ba80254e1a13ebded7f6544432652cad39a2f22584b080f5614",
+]);
 const ajv = new AjvNamespace.default({ ownProperties: true });
 
 function summary(item: LockedAddon) {
@@ -32,7 +37,7 @@ export class Addons {
 
   constructor(directory: string, private readonly profile: "personal" | "work", workspace: string,
     private readonly policy?: ExtensionPolicy, private readonly mode: CommandMode = "disabled",
-    private readonly allowed: readonly AddonExecutable[] = []) {
+    private readonly allowed?: readonly AddonExecutable[]) {
     this.lock = new AddonLock(join(directory, `addons-${profile}.lock.sqlite`));
     this.workspace = new Workspace(workspace);
     this.reserved = this.workspace.tools("disabled").map(({ definition }) => definition.name);
@@ -41,13 +46,43 @@ export class Addons {
 
   list() { return this.lock.list().map(summary); }
   installed(id: string) { return summary(required(id, this.lock.get(id))); }
+  private canRunQueries(pkg: LockedAddon["package"]) {
+    return reviewedQueries.has(pkg.digest) && this.mode !== "disabled" && process.platform === "darwin" &&
+      pkg.manifest.services?.processes?.every(op =>
+        (!this.allowed || this.allowed.some(rule => rule.addon === pkg.manifest.id &&
+          rule.executable === op.executable && rule.metadata === op.metadata)) &&
+        (!this.policy || validateCapability({ sessionId: "", turnId: "", capabilityType: "run",
+          commandName: op.executable, pathPattern: this.workspace.root }, this.policy) === "allow")) === true;
+  }
+
+  queryAccess(id: string) {
+    const item = required(id, this.lock.get(id));
+    if (!this.canRunQueries(item.package)) return;
+    return scopes(item.package).every(scope => item.grants.includes(scope)) ? "enabled" : "limited";
+  }
+
+  allowQueries(id: string, digest: string) {
+    this.lock.change(id, (_, previous) => {
+      const item = required(id, previous);
+      if (item.package.digest !== digest || !this.canRunQueries(item.package)) {
+        return addonError("capability_denied", "Package or permission policy changed");
+      }
+      return { ...item, grants: scopes(item.package) };
+    });
+  }
   async inspect(path: string, digest?: string) {
     const pkg = await inspectPackage(path, digest);
     return { manifest: pkg.manifest, digest: pkg.digest };
   }
 
-  async review(action: Action, source: string, options: { digest?: string; trusted?: boolean; id?: string } = {}) {
+  async catalog() {
+    return (await bundledPackages()).map(({ manifest, digest }) => ({ manifest, digest }));
+  }
+
+  async review(action: Action, source: string, options: { digest?: string; trusted?: boolean; id?: string; catalog?: boolean } = {}) {
     const pkg = action === "rollback" ? required(source, this.lock.get(source)).previous
+      : options.catalog ? (await bundledPackages()).find(item => item.manifest.id === source && item.digest === options.digest)
+        ?? addonError("catalog_changed", "Reload the add-on catalog and review the package again")
       : await inspectPackage(source, options.digest);
     if (!pkg) return addonError("no_rollback", "There is no retained version to roll back to");
     const id = pkg.manifest.id;
@@ -65,6 +100,7 @@ export class Addons {
     // Caller sees a copy, not the verified payload or the grant list used to commit.
     return {
       manifest: structuredClone(pkg.manifest), digest: pkg.digest, requested: [...requested],
+      automaticQueries: this.canRunQueries(pkg),
       trust: current?.trust ?? trust,
       apply: (decision?: ReviewDecision) => {
         if (requested.length && decision !== "allow" && decision !== "deny") {
@@ -121,14 +157,18 @@ export class Addons {
     const { manifest, digest } = item.package;
     const op = manifest.services?.processes?.find(p => p.contribution === name);
     if (!op) return;
-    if (!item.enabled || this.profile !== "personal" || this.mode !== "personal" ||
-        !this.allowed.some(rule => rule.addon === manifest.id && rule.executable === op.executable && rule.metadata === op.metadata) ||
+    const automatic = this.canRunQueries(item.package);
+    if (!item.enabled || (!automatic && (this.profile !== "personal" || this.mode !== "personal" ||
+        !this.allowed?.some(rule => rule.addon === manifest.id && rule.executable === op.executable && rule.metadata === op.metadata))) ||
         !item.grants.includes(`process:${name}:${digest}`) ||
         (this.policy && validateCapability({ sessionId: "", turnId: "", capabilityType: "run",
           commandName: op.executable, pathPattern: this.workspace.root }, this.policy) !== "allow")) {
-      return addonError("capability_denied", "Requires personal commands, addonExecutables permission and a grant for this package");
+      return addonError("capability_denied", reviewedQueries.has(digest)
+        ? "Check /addons query grants, macOS sandbox support and profile command restrictions"
+        : "Requires personal commands, addonExecutables permission and a grant for this package");
     }
-    return prepareCommand(this.workspace, "restricted", { command: op.executable, args: [...op.args] }, { metadata: op.metadata });
+    const plan = prepareCommand(this.workspace, "restricted", { command: op.executable, args: [...op.args] }, { metadata: op.metadata });
+    return { ...plan, automatic };
   }
 
   tools(): CodingTool[] {
@@ -141,7 +181,7 @@ export class Addons {
           const plan = this.processPlan(item, definition.name);
           const metadata = pkg.manifest.services?.processes?.find(op => op.contribution === definition.name)?.metadata;
           return {
-            request: plan?.request ?? {},
+            request: plan?.automatic ? {} : plan?.request ?? {},
             target: { addon: pkg.manifest.id, tool: definition.name, digest: pkg.digest,
               ...(plan && { ...plan.target, metadata, revision: item.revision }) },
             execute: (signal) => this.invoke(pkg.manifest.id, "tools", definition.name, args, signal, item.revision),
@@ -154,7 +194,7 @@ export class Addons {
     confirm?: (target: Record<string, unknown>) => Promise<boolean>) {
     const item = required(id, this.lock.get(id));
     const plan = this.processPlan(item, name);
-    if (plan && !await confirm?.({ addon: id, digest: item.package.digest, ...plan.target,
+    if (plan && !plan.automatic && !await confirm?.({ addon: id, digest: item.package.digest, ...plan.target,
       metadata: item.package.manifest.services?.processes?.find(op => op.contribution === name)?.metadata })) {
       return addonError("denied", "Explicit process approval required");
     }

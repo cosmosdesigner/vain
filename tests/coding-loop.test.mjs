@@ -58,7 +58,7 @@ test("scripted DTO turn succeeds with exactly four built-ins and no add-ons", as
   assert.equal(before["USER-NOTE.txt"], after["USER-NOTE.txt"]);
   for (const [path, oldText, newText] of changes) assert.equal(after[path], starting[path].replace(oldText, newText));
   for (const request of provider.requests) {
-    assert.deepEqual(request.tools.map(({ name }) => name), ["read", "search", "patch", "run"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["read", "search", "patch", "write", "run"]);
     assert.equal(request.messages.some(({ content }) => /line.count/i.test(content)), false);
   }
   const history = provider.requests.at(-1).messages;
@@ -185,6 +185,64 @@ test("malformed and incomplete calls, duplicate IDs, repeated failures and budge
   assert.equal(rounds.outcome.reason, "model_round_budget");
   assert.equal(rounds.provider.requests.length, 1);
   await assert.rejects(() => readFile(join(directory, "untouched.txt")), { code: "ENOENT" });
+});
+
+test("a verified create supersedes an earlier missing read and completes the turn", async (t) => {
+  const directory = await fixture(t);
+  const { outcome, results } = await turn(directory, [
+    batch(call("read", { path: "cavalos.md" })),
+    batch(call("patch", { path: "cavalos.md", expectedHash: null, oldText: "", newText: "# Cavalos\n\n- one\n- two" })),
+    batch(call("read", { path: "cavalos.md" })), final,
+  ], { approve: allow });
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.reason, "final_answer");
+  assert.equal(results[0].code, "missing_path");
+  assert.equal(results[1].created, true);
+  assert.equal(results[1].verified, true);
+  assert.equal(results[2].ok, true);
+  assert.equal(await readFile(join(directory, "cavalos.md"), "utf8"), "# Cavalos\n\n- one\n- two");
+});
+
+test("an unrecovered missing read still blocks the turn", async (t) => {
+  const directory = await fixture(t);
+  const { outcome, results } = await turn(directory, [
+    batch(call("read", { path: "never-created.md" })), final,
+  ], { approve: allow });
+  assert.equal(outcome.status, "blocked");
+  assert.equal(outcome.reason, "unresolved_tool_failures");
+  assert.equal(results[0].code, "missing_path");
+  await assert.rejects(() => readFile(join(directory, "never-created.md")), { code: "ENOENT" });
+});
+
+test("write creates a new file and refuses to overwrite an existing one", async (t) => {
+  const directory = await fixture(t);
+  const create = await turn(directory, [
+    batch(call("read", { path: "cavalos.md" })),
+    batch(call("write", { path: "cavalos.md", content: "# Cavalos\n\n- one" })), final,
+  ], { approve: allow });
+  assert.equal(create.outcome.status, "completed");
+  assert.equal(create.outcome.reason, "final_answer");
+  assert.equal(create.results[0].code, "missing_path");
+  assert.equal(create.results[1].created, true);
+  assert.equal(create.results[1].verified, true);
+  assert.equal(await readFile(join(directory, "cavalos.md"), "utf8"), "# Cavalos\n\n- one");
+  const existing = (await snapshot(directory))["src/account.ts"];
+  const refuse = await turn(directory, [
+    batch(call("write", { path: "src/account.ts", content: "overwritten" })), final,
+  ], { approve: allow });
+  assert.equal(refuse.results[0].code, "stale_file");
+  assert.equal(await readFile(join(directory, "src/account.ts"), "utf8"), existing);
+});
+
+test("write to an existing binary file fails as stale without reading it", async (t) => {
+  const directory = await fixture(t);
+  await writeFile(join(directory, "data.bin"), Buffer.from([0, 1, 0, 2, 0, 255]));
+  const { outcome, results } = await turn(directory, [
+    batch(call("write", { path: "data.bin", content: "text" })), final,
+  ], { approve: allow });
+  assert.equal(results[0].code, "stale_file");
+  assert.deepEqual(await readFile(join(directory, "data.bin")), Buffer.from([0, 1, 0, 2, 0, 255]));
+  assert.equal(outcome.status, "blocked");
 });
 
 test("nonzero command result includes bounded stdout/stderr, cwd and exit code, not success", { skip: process.platform === "win32" }, async (t) => {

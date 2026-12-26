@@ -71,6 +71,9 @@ test("SDK projection is passive and profile scoped", async (t) => {
   assert.equal(bound.inspect("capabilities").value.openai.access, "restricted");
   const personal = (await fixture(t, "personal")).client;
   assert.equal(personal.inspection().inspect("tools").value.tools.find(t => t.id === "run").access, "approval");
+  assert.equal(personal.inspection().inspect("tools").value.tools.find(t => t.id === "write").access, "scoped");
+  const approving = (await fixture(t, "personal", [], { approveWrites: true })).client;
+  assert.equal(approving.inspection().inspect("tools").value.tools.find(t => t.id === "write").access, "approval");
   assert.equal(client.runnerStarts + metrics.discoveryRequests + metrics.turnInferenceCalls, 0);
 });
 
@@ -149,7 +152,7 @@ test("mixed request can invoke the bounded tool, then return to normal four-tool
   assert.match(requests[0].messages[0].content, /"scope":"version"/);
   assert.equal(JSON.parse(requests[1].messages.at(-1).content).fact.source, "package");
   await run("Read the fixture");
-  assert.equal(requests[2].tools.length, 4);
+  assert.equal(requests[2].tools.length, 5);
   assert.doesNotMatch(requests[2].messages[0].content, /Vain facts/);
 });
 
@@ -194,7 +197,7 @@ test("Auto skips unavailable model; observations survive questions but not other
     (cancel ?? new AbortController()).signal, info => routed(info.session));
   assert.equal((await run("Explica esta função", undefined, undefined, id => first = id)).status, "completed");
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].tools.length, 4);
+  assert.equal(requests[0].tools.length, 5);
   const a = client.inspection(first, "beta");
   assert.equal(a.inspect("model").value.effective, "alpha");
   assert.equal(a.inspect("model").value.requested, "beta");

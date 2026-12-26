@@ -148,9 +148,16 @@ export class Workspace {
   private planPatch(path: string, expectedHash: string | null, oldText: string, newText: string) {
     const filename = this.locate(path, true);
     let before: ReturnType<Workspace["text"]> | undefined;
-    try { before = this.text(filename); }
-    catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
-    if ((before?.hash ?? null) !== expectedHash) fail("stale_file", "File changed; read it again before editing");
+    if (expectedHash === null) {
+      // A create must not read the existing content: a binary or too-large
+      // file is still a stale target and must never be read or overwritten.
+      try { lstatSync(filename); fail("stale_file", "File changed; read it again before editing"); }
+      catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+    } else {
+      try { before = this.text(filename); }
+      catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+      if ((before?.hash ?? null) !== expectedHash) fail("stale_file", "File changed; read it again before editing");
+    }
     const crlf = before?.content.includes("\r\n") && !before.content.replaceAll("\r\n", "").includes("\n");
     if (crlf) {
       oldText = oldText.replace(/\r?\n/g, "\r\n");
@@ -210,7 +217,13 @@ export class Workspace {
       try { unlinkSync(temporary); }
       catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
     }
-    return result;
+    // Verify the visible file, not just the temporary bytes. Never replay a
+    // write if the target was replaced or became unsafe after publication.
+    try {
+      if (this.text(this.locate(path)).hash === result.afterHash) return { ...result, verified: true };
+    } catch { /* Publication already happened; its outcome is uncertain. */ }
+    return { ok: false, path, code: "patch_outcome_unknown",
+      message: "Could not verify the published file. Inspect it before any further edit; do not repeat the write." };
   }
 
   reconcilePatch(target: Record<string, unknown>, intent?: Record<string, unknown>) {
@@ -238,7 +251,7 @@ export class Workspace {
     } catch {
       return { ...target, ok: false, code: "patch_outcome_unknown", message: "File could not be inspected safely; no patch was replayed." };
     }
-    if (currentHash === plan.afterHash) return { ...plan, reconciled: true };
+    if (currentHash === plan.afterHash) return { ...plan, reconciled: true, verified: true };
     return { ...target, ok: false, beforeHash: plan.beforeHash, afterHash: plan.afterHash, currentHash,
       code: currentHash === plan.beforeHash ? "patch_not_applied" : "patch_conflict",
       message: "No patch was replayed. Read the current file before editing." };
@@ -249,7 +262,7 @@ export class Workspace {
       ({ type: "object", properties, required, additionalProperties: false });
     return [
       {
-        definition: { name: "read", description: "Read a bounded UTF-8 file excerpt, with line numbers as range metadata and full-file SHA-256 hash.",
+        definition: { name: "read", description: 'Read UTF-8 text and full-file hash instead of cat. Example: {"path":"notes.md"}. Use search to discover unknown paths.',
           capabilityType: "read", inputSchema: schema({ path: pathSchema, startLine: lineSchema, endLine: lineSchema }, ["path"]) },
         prepare: (input) => {
           const { path, startLine, endLine } = input as { path: string; startLine?: number; endLine?: number };
@@ -258,7 +271,7 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "search", description: "List workspace files or find literal text with line numbers. Path defaults to '.'.",
+        definition: { name: "search", description: 'List files with {} instead of ls, or find literal text with {"query":"example"}. Path defaults to workspace root.',
           capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 } }, []) },
         prepare: (input) => {
           const { path = ".", query } = input as { path?: string; query?: string };
@@ -267,7 +280,7 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "patch", description: "Replace a unique exact oldText with newText using expectedHash from read. Use empty oldText for an empty file. To create a file use null expectedHash and empty oldText; parent must exist.",
+        definition: { name: "patch", description: 'Edit an existing file: replace unique oldText with newText using expectedHash from read. Use write for a new file. Verified hash checks bytes, not task completeness.',
           capabilityType: "write", inputSchema: schema({ path: pathSchema, expectedHash: { anyOf: [{ type: "string", pattern: "^[0-9a-f]{64}$" }, { type: "null" }] }, oldText: textSchema, newText: textSchema },
             ["path", "expectedHash", "oldText", "newText"]) },
         prepare: (input) => {
@@ -282,7 +295,21 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "run", description: "Run an executable with literal arguments (no implicit shell) in a workspace directory. Example: command npm, args [\"test\"], cwd \".\".",
+        definition: { name: "write", description: 'Atomically create a new UTF-8 file from content. Fails if the path already exists; use patch with the hash from read to edit it. Example: {"path":"notes.md","content":"# Notes"}.',
+          capabilityType: "write", inputSchema: schema({ path: pathSchema, content: textSchema }, ["path", "content"]) },
+        prepare: (input) => {
+          const { path, content } = input as { path: string; content: string };
+          let plan: ReturnType<Workspace["planPatch"]>;
+          return { request: { capabilityType: "write", pathPattern: this.locate(path, true) }, target: { path },
+            plan: () => {
+              plan = this.planPatch(path, null, "", content);
+              return { patch: plan.result, stage: plan.stage };
+            },
+            execute: async () => this.applyPatch(path, plan) };
+        },
+      },
+      {
+        definition: { name: "run", description: 'Executable name only; separate literal arguments, no shell. Example: {"command":"npm","args":["test"],"cwd":"."}. Prefer search/read/patch for files.',
           capabilityType: "run", inputSchema: schema({
             command: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$" },
             args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 1024, pattern: "^[^\\u0000]*$" } },

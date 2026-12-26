@@ -16,7 +16,7 @@ const builder = fileURLToPath(new URL("./fixtures/line-count/build.mjs", import.
 const interruption = fileURLToPath(new URL("./fixtures/interrupt-addon-update.mjs", import.meta.url));
 const id = "line-count";
 const args = JSON.stringify({ path: "notes/file.txt" });
-const core = ["read", "search", "patch", "run"];
+const core = ["read", "search", "patch", "write", "run"];
 const cap = (pathPattern) => ({ type: "read", pathPattern });
 const checked = (result) => {
   assert.ifError(result.error);

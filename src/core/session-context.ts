@@ -98,7 +98,7 @@ function fold(summary: TurnSummary, group: Group) {
   for (const pair of group.pairs) {
     const { name, raw, parsed } = pairData(pair);
     if (!parsed) continue;
-    if (name === "patch" && (parsed.changed || parsed.ok === false)) {
+    if ((name === "patch" || name === "write") && (parsed.changed || parsed.ok === false)) {
       const { path, beforeHash, afterHash, currentHash, code, ok } = parsed;
       const diff = (parsed.diff ?? {}) as Record<string, unknown>;
       const args = object(raw);

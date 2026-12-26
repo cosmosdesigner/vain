@@ -6,6 +6,7 @@ import type { InternalRequest, StreamEvent, StreamProvider } from "../providers/
 import type { Decision, PolicyDecisionRequest, RunEvent, SessionStore, ToolDefinition } from "../sdk/index.js";
 import { buildContext, checkModelBudget, type ModelBudget } from "./session-context.js";
 import { orderCalls } from "./call-order.js";
+import { argumentHint, ToolProgress } from "./tool-recovery.js";
 
 type Call = Extract<StreamEvent, { type: "tool-call" }>;
 export type ToolResult = { ok: boolean; code?: string; [key: string]: unknown };
@@ -179,7 +180,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
   const definitions = (tools: readonly CodingTool[]) =>
     tools.map(({ definition: { name, description, inputSchema } }) => ({ name, description, inputSchema }));
   const failures = new Map<string, number>();
-  const unresolved = new Set<string>();
+  const progress = new ToolProgress();
   const seenCallIds = new Set(journal.flatMap(({ type, callId }) => type === "tool-call" && callId ? [callId] : []));
   const runKey = ({ command, args, cwd }: Record<string, unknown>) => JSON.stringify([command, args, cwd]);
   const isSkipped = (target: Record<string, unknown>) => journal.some(({ type, data }) =>
@@ -191,13 +192,8 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
   };
   const track = (call: Call, result: ToolResult, target: Record<string, unknown>) => {
     const targetKey = Object.keys(target).length ? call.name === "run" ? runKey(target) : JSON.stringify(stable(target)) : "";
-    const key = JSON.stringify([call.name, targetKey]);
-    if (result.ok) {
-      unresolved.delete(key);
-      unresolved.delete(JSON.stringify([call.name, ""]));
-      return false;
-    }
-    unresolved.add(key);
+    progress.record(call, result, target, JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
+    if (result.ok) return false;
     let identity: unknown = call.argumentsRaw;
     try { identity = stable(JSON.parse(call.argumentsRaw)); } catch { /* malformed input */ }
     const fingerprint = JSON.stringify([call.name, identity, result.code]);
@@ -218,7 +214,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
       if (!tool) throw new ToolError("unknown_tool", `Unknown tool: ${call.name}`);
       let args: unknown;
       try { args = JSON.parse(call.argumentsRaw); }
-      catch { throw new ToolError("malformed_arguments", "Tool arguments are not valid JSON"); }
+      catch { throw new ToolError("malformed_arguments", `Expected a JSON object. ${argumentHint(call.name)}`); }
       let validate = validators.get(tool.definition);
       if (!validate) {
         validate = ajv.compile(tool.definition.inputSchema);
@@ -227,11 +223,13 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
         ajv.removeSchema(tool.definition.inputSchema);
         validators.set(tool.definition, validate);
       }
-      if (!validate(args)) throw new ToolError("invalid_arguments", ajv.errorsText(validate.errors));
+      if (!validate(args)) throw new ToolError("invalid_arguments", `${ajv.errorsText(validate.errors)}. ${argumentHint(call.name)}`);
       const prepared = tool.prepare(args as Record<string, unknown>);
       target = prepared.target;
       const request = { sessionId, turnId, ...prepared.request };
-      if (call.name === "run" && isSkipped(target)) {
+      if ((call.name === "patch" || call.name === "write") && progress.uncertainWrite(target.path)) {
+        result = { ok: false, code: "patch_outcome_unknown", message: "Prior write could not be verified. Stop and inspect the file." };
+      } else if (call.name === "run" && isSkipped(target)) {
         result = { ...target, ok: false, code: "recovery_skip", exitCode: null, signal: null,
           message: "The user chose not to repeat this command with an unknown outcome." };
       } else if (!await authorize(services.decide(request), { ...request, callId, target })) {
@@ -311,7 +309,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
           retries.set(callId, retry.callId);
         }
       } else {
-        result = call.name === "patch" ? durable!.reconcilePatch(target, data.intent)
+        result = call.name === "patch" || call.name === "write" ? durable!.reconcilePatch(target, data.intent)
           : { ...target, ok: false, code: "interrupted_tool", message: "Tool result not recorded before interruption." };
         await emit("tool-result", resultData(result, target), callId);
       }
@@ -402,7 +400,7 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
       signal.throwIfAborted();
       if (pending.length === 0) {
         if (!answer.trim()) throw new ToolError("empty_response", "Model completed without an answer or tool call");
-        return unresolved.size
+        return progress.blocked
           ? await finish("blocked", "unresolved_tool_failures")
           : await finish("completed", "final_answer");
       }

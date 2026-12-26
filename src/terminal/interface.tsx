@@ -1,12 +1,20 @@
 import { Box, Static, Text, useApp, useInput, usePaste, useStdout, useWindowSize, type Key } from "ink";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { basename } from "node:path";
-import { answerLines, wrapProse } from "./answer.js";
+import { answerLines, wrapProse, type AnswerLine } from "./answer.js";
 import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
 import type { Conversation, Sheet } from "./conversation.js";
 import { rowTitle, type Row } from "./transcript.js";
 import { glyph, theme } from "./theme.js";
+
+function MarkdownLine({ line: { text, style, spans } }: { line: AnswerLine }) {
+  return <Text bold={style === "heading"} dimColor={style === "quote"} color={style === "code" ? theme.code : undefined}>
+    {spans ? spans.map(({ text, mark }, i) => <Text key={i} bold={mark === "bold"} italic={mark === "italic"}
+      strikethrough={mark === "strike"} underline={mark === "link"}
+      color={mark === "code" ? theme.code : mark === "link" ? theme.accent : undefined}>{text}</Text>) : text || " "}
+  </Text>;
+}
 
 const help = `# Conversation
 - /help — show commands and shortcuts.
@@ -346,8 +354,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
    return <Box flexDirection="column" height={scrollback ? undefined : Math.max(1, height)} width={width}>
     {scrollback && <Static items={printed}>{({ id, text }) =>
       <Box key={id} flexDirection="column" width={width}>
-        {answerLines(text, width).map(({ text: line, style }, i) =>
-          <Text key={i} bold={style === "heading"} color={style === "code" ? "cyan" : undefined}>{line || " "}</Text>)}
+        {answerLines(text, width).map((line, i) => <MarkdownLine key={i} line={line} />)}
         <Text>{" "}</Text>
       </Box>}
     </Static>}
@@ -365,15 +372,14 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
            <Text><Text color={theme.accent}>{glyph.prompt} </Text>{cut(promptInput.current.value.slice(-Math.max(1, width - 3)), width - 2)}</Text>
          </> : <>
            <Text color={theme.muted}>{cut(`Esc back  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>
-          {detail.slice(detailTop, detailTop + selectHeight).map(({ text, style }, i) =>
-            <Text key={i} bold={style === "heading"}>{text || " "}</Text>)}
+          {detail.slice(detailTop, detailTop + selectHeight).map((line, i) => <MarkdownLine key={i} line={line} />)}
         </>}
       </> : details ? (rows.length
         ? <History rows={rows} version={version} position={position} width={width} count={historyCount} />
          : <Text color={theme.muted}>No messages yet  ·  /help for keys</Text>)
-        : answers.slice(answerTop, answerTop + bodyHeight).map(({ key, text, style, prompt }) => prompt
+        : answers.slice(answerTop, answerTop + bodyHeight).map(({ key, text, prompt, ...line }) => prompt
            ? <Box key={key} justifyContent="flex-end"><Text color={theme.accent}>{text || " "}</Text></Box>
-           : <Text key={key} bold={style === "heading"} color={style === "code" ? theme.code : undefined}>{text || " "}</Text>)}
+           : <MarkdownLine key={key} line={{ text, ...line }} />)}
      </Box>}
      {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
        : feedbackLines.map((line, i) => <Text key={i} color={theme.muted}>{line || " "}</Text>)}

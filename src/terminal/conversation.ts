@@ -209,7 +209,7 @@ export class Conversation {
          this.notice = `${result.status} · ${result.reason}` +
           (result.reason.includes("failure") || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
           (this.paused ? " · /go to release queue" : "");
-         this.feedback = result.status === "completed" ? "" :
+         this.feedback = result.status === "completed" ? this.transcript.summary() :
            result.reason === "empty_response" ? "The model did not return a final answer." :
            result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.";
          this.feedbackTone = result.status === "cancelled" ? "warning" : result.status === "completed" ? "info" : "error";
@@ -298,18 +298,36 @@ export class Conversation {
       this.changed();
     };
     const json = (title: string, value: unknown) => this.showDetail(title, () => JSON.stringify(value, null, 2));
-    const review = async (action: "install" | "update" | "rollback", source: string, selectedId?: string) => {
+    const review = async (action: "install" | "update" | "rollback", source: string, selectedId?: string, catalogDigest?: string) => {
       this.canSwitch();
-      const { apply, ...preview } = await host.review(action, source, { id: selectedId });
+      const { apply, ...preview } = await host.review(action, source, {
+        id: selectedId, catalog: catalogDigest !== undefined, digest: catalogDigest,
+      });
       const { id, version } = preview.manifest;
       const label = preview.manifest.services ? "service" : "read";
       const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · review new ${label} grants` : "");
       const activate = async (grants: "allow" | "deny") => {
         this.canSwitch();
         const installed = apply(grants);
-        json(`${id} @ ${installed.manifest.version} · ${action}`, installed);
+        const processes = installed.manifest.services?.processes;
+        if (preview.automaticQueries) {
+          this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
+            (host.queryAccess(id) === "enabled" ? "Local queries enabled · no further prompts." :
+              "Queries limited. Use /addons to enable local queries.") + "\n\n" +
+            installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
+        } else if (processes?.length) {
+          const rules = new Map(processes.map(({ executable, metadata }) =>
+            [JSON.stringify([executable, metadata]), { addon: id, executable, metadata }]));
+          this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
+            "Process commands require personal mode and individual approval. Check profiles.personal.addonExecutables in your private config and restart after changes:\n" +
+            JSON.stringify([...rules.values()], null, 2) + "\n\n" +
+            installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
+        } else json(`${id} @ ${installed.manifest.version} · ${action}`, installed);
       };
       const confirm = () => choose(heading, [
+        ...(preview.automaticQueries && preview.requested.length ? [{
+          label: "Apply and enable local read-only queries · no further prompts", choose: () => activate("allow"),
+        }] : []),
         { label: "Inspect manifest, digest and requested scopes", choose: () => {
           this.dismiss();
           // Detail is read-only; Enter returns to the choices without changing the decision.
@@ -317,7 +335,7 @@ export class Conversation {
           this.changed();
         } },
         { label: preview.requested.length ? `Apply without granting new ${label} scopes` : "Apply", choose: () => activate("deny") },
-        ...(preview.requested.length ? [{ label: `Apply and grant all listed new ${label} scopes`, choose: () => activate("allow") }] : []),
+        ...(preview.requested.length && !preview.automaticQueries ? [{ label: `Apply and grant all listed new ${label} scopes`, choose: () => activate("allow") }] : []),
         { label: "Cancel", choose: list },
       ]);
       confirm();
@@ -352,6 +370,10 @@ export class Conversation {
       const item = host.installed(id);
       const { enabled, grants, manifest } = item;
       choose(`${id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${item.trust}`, [
+        ...(host.queryAccess(id) === "limited" ? [{
+          label: "Enable all local read-only queries · no further prompts",
+          choose: () => { this.canSwitch(); host.allowQueries(id, item.digest); manage(id); },
+        }] : []),
         { label: "Inspect installed manifest, digest and grants", choose: () => json(id, item) },
         { label: enabled ? "Disable" : "Enable", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
         { label: "Update · select archive or bundle", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
@@ -381,6 +403,19 @@ export class Conversation {
       return prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input));
     }
     choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} installed`, [
+      { label: "Browse bundled add-ons · offline", choose: async () => {
+        const catalog = await host.catalog();
+        this.canSwitch();
+        choose("Bundled add-ons · select to review", [...catalog.map(({ manifest, digest }) => {
+          const current = packages.find(p => p.manifest.id === manifest.id);
+          const installed = current?.manifest.version === manifest.version;
+          const action = current ? "update" : "install";
+          return {
+            label: `${manifest.name} · ${manifest.id} @ ${manifest.version} · ${installed ? "installed" : action}`,
+            choose: () => installed ? manage(manifest.id) : review(action, manifest.id, manifest.id, digest),
+          };
+        }), { label: "Back to add-ons", choose: list }]);
+      } },
       { label: "Inspect a bundle or archive", choose: () => prompt("Bundle or archive path", async (path) =>
         json("Package inspection", await host.inspect(path))) },
       { label: "Install a bundle or archive", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
@@ -442,7 +477,7 @@ export class Conversation {
   }
   tools(changes: boolean) {
     this.dismiss();
-    const rows = this.transcript.rows.filter((row) => row.kind === "tool" && (!changes || row.tool === "patch" && row.text === "changed"));
+    const rows = this.transcript.rows.filter((row) => row.kind === "tool" && (!changes || (row.tool === "patch" || row.tool === "write") && row.text === "changed"));
     this.sheet = { title: changes ? "Changes · loaded transcript" : "Tools · loaded transcript", choices: rows.toReversed()
       .map((row) => ({ label: `${row.tool} ${row.target ?? ""} · ${row.text}`, choose: () => void this.expand(row).catch((e: unknown) => this.report(e)) })) };
     this.changed();

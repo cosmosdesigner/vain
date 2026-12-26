@@ -11,6 +11,7 @@
   "files": [
     "build/**/*.js",
     "build/product-index.json",
+    "build/addon-catalog.json",
     "manual.json",
     "release.md",
     "daily-interface.md",
@@ -20,7 +21,7 @@
   "packageManager": "pnpm@10.x",
   "scripts": {
     "pack:release": "node scripts/pack-release.mjs",
-    "build": "tsc -b tsconfig.json && node scripts/knowledge-index.mjs && node -e \"require('node:fs').chmodSync('build/terminal/cli.js', 0o755)\"",
+    "build": "tsc -b tsconfig.json && node scripts/knowledge-index.mjs && node scripts/addon-catalog.mjs && node -e \"require('node:fs').chmodSync('build/terminal/cli.js', 0o755)\"",
     "build:dev": "tsc -b tsconfig.json && pnpm run build --filter @vain/sdk && pnpm run test",
     "typecheck": "tsc --noEmit",
     "test": "pnpm run build && node --test tests/*.test.mjs",

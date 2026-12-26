@@ -44,6 +44,29 @@ const base = { id: "fixture", name: "Fixture", version: "1.0.0", sdkVersion: 1, 
   entry: "fixture.js", contributions: { tools: [], commands: [command] } };
 const guest = body => `globalThis.vainAddon = {invoke(name, input, host) { ${body} }}`;
 
+test("offline catalog installs via TUI review without compilation or automatic grants", async t => {
+  const { root, host } = await setup(t);
+  const ui = new Conversation(root, join(root, "../state"), "personal");
+  t.after(() => ui.shutdown());
+  const pick = label => ui.sheet.choices.find(c => c.label.includes(label)).choose();
+  await ui.addons();
+  await pick("Browse bundled");
+  await pick("vain-git");
+  assert.deepEqual(host.list(), []);
+  await assert.rejects(host.review("install", "vain-git", { catalog: true, digest: "0".repeat(64) }),
+    { code: "catalog_changed" });
+  await pick("Apply without granting");
+  assert.deepEqual(host.installed("vain-git").grants, []);
+  assert.equal(host.tools().length, 5);
+  assert.equal(ui.client.runnerStarts, 0);
+  if (process.platform !== "darwin") return;
+  assert.match(ui.sheet.detail(), /Queries limited/);
+  await ui.addons();
+  await pick("vain-git");
+  await pick("Enable all local");
+  assert.equal(host.queryAccess(git.id), "enabled");
+});
+
 test("generic search and storage grants are separate, scoped and revocable", async t => {
   const { host, root, open, pack } = await setup(t);
   const other = await open("other");
@@ -91,11 +114,57 @@ test("service validation rejects arbitrary executable paths and undeclared opera
   await assert.rejects(host.command("fixture", "query", {}), { code: "capability_denied" });
 });
 
+for (const kind of ["work", "personal"]) test(`bundled queries without prompts: ${kind}`,
+  { skip: process.platform !== "darwin" }, async t => {
+    const { root: repo, pack } = await setup(t);
+    const state = join(repo, "../state");
+    await writeFile(join(state, "config.json"), JSON.stringify({ models: [] }));
+    const root = kind === "work" ? join(repo, "../other") : repo;
+    if (kind === "work") await mkdir(root);
+    execFileSync(git.services.processes[0].executable, ["init", "-q", "-b", "fixture"], {
+      cwd: root, env: { HOME: root, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    const ui = new Conversation(root, state, kind);
+    t.after(() => ui.shutdown());
+    await ui.addons();
+    await ui.sheet.choices[0].choose();
+    await ui.sheet.choices.find(c => c.label.includes(git.id)).choose();
+    assert.match(ui.sheet.choices[0].label, /Apply and enable/);
+    await ui.sheet.choices[0].choose();
+    const host = await ui.client.addons();
+    assert.equal(host.queryAccess(git.id), "enabled");
+    assert.equal((await host.command(git.id, "branches", {})).ok, true);
+    const provider = new ScriptedProvider([
+      [{ type: "tool-call", name: "git_branches", argumentsRaw: "{}" }, { type: "complete" }],
+      [{ type: "delta", content: "done" }, { type: "complete" }],
+    ]);
+    const app = await createCodingApplication({ workspace: root, provider, addons: host, profile: { kind } });
+    t.after(() => app.close());
+    let prompts = 0;
+    await app.runTurn({ instruction: "Quais os branches que tenho?", sessionId: "fixture", model: "fixture",
+      approve: () => { prompts++; return "deny"; } });
+    assert.equal(prompts, 0);
+    assert.equal(host.runnerStarts, 2);
+    const denied = new Addons(state, kind, root, { capabilities: [] }, "restricted");
+    await assert.rejects(denied.command(git.id, "branches", {}), { code: "capability_denied" });
+    const source = await readFile(new URL("../addons/vain-git/entry.js", import.meta.url), "utf8");
+    const changed = await pack({ ...git, name: "Modified Git", version: "2.0.0" }, source);
+    assert.equal((await host.review("update", changed)).automaticQueries, false);
+    for (const [mode, rules] of [["disabled", undefined], ["personal", []]]) {
+      const blocked = new Addons(state, kind, root, undefined, mode, rules);
+      await assert.rejects(blocked.command(git.id, "branches", {}), { code: "capability_denied" });
+    }
+    const { digest } = host.installed(git.id);
+    host.grant(git.id, `process:branches:${digest}`, false);
+    await assert.rejects(host.command(git.id, "branches", {}), { code: "capability_denied" });
+    assert.equal(host.queryAccess(git.id), "limited");
+  });
+
 test("standalone Git add-on: grant, approval, profile and revision checks", async t => {
   const { host, root, open, pack } = await setup(t);
   const work = await open("other", "work");
   const source = await readFile(new URL("../addons/vain-git/entry.js", import.meta.url), "utf8");
-  const file = await pack(git, source);
+  const file = await pack(git, source + "\n// external variant");
   const install = async h => (await h.review("install", file)).apply("allow");
   await install(work);
   await assert.rejects(work.command(git.id, "status", {}, undefined, async () => true), { code: "capability_denied" });

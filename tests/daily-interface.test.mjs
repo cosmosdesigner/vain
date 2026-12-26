@@ -164,6 +164,49 @@ test("transcript joins an older call with its persisted result and expands full 
   assert.match(rowDetail(t.rows[0], '{"ok":true,"diff":{"startLine":8,"before":"old","after":"new"}}'), /@@ line 8 @@\n− old\n\+ new/);
 });
 
+test("transcript expands a write creation diff like a patch", () => {
+  const t = new Transcript();
+  const ids = { sessionId: "s", turnId: "t", callId: "c" };
+  t.append({ ...ids, id: "result", type: "tool-result", data: {
+    result: '{"ok":true,"changed":true,"created":true,"verified":true}', outputRef: { id: "full", bytes: 5000 } } });
+  t.prepend([{ ...ids, id: "call", type: "tool-call", data: { toolName: "write", argumentsRaw: '{"path":"notes.md","content":"# Notes"}' } }]);
+  assert.equal(t.rows[0].tool, "write");
+  assert.equal(t.rows[0].text, "changed");
+  const detail = rowDetail(t.rows[0], '{"ok":true,"diff":{"startLine":1,"before":"","after":"# Notes"}}');
+  assert.match(detail, /@@ line 1 @@/);
+  assert.match(detail, /\+ # Notes/);
+});
+
+test("changes view lists write creations alongside patches, not unchanged reads", () => {
+  const conversation = new Conversation("/workspace", "/state", "personal");
+  const ids = { sessionId: "s", turnId: "t", callId: "w" };
+  conversation.transcript.append({ ...ids, id: "call", type: "tool-call", data: { toolName: "write", argumentsRaw: '{"path":"notes.md","content":"# Notes"}' } });
+  conversation.transcript.append({ ...ids, id: "result", type: "tool-result", data: { result: '{"ok":true,"changed":true,"created":true}' } });
+  const r = { ...ids, callId: "r" };
+  conversation.transcript.append({ ...r, id: "call2", type: "tool-call", data: { toolName: "read", argumentsRaw: '{"path":"notes.md"}' } });
+  conversation.transcript.append({ ...r, id: "result2", type: "tool-result", data: { result: '{"ok":true}' } });
+  conversation.tools(true);
+  const labels = conversation.sheet.choices.map((choice) => choice.label);
+  assert.ok(labels.some((label) => label.startsWith("write ")), JSON.stringify(labels));
+  assert.ok(!labels.some((label) => label.startsWith("read ")), JSON.stringify(labels));
+});
+
+test("transcript summary counts only the most recent turn's operations", () => {
+  const t = new Transcript();
+  const ids = { sessionId: "s", turnId: "t", callId: "c" };
+  t.append({ ...ids, id: "you", type: "start", data: { instruction: "Do a task" } });
+  assert.equal(t.summary(), "");
+  t.append({ ...ids, id: "call", type: "tool-call", data: { toolName: "patch", argumentsRaw: '{}' } });
+  t.append({ ...ids, id: "result", type: "tool-result", data: { result: '{"ok":true,"changed":true}' } });
+  assert.equal(t.summary(), "1 operation this turn");
+  t.append({ ...ids, callId: "c2", id: "call2", type: "tool-call", data: { toolName: "run", argumentsRaw: '{}' } });
+  t.append({ ...ids, callId: "c2", id: "result2", type: "tool-result", data: { result: '{"ok":true,"exitCode":0}' } });
+  assert.equal(t.summary(), "2 operations this turn");
+  // A new instruction starts a new turn; earlier operations drop out of the summary.
+  t.append({ ...ids, turnId: "t2", callId: "c3", id: "you2", type: "start", data: { instruction: "Next" } });
+  assert.equal(t.summary(), "");
+});
+
 test("saved response rejoins a fence and a word split at the 160-event page boundary", async () => {
   const { workspace, state } = await dirs();
   const store = new SqliteSessionStore(join(state, "sessions.sqlite"), { workspace: await realpath(workspace), profile: "personal" });
@@ -190,6 +233,27 @@ test("saved response rejoins a fence and a word split at the 160-event page boun
       { text: "  prefix", style: "code" }, { text: "# literal", style: "code" },
     ]);
   } finally { store.close(); }
+});
+
+test("Markdown styles survive wrapping without interpreting code or partial delimiters", () => {
+  const [nested] = answerLines("**A `**B**` C**", 80);
+  const [adjacent] = answerLines("_a_`x`_y_", 80);
+  assert.equal(adjacent.text, "axy");
+  assert.deepEqual(adjacent.spans, [
+    { text: "a", mark: "italic" }, { text: "x", mark: "code" }, { text: "y", mark: "italic" },
+  ]);
+  assert.equal(nested.text, "A **B** C");
+  assert.deepEqual(nested.spans, [
+    { text: "A ", mark: "bold" }, { text: "**B**", mark: "code" }, { text: " C", mark: "bold" },
+  ]);
+  const lines = answerLines("**one two**", 4);
+  assert.deepEqual(lines.map(l => l.spans), [[{ text: "one", mark: "bold" }], [{ text: "two", mark: "bold" }]]);
+  const [quote, literal, partial] = answerLines("> *a* `**b**` ~~c~~ [docs](https://example.org)\n```\n**code**\n```\ngit_branch_name **pending", 80);
+  assert.equal(quote.style, "quote");
+  assert.equal(quote.text, "│ a **b** c docs (https://example.org)");
+  assert.deepEqual(quote.spans.map(s => s.mark).filter(Boolean), ["italic", "code", "strike", "link"]);
+  assert.deepEqual(literal, { text: "**code**", style: "code" });
+  assert.equal(partial.text, "git_branch_name **pending");
 });
 
 test("a conflicting session writer does not lose the unjournaled instruction", async () => {

@@ -41,7 +41,7 @@ export async function openDailyApplication(workspace: string, directory: string,
     const addons = () => addonHost ??= import("./addons.js").then(({ Addons }) =>
       openedAddons = new Addons(state.directory, kind, workspace, profile.grants,
         profile.commands ?? (kind === "work" ? "restricted" : "personal"),
-        kind === "personal" ? state.config.profiles?.personal?.addonExecutables : []));
+        kind === "personal" ? state.config.profiles?.personal?.addonExecutables : undefined));
     let populated: ReturnType<typeof entries> | undefined;
     const getApp = () => app ??= addons().then((addons) => createCodingApplication({
       workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),
@@ -66,7 +66,7 @@ export async function openDailyApplication(workspace: string, directory: string,
             } catch { return { id, access: "blocked" as const, reason: "sandbox_unavailable" }; }
           }
         }
-        return { id, access: id === "run" || (id === "patch" && profile.approveWrites)
+        return { id, access: id === "run" || (definition.capabilityType === "write" && profile.approveWrites)
           ? "approval" as const : "scoped" as const, reason: "workspace_policy" };
       });
       return [...builtins, ...(openedAddons?.tools() ?? []).map(({ definition }) =>
