@@ -10,6 +10,8 @@ export type CatalogModel = ModelBudget & {
   digest?: string;
   evidence: string;
   tested: Capability[];
+  /** Ollama thinking control; sent as the top-level `think` parameter. Levels are model-defined. */
+  think?: boolean | string;
 };
 
 export function taskCapabilities(text: string, previous: readonly Capability[] = []): Capability[] {

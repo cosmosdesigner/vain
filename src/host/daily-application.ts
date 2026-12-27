@@ -130,7 +130,7 @@ export async function openDailyApplication(workspace: string, directory: string,
           continue;
         }
          const provider = model.runtime === "ollama" ? new OllamaProvider({
-          baseUrl: model.endpoint, contextTokens: model.contextTokens, onLoadMs: (ms) => metrics.ollamaLoadMs.push(ms),
+          baseUrl: model.endpoint, contextTokens: model.contextTokens, think: model.think, onLoadMs: (ms) => metrics.ollamaLoadMs.push(ms),
         }, transport) : model.runtime === "llama-server"
            ? new LlamaServerProvider({ baseUrl: model.endpoint }, transport) : openai!;
         const { target, decision } = providerPolicy(provider, profile);

@@ -49,6 +49,7 @@ const validate = new AjvNamespace.default().compile<DailyConfig>({
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
         tested: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+        think: { oneOf: [{ type: "boolean" }, { type: "string" }] },
       },
     } },
   },

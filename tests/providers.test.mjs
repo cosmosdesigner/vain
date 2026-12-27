@@ -34,6 +34,28 @@ test("Ollama parses fragmented NDJSON tool calls and completion", async () => {
   assert.equal(events[1].content, "FIXTURE_MARKER");
 });
 
+test("Ollama sends the configured think parameter and omits it when unset", async () => {
+  const bodies = [];
+  const fetcher = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return response(['{"message":{"content":"ok"},"done":true}\n']);
+  };
+  const run = async (options) => {
+    const provider = new OllamaProvider({ model: "fixture", ...options });
+    for await (const _event of provider.stream({ model: "fixture", messages: [{ role: "user", content: "read fixture" }] }, undefined, fetcher)) { /* drain */ }
+  };
+  await run({ think: true });
+  await run({ think: false });
+  await run({ think: "high" });
+  await run({ think: null });
+  await run({});
+  assert.deepEqual(bodies.map(({ think }) => think), [true, false, "high", undefined, undefined]);
+  // null and an absent field must both omit the property entirely, never serialize it.
+  assert.equal("think" in bodies[3], false);
+  assert.equal("think" in bodies[4], false);
+  assert.ok(bodies.every(({ stream, messages }) => stream === true && Array.isArray(messages)));
+});
+
 test("llama-server reports deterministic truncation and unavailable model", async () => {
   const provider = new LlamaServerProvider({ model: "missing" });
   const truncated = [];

@@ -16,13 +16,15 @@ export class OllamaProvider {
   readonly baseUrl: URL;
   readonly model?: string;
   
-  constructor(options: { baseUrl?: string; model?: string; contextTokens?: number; onLoadMs?: (ms: number) => void } = {}, private readonly transport: FetchLike = fetch) {
+  constructor(options: { baseUrl?: string; model?: string; contextTokens?: number; think?: boolean | string; onLoadMs?: (ms: number) => void } = {}, private readonly transport: FetchLike = fetch) {
     this.baseUrl = new URL(options.baseUrl ?? "http://127.0.0.1:11434");
     this.model = options.model;
     this.contextTokens = options.contextTokens;
+    this.think = options.think ?? undefined;
     this.onLoadMs = options.onLoadMs;
   }
   private readonly contextTokens?: number;
+  private readonly think?: boolean | string;
   private readonly onLoadMs?: (ms: number) => void;
   
   async discover(fetcher: FetchLike = this.transport) {
@@ -47,6 +49,7 @@ export class OllamaProvider {
       headers: { "content-type": "application/json" },
       signal, redirect: "error",
       body: JSON.stringify({ model: request.model ?? this.model, messages: chatHistory(request.messages, "ollama"), tools: tool(request), stream: true,
+        ...(this.think !== undefined ? { think: this.think } : {}),
         ...(this.contextTokens ? { options: { num_ctx: this.contextTokens } } : {}) }),
     });
     if (!response.ok) {
