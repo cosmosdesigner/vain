@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -260,6 +260,61 @@ test("transcript summary counts only the most recent turn's operations", () => {
   // A new instruction starts a new turn; earlier operations drop out of the summary.
   t.append({ ...ids, turnId: "t2", callId: "c3", id: "you2", type: "start", data: { instruction: "Next" } });
   assert.equal(t.summary(), "");
+});
+
+test("turn summary reports recorded changes, exits and failures without inferring test success", () => {
+  const transcript = new Transcript();
+  const append = (id, type, data, callId) => transcript.append({ id, type, sessionId: "s", turnId: "t", callId, data });
+  const tool = (id, name, args, result) => {
+    append(`${id}:call`, "tool-call", { toolName: name, argumentsRaw: JSON.stringify(args) }, id);
+    append(`${id}:result`, "tool-result", { result: JSON.stringify(result) }, id);
+  };
+  tool("1", "write", { path: "notes.md" }, { ok: true, changed: true, path: "notes.md" });
+  tool("2", "patch", { path: "notes.md" }, { ok: true, changed: true, path: "notes.md" });
+  tool("3", "patch", { path: "failed.md" }, { ok: false, code: "stale_file" });
+  tool("4", "run", { command: "node", args: ["--test"] }, { ok: false, exitCode: 1 });
+  tool("5", "run", { command: "other" }, { ok: false, code: "denied", exitCode: null });
+  const completion = { status: "blocked", reason: "unresolved_tool_failures", rounds: 2, calls: 5 };
+  append("done", "complete", completion);
+  assert.equal(transcript.latestTurn().partial, true);
+  transcript.prepend([{ id: "start", type: "start", sessionId: "s", turnId: "t", data: { instruction: "Current turn" } }]);
+  assert.deepEqual(transcript.latestTurn(), {
+    ...completion, files: ["notes.md"], commands: ["node --test · exit 1", "other · denied (no exit recorded)"],
+    exits: 1, failures: 3, partial: false,
+  });
+  transcript.append({ id: "next", type: "start", sessionId: "s", turnId: "next", data: { instruction: "Next turn" } });
+  assert.equal(transcript.latestTurn(), undefined);
+  const cancelled = { status: "cancelled", reason: "cancelled", rounds: 0, calls: 0 };
+  transcript.append({ id: "stop", type: "complete", sessionId: "s", turnId: "next", data: cancelled });
+  assert.deepEqual(transcript.latestTurn(), { ...cancelled, files: [], commands: [], exits: 0, failures: 0, partial: false });
+});
+
+test("session picker groups recent sessions and shows bounded metadata instead of instructions", async (t) => {
+  const { workspace, state } = await dirs();
+  const store = new SqliteSessionStore(join(state, "sessions.sqlite"), { workspace: await realpath(workspace), profile: "personal" });
+  t.after(async () => { store.close(); await rm(dirname(state), { recursive: true, force: true }); });
+  const seed = (sessionId, model, status) => store.withWriter(sessionId, true, async () => {
+    if (!model) return;
+    const ids = { sessionId, turnId: `${sessionId}-turn` };
+    await store.appendEvents(sessionId, ids.turnId, [
+      { ...ids, id: `${sessionId}-start`, type: "start", data: { instruction: "private synthetic fixture", model } },
+      ...(status ? [{ ...ids, id: `${sessionId}-done`, type: "complete", data: { status, reason: "fixture" } }] : []),
+    ]);
+  });
+  await seed("saved-older", "alpha", "completed");
+  await seed("pending-older", "beta");
+  await seed("pending-newer", "gamma");
+  await seed("saved-newer", "delta", "cancelled");
+  await seed("empty");
+  const ui = new Conversation(workspace, state, "personal");
+  ui.opening = Promise.resolve();
+  ui.client = { listSessions: () => store.listSessions() };
+  ui.session = "saved-newer";
+  await ui.sessions();
+  assert.deepEqual(ui.sheet.choices.map(({ label }) => label), [
+    "New conversation", "Unfinished · gamma · pending-newer", "Unfinished · beta · pending-older",
+    "Saved · current · delta · cancelled · saved-newer", "Saved · alpha · completed · saved-older", "Empty · empty",
+  ]);
 });
 
 test("saved response rejoins a fence and a word split at the 160-event page boundary", async () => {

@@ -488,11 +488,15 @@ export class Conversation {
     this.canSwitch();
     const client = this.clientRequired();
     const sessions = await client.listSessions();
+    this.canSwitch();
     this.dismiss();
-    this.sheet = { title: "Sessions · type to filter", choices: [
+    this.sheet = { title: "Sessions · unfinished first · most recent within each group", choices: [
       { label: "New conversation", choose: () => this.newSession() },
-      ...sessions.map((item) => ({
-        label: `${item.sessionId} · ${item.resumable ? "unfinished" : "saved"}`,
+      ...sessions.toSorted((a, b) => Number(b.resumable) - Number(a.resumable)).map((item) => ({
+        label: [
+          item.resumable ? "Unfinished" : item.latestTurnId === null ? "Empty" : "Saved",
+          item.sessionId === this.session ? "current" : "", item.model, item.status, item.sessionId,
+        ].filter(Boolean).join(" · "),
         choose: () => void this.selectSession(item.sessionId, item.resumable).catch((error: unknown) => this.report(error)),
       })),
     ] };

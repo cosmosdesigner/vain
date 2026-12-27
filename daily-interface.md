@@ -44,6 +44,9 @@ to silently change it.
 - `/details` toggles technical history with prompts, routing, tool activity and
   turn outcomes. `--details` starts in that view. In technical history, Tab,
   arrows and Enter focus, select and expand rows.
+- Ctrl+P or `/actions` opens the action palette. Type to filter by name,
+  command or shortcut, use arrows to select, Enter to open and Escape to
+  return to your draft. It does not replace a pending approval.
 - Ctrl+T or `/models` opens the picker. `/pin KEY` or `--model KEY` selects a
   model; `/auto` returns to automatic selection. Pins apply to this invocation.
   Changing the pin during a turn affects only the next turn. `/config` shows
@@ -51,6 +54,9 @@ to silently change it.
 - Ctrl+D or `/tools` opens tool results; `/changes` lists edits in the loaded
   transcript. Scroll detail with arrows or page keys; Escape returns to the
   same draft and history position. Older history loads on PgUp at its boundary.
+- The turn card shows the recorded outcome, changed files, command exits and
+  tool failures. `/summary` opens the full card for the loaded turn. A command
+  exit is not a claim that tests ran or passed; partial history is marked.
 - Ask “Show me the contents of `index.html`” or “Mostra-me o ficheiro `index.html`”
   to preview a text file directly in the conversation. Quote paths with spaces.
   For the next page, say “Show `index.html` from line 201”. `/show PATH` remains
@@ -66,9 +72,11 @@ to silently change it.
 - Enter during a run queues a follow-up. The queue is FIFO, released at
   successful turn boundaries. Interrupted/blocked runs pause queued work; use
   `/go` to continue or `/drop` to discard the oldest queued request. Drafts and
-  queues are in memory; completed events and edits survive process exit.
+  queues are in memory; completed events and edits survive process exit. The
+  footer shows live state, queue count, and model/provider when space allows.
 - Ctrl+R or `/sessions` opens saved conversations for this workspace and profile.
-  Type to filter session IDs. Use `/resume` to recover an unfinished turn on its
+  Unfinished sessions appear first; each group is ordered by latest turn. Type
+  to filter by state, model, or ID. Use `/resume` to recover an unfinished turn on its
   original backend. A cancelled turn is finished, not replayed; send a new
   follow-up to rerun checks. No external effect is replayed merely by browsing.
 

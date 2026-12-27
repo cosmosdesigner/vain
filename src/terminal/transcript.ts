@@ -2,6 +2,7 @@ import type { RunEvent } from "../sdk/index.js";
 import { printable } from "./editor.js";
 
 export type FilePreview = { path: string; startLine: number; endLine: number; totalLines: number; truncated: boolean };
+type Completion = Extract<NonNullable<RunEvent["data"]>, { status: string }>;
 export type Row = {
   id: string; kind: "you" | "vain" | "tool" | "mark"; text: string; route?: string;
   callId?: string; turnId?: string; historical?: boolean;
@@ -9,6 +10,7 @@ export type Row = {
   phase?: "queued" | "approval" | "approved" | "running" | "unknown" | "ok" | "failed";
   argumentsRaw?: string; operationTarget?: string; runningSince?: number; resultLabel?: string;
   filePreview?: FilePreview;
+  completion?: Completion;
 };
 export function filePreviewTitle({ path, startLine, endLine, totalLines, truncated }: FilePreview) {
   const range = totalLines ? `lines ${startLine}–${endLine} of ${totalLines}${truncated ? " (partial)" : ""}` : "empty file";
@@ -121,7 +123,9 @@ export class Transcript {
       if (typeof r.exitCode === "number") row.text += ` · exit ${r.exitCode}`;
     }
     if (type === "error" && "message" in data) this.rows.push({ id, kind: "mark", text: data.message });
-    if (type === "complete" && "status" in data) this.rows.push({ id, kind: "mark", text: `${data.status} · ${data.reason}` });
+    if (type === "complete" && "status" in data) this.rows.push({
+      id, kind: "mark", turnId: event.turnId, completion: data, text: `${data.status} · ${data.reason}`,
+    });
   }
   /** Show the active operation even when later calls in the same batch are queued. */
   operations(turnId: string | undefined, limit: number, failedOnly = false) {
@@ -150,6 +154,32 @@ export class Transcript {
     }
     const ops = this.rows.slice(start).filter((row) => row.kind === "tool").length;
     return ops ? `${ops} operation${ops === 1 ? "" : "s"} this turn` : "";
+  }
+
+  latestTurn() {
+    const end = this.rows.findLastIndex((row) => row.completion || row.kind === "you");
+    const row = this.rows[end];
+    if (!row?.completion || !row.turnId) return;
+    const files = new Set<string>();
+    const commands: string[] = [];
+    let failures = 0, exits = 0, partial = true;
+    for (let i = end - 1; i >= 0; i--) {
+      const operation = this.rows[i];
+      if (operation.turnId !== row.turnId) continue;
+      if (operation.kind === "you") { partial = false; break; }
+      if (operation.kind !== "tool") continue;
+      const result = json(operation.result ?? "");
+      if ((operation.tool === "patch" || operation.tool === "write") && result.ok === true &&
+          result.changed === true && typeof result.path === "string") files.add(result.path);
+      if (operation.phase === "failed") failures++;
+      if (operation.tool === "run" && typeof result.exitCode === "number") {
+        exits++;
+        commands.push(`${operation.operationTarget || "run"} · exit ${result.exitCode}`);
+      } else if (operation.tool === "run" && operation.phase !== "queued") {
+        commands.push(`${operation.operationTarget || "run"} · ${operation.resultLabel ?? operation.text} (no exit recorded)`);
+      }
+    }
+    return { ...row.completion, files: [...files].reverse().map(short), commands: commands.reverse(), failures, exits, partial };
   }
 
   prepend(events: readonly RunEvent[]) {

@@ -77,6 +77,8 @@ export interface SessionListing {
   sessionId: string;
   latestTurnId: string | null;
   resumable: boolean;
+  model?: string;
+  status?: string;
 }
 
 /** One connection is scoped to a canonical workspace and one trusted profile. */
@@ -175,6 +177,10 @@ export class SqliteSessionStore implements SessionStore {
   async listSessions(): Promise<SessionListing[]> {
     return this.db.prepare(`
       SELECT s.id, t.id AS turn_id,
+        (SELECT json_extract(e.body, '$.data.status') FROM events e
+          WHERE e.turn_seq = t.seq AND e.type = 'complete' ORDER BY e.seq DESC LIMIT 1) AS status,
+        (SELECT json_extract(e.body, '$.data.model') FROM events e
+          WHERE e.turn_seq = t.seq AND e.type = 'start' ORDER BY e.seq LIMIT 1) AS model,
         NOT EXISTS (SELECT 1 FROM events e WHERE e.turn_seq = t.seq AND e.type = 'complete') AS resumable
       FROM sessions s LEFT JOIN turns t ON t.seq = (
         SELECT MAX(seq) FROM turns WHERE workspace = s.workspace AND profile = s.profile AND session_id = s.id
@@ -183,6 +189,8 @@ export class SqliteSessionStore implements SessionStore {
     `).all(...this.namespace).map((row) => ({
       sessionId: String(row.id), latestTurnId: row.turn_id === null ? null : String(row.turn_id),
       resumable: row.turn_id !== null && row.resumable === 1,
+      ...(typeof row.model === "string" ? { model: row.model } : {}),
+      ...(typeof row.status === "string" ? { status: row.status } : {}),
     }));
   }
 

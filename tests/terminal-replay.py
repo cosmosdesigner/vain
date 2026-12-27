@@ -26,6 +26,7 @@ FIXTURE = ROOT / "tests/fixtures"
 NODE = shutil.which("node")
 ENTER, ESC, DOWN, LEFT, PGUP, PGDN = b"\r", b"\x1b", b"\x1b[B", b"\x1b[D", b"\x1b[5~", b"\x1b[6~"
 CTRL_C, CTRL_D, CTRL_R, CTRL_T, CTRL_Y = b"\x03", b"\x04", b"\x12", b"\x14", b"\x19"
+CTRL_P = b"\x10"
 INSTRUCTION = ("Add optional locale to AccountDto and use it in both consumers, preserving displayName fallback. "
                "Add regression coverage. For this fixture the two functions should return locale when present, "
                "otherwise displayName. Preserve USER-NOTE.txt and run npm test.")
@@ -271,7 +272,7 @@ def stress(binary, root, port):
         t.send(CTRL_R)
         t.wait("long-pty-session")
         t.send(DOWN)
-        t.wait("› long-pty-session")
+        t.wait(lambda screen: any(line.startswith("› Saved") and "long-pty-session" in line for line in screen.splitlines()))
         t.send(ENTER)
         t.wait("Historical answer 419")
         t.command("Inspect streaming and read queued replay")
@@ -337,7 +338,7 @@ def stress(binary, root, port):
         t.send(CTRL_R)
         t.wait("long-pty-session")
         t.send(DOWN)
-        t.wait("› long-pty-session")
+        t.wait(lambda screen: any(line.startswith("› Saved") and "long-pty-session" in line for line in screen.splitlines()))
         t.send(ENTER)
         t.wait("cancelled · cancelled")
         t.command("/changes")
@@ -516,6 +517,19 @@ def answer_view(binary, root, port):
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"), size=(42, 18), details=False)
     try:
         t.ready()
+        t.send("draft")
+        t.send(CTRL_P)
+        t.wait("› Actions")
+        t.send("model")
+        t.wait("Choose a model")
+        t.send(ESC)
+        t.wait(lambda screen: "› Actions" not in screen and "›  draft" in screen)
+        t.send(b"\x7f" * 5)
+        t.wait(lambda screen: "›  draft" not in screen)
+        t.send(CTRL_P + b"keys commands\r")
+        t.wait("Keys and commands")
+        t.send(ESC)
+        t.wait(lambda screen: "Keys and commands" not in screen)
         t.command("/help")
         t.wait("Keys and commands")
         t.wait("• Enter — send or queue a message.")
@@ -529,6 +543,8 @@ def answer_view(binary, root, port):
         t.command("Read the presentation fixture")
         t.wait("Final answer boundary.")
         t.wait("1 operation this turn")
+        t.wait("Turn completed · final answer")
+        t.wait("0 changed · no command exit recorded")
         t.wait("\x1b[?1002h\x1b[?1006h", raw=True)
         first = int(re.fullmatch(r"Response line (\d+)", t.screen.text().splitlines()[1]).group(1))
         t.send(b"\x1b[<64;2;1M\x1b[<64;2;5M")  # Header ignored; wheel up inside answer.
@@ -561,6 +577,7 @@ def answer_view(binary, root, port):
         t.command("Read a queued presentation request")
         t.wait("The model did not return a final answer.")
         t.wait("Queue paused. Use /go to continue.")
+        t.wait("queue:1 paused")
         assert not re.search(activity, t.screen.text(), re.MULTILINE)
         assert "empty_response" not in t.screen.text()
         t.command("/drop")
@@ -569,6 +586,11 @@ def answer_view(binary, root, port):
         t.command("Run the presentation fixture")
         t.wait("Approve run")
         t.wait("? run · awaiting approval · node")
+        t.send(CTRL_P)
+        t.read(.15)
+        assert "› Approve run" in t.screen.text()
+        assert "› Actions" not in t.screen.text()
+        assert "? run · awaiting approval · node" in t.screen.text()
         t.send(b"\x0e")  # Deny rather than executing the command.
         t.wait("Approval declined.")
         t.wait("/details.")
@@ -684,7 +706,7 @@ def recover(binary, root, port, unknown=False):
         t.send(CTRL_R)
         t.wait("unfinished")
         t.send(DOWN)
-        t.wait(lambda screen: re.search(r"› [0-9a-f-]{36} · unfinished", screen) is not None)
+        t.wait(lambda screen: re.search(r"› Unfinished · .*?[0-9a-f-]{36}", screen) is not None)
         t.send(ENTER)
         t.wait("Session opened · /resume")
         t.command("/resume")
