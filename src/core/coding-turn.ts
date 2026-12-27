@@ -399,7 +399,11 @@ export async function runCodingTurn(input: TurnInput, services: TurnServices): P
       }
       signal.throwIfAborted();
       if (pending.length === 0) {
-        if (!answer.trim()) throw new ToolError("empty_response", "Model completed without an answer or tool call");
+        if (!answer.trim()) {
+          const message = "Model completed without an answer or tool call";
+          if (progress.blocked) return await finish("blocked", "unresolved_tool_failures");
+          return await finish("blocked", "empty_response");
+        }
         return progress.blocked
           ? await finish("blocked", "unresolved_tool_failures")
           : await finish("completed", "final_answer");

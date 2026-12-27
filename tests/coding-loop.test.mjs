@@ -187,6 +187,18 @@ test("malformed and incomplete calls, duplicate IDs, repeated failures and budge
   await assert.rejects(() => readFile(join(directory, "untouched.txt")), { code: "ENOENT" });
 });
 
+test("an empty model round is blocked with a diagnostic and never advances a queued turn", async (t) => {
+  const directory = await fixture(t);
+  const provider = new ScriptedProvider([[{ type: "delta", content: "" }, { type: "complete" }]]);
+  const app = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider });
+  t.after(() => app.close());
+  const result = await app.runTurn({ sessionId: "empty", model: "fixture", instruction: "Try empty response", approve: allow });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.reason, "empty_response");
+  assert.equal(provider.requests.length, 1);
+  assert.deepEqual(result.results ?? [], []);
+});
+
 test("a verified create supersedes an earlier missing read and completes the turn", async (t) => {
   const directory = await fixture(t);
   const { outcome, results } = await turn(directory, [
