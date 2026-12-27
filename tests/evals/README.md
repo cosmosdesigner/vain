@@ -1,0 +1,40 @@
+# Offline coding evals
+
+Run `pnpm run eval` from the repository root. This builds Vain and exercises
+its real application, tools and SQLite store with the in-process scripted
+provider. Each case uses a private copy of the synthetic DTO fixture and a
+temporary database outside that workspace. No live models, PTY, Git or service
+configuration are needed.
+
+| Case | Profile | Evidence |
+|---|---|---|
+| `find-callers` | `personal` | Search and final answer identify both consumers; no edits or commands |
+| `add-locale` | `personal` | Exactly four expected files change; tests run after the edits; independent assertions cover locale and fallback |
+| `repair-test` | `work` | Only the test preimage is repaired; the restricted test and independent verification pass |
+| `interrupt-reopen` | `work` | Cancel a running restricted process, reopen its SQLite session and verify with a fresh turn; no file changes |
+
+These are deterministic versions of the [acceptance matrix](../../acceptance-matrix.md),
+not live acceptance results. Commands use an explicitly matched `node --test`
+invocation instead of `npm test`. The interruption case cancels a supervised,
+slow fixture command, then runs the real fixture tests. It checks continuation
+of the same conversation, not crash recovery of the same turn.
+
+To save a baseline, build first with `pnpm run build`, then redirect the direct
+runner's JSON to a file outside the workspace: `node tests/evals/run.mjs > baseline.json`.
+Run again and compare the two JSON files on the same supported platform. The
+default report omits timestamps, durations, temporary paths and generated IDs.
+Add `--timings` to include elapsed milliseconds from turn submission through
+verification (including reopening for the interrupt case); do not use that mode
+for byte-for-byte comparison.
+
+Each case reports its checks, unexpected paths, turn outcomes and approvals.
+The scripted scenarios do not accept corrective prompts; the planned follow-up
+is counted separately. A failed check or an exception exits with status 1 after
+the remaining cases run. Exceptions appear as `case_execution_error` without
+raw exception text. Unsupported command
+profiles are explicitly skipped, never run without the required sandbox, and
+do not count as passes. `pnpm test` also checks report repeatability and injects
+an unexpected write to verify that an apparently successful turn can fail evaluation.
+
+These results measure harness regressions, not model quality or a comparison
+with OpenChamber. The live cutover remains a separate milestone.

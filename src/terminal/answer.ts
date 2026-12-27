@@ -1,9 +1,22 @@
 import stringWidth from "string-width";
 import { printable, wrap } from "./editor.js";
+import { filePreviewTitle, nextFilePage, type FilePreview } from "./transcript.js";
 
 type Style = "prose" | "heading" | "code" | "quote";
 type Mark = "bold" | "italic" | "code" | "strike" | "link";
 export type AnswerLine = { text: string; style: Style; spans?: { text: string; mark?: Mark }[] };
+
+/** File text is data, never Markdown or an instruction to the terminal. */
+export function filePreviewLines(preview: FilePreview, content: string, width: number): AnswerLine[] {
+  const lines: AnswerLine[] = wrap(printable(filePreviewTitle(preview)), width)
+    .map(({ before }) => ({ text: before, style: "heading" }));
+  if (preview.totalLines) {
+    lines.push(...wrap(printable(content).replace(/\n$/, ""), width).map(({ before }) => ({ text: before, style: "code" as const })));
+  }
+  const next = nextFilePage(preview);
+  if (next) lines.push(...wrapProse(printable(next), width).map((text) => ({ text, style: "quote" as const })));
+  return lines;
+}
 
 function inline(raw: string) {
   const marks: { start: number; end: number; mark: Mark }[] = [];

@@ -3,6 +3,7 @@ import { chatHistory } from "./chat-history.js";
 import { streamLines } from "./stream-lines.js";
 
 type FetchLike = typeof fetch;
+type OllamaTag = { name?: unknown; digest?: unknown; size?: unknown; remote_model?: unknown; remote_host?: unknown };
 
 const tool = (request: InternalRequest) =>
   request.tools?.map((item) => ({
@@ -24,14 +25,20 @@ export class OllamaProvider {
   private readonly contextTokens?: number;
   private readonly onLoadMs?: (ms: number) => void;
   
-  async discover(fetcher: FetchLike = this.transport): Promise<{ id: string; name: string; runtime: "ollama"; template: string; supportsTools: boolean; supportsStreaming: boolean; digest?: string }[]> {
+  async discover(fetcher: FetchLike = this.transport) {
     const response = await fetcher(new URL("/api/tags", this.baseUrl));
     if (!response.ok) throw new Error(`Ollama unavailable (${response.status})`);
-    const body = (await response.json()) as { models?: Array<{ name: string; digest?: string }> };
-    return (body.models ?? []).map(({ name, digest }) => ({
-      id: name, name, digest, runtime: "ollama" as const, template: "native",
-      supportsTools: true, supportsStreaming: true,
-    }));
+    const body = (await response.json()) as { models?: OllamaTag[] };
+    return (body.models ?? []).flatMap(({ name, digest, size, remote_model, remote_host }) =>
+      typeof name !== "string" ? [] : [{
+        id: name, name, digest: typeof digest === "string" ? digest : undefined,
+        runtime: "ollama" as const, template: "native", supportsTools: true, supportsStreaming: true,
+        // Tag presence alone includes cloud aliases and does not establish a local artifact.
+        localArtifact: typeof size === "number" && Number.isSafeInteger(size) && size > 0 &&
+          !remote_model && !remote_host && /^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,127}$/.test(name) &&
+          name.split("/").length <= 3 && !/(?:^|[-:/.])cloud(?:$|[-:/.])/i.test(name) &&
+          typeof digest === "string" && /^(?:sha256:)?[a-f0-9]{64}$/i.test(digest),
+      }]);
   }
 
   async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport): AsyncIterable<StreamEvent> {
@@ -42,7 +49,16 @@ export class OllamaProvider {
       body: JSON.stringify({ model: request.model ?? this.model, messages: chatHistory(request.messages, "ollama"), tools: tool(request), stream: true,
         ...(this.contextTokens ? { options: { num_ctx: this.contextTokens } } : {}) }),
     });
-    if (!response.ok) throw new Error(`Ollama request failed (${response.status})`);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      if (response.status === 400 || response.status === 422) {
+        yield { type: "error", code: "ollama_request_rejected",
+          message: `Ollama rejected the coding request (HTTP ${response.status}). This model may not support tools.` };
+      } else {
+        yield { type: "error", code: "ollama_http_error", message: `Ollama request failed (HTTP ${response.status}).` };
+      }
+      return;
+    }
     if (!response.body) throw new Error("Ollama returned no stream");
     for await (const line of streamLines(response.body)) {
       if (!line.trim()) continue;

@@ -5,18 +5,30 @@ the target workspace, or use `vain` when the package bin is installed. `vain --h
 describes startup flags. Node 24 was used in development (`node:sqlite` and an
 interactive terminal are required). No Git repository or add-ons are required.
 
-Create a private `~/.vain` directory (`0700`) outside the workspace and copy
-`vain.config.example.json` to `config.json` there. `--state-dir DIR` selects a
-different private directory. Check serving origins, model IDs, the effective
-context and tested operations for your exact deployment; an empty catalogue
-lets you browse sessions without contacting any provider. Configuration is read
-once per launch. Do not put credentials in this file. Bind a workspace on first
-use with `/profile personal` or `/profile work` (or `--profile`). Vain remembers
-that binding and refuses to silently change it.
+An unbound workspace opens in local mode without a profile prompt or provider
+request. With a local Ollama daemon running, use `/models` to pick an already
+installed model without writing JSON. These models are tried only when selected
+explicitly and are labelled unverified. Local mode has no cloud or add-ons;
+commands require approval and restricted execution.
+
+For an explicit model catalogue, use `vain.config.example.json` as a starting
+point for `config.json` in the private `~/.vain` directory (`0700`) outside the
+workspace. `--state-dir DIR` selects a different private directory. Check
+serving origins, model IDs, effective context and tested operations for your
+deployment. Configuration is read once per launch. Do not put credentials in
+this file. Use `/profile` or `--profile` if you want to bind `personal` or `work`.
+Vain remembers that binding, keeps the session namespaces separate and refuses
+to silently change it.
 
 - The default history shows your messages on the right and model responses on
-  the left, without technical logs. While the model works, the status names
-  the model and describes its current activity. Headings, unordered lists and
+  the left, without technical logs. Recent operations appear above the composer:
+  the tool, target, approval state, elapsed time while running, and result.
+  Tab focuses the list, arrows move and Enter opens arguments, a diff or output;
+  click or tap an operation when pointer input is available. The list collapses
+  after a completed turn. If a turn fails or blocks, its last observed tool
+  failure remains inspectable (it need not be the cause of the turn outcome).
+  On resume, an unrecorded command outcome is shown as unknown, not as running.
+  Headings, unordered lists and
   fenced code are formatted in the terminal. PgUp/PgDn scroll; End returns to
   the latest response while browsing. Enter sends; Ctrl+J or Alt+Enter adds a
   line. Bracketed paste keeps newlines.
@@ -39,6 +51,13 @@ that binding and refuses to silently change it.
 - Ctrl+D or `/tools` opens tool results; `/changes` lists edits in the loaded
   transcript. Scroll detail with arrows or page keys; Escape returns to the
   same draft and history position. Older history loads on PgUp at its boundary.
+- Ask “Show me the contents of `index.html`” or “Mostra-me o ficheiro `index.html`”
+  to preview a text file directly in the conversation. Quote paths with spaces.
+  For the next page, say “Show `index.html` from line 201”. `/show PATH` remains
+  an explicit shortcut. Code and markup are displayed literally, not executed or
+  sent to a model. The preview
+  shows its line range and uses the same path and size limits as `read`.
+  This local preview is not saved with the model's session.
 - Approval displays the operation and its scope. Ctrl+Y allows once and Ctrl+N
   denies; Ctrl+O reopens the details. For an unknown command outcome on resume,
   Ctrl+Y requests a separately approved retry; Ctrl+N skips it. Escape dismisses
@@ -55,8 +74,11 @@ that binding and refuses to silently change it.
 
 Auto uses local task rules (read, edit, verify), preferring a still-eligible local
 model and then catalogue order, intended to reflect benchmark results. It
-requires tested capabilities, context fit and on-demand availability; a pin
-does not bypass those checks. Digests are not inferred from model names: use
+requires tested capabilities, context fit and on-demand availability. A model
+selected from the installed Ollama list in local mode is an explicit trial, not
+an Auto candidate; Vain requests an 8192-token context and rechecks the digest
+before inference. Select it again after restarting to reopen its unfinished
+turns. Digests are not inferred from model names: use
 the optional `digest` field to check the Ollama model identity at discovery.
 Ollama receives the configured `num_ctx`; for llama-server, record the actual
 server context and chat template in your evidence. Vain does not run inference

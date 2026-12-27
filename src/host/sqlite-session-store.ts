@@ -85,7 +85,7 @@ export class SqliteSessionStore implements SessionStore {
   private readonly owner = randomUUID();
   private readonly held = new Set<string>();
 
-  constructor(path: string, private readonly scope: { workspace: string; profile: "personal" | "work" }) {
+  constructor(path: string, private readonly scope: { workspace: string; profile: "local" | "personal" | "work" }) {
     this.scope = { ...scope };
     try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
@@ -211,7 +211,8 @@ export class SqliteSessionStore implements SessionStore {
     const rows = this.db.prepare(`
       SELECT e.seq, e.body FROM turns t JOIN events e ON e.turn_seq = t.seq
       WHERE t.workspace = ? AND t.profile = ? AND t.session_id = ? AND e.seq < ?
-        AND e.type IN ('start', 'delta', 'tool-call', 'tool-intent', 'tool-result', 'model-round', 'complete', 'error')
+         AND (e.type IN ('start', 'delta', 'tool-call', 'tool-intent', 'tool-result', 'model-round', 'complete', 'error')
+           OR (e.type IN ('approval', 'recovery') AND json_extract(e.body, '$.callId') IS NOT NULL))
       ORDER BY e.seq DESC LIMIT 161
     `).all(...this.namespace, sessionId, before);
     const window = rows.slice(0, 160);

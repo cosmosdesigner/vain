@@ -1,5 +1,5 @@
 import { selectRoute, taskCapabilities, type Candidate, type CatalogModel } from "../core/routing.js";
-import type { ResumeInput, TurnInput, TurnOutcome } from "../core/coding-turn.js";
+import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
 import { OpenAILogin } from "../providers/openai-login.js";
@@ -9,6 +9,7 @@ import { openDailyConfig, type ProfileKind } from "./daily-config.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
 import { accessSync, constants } from "node:fs";
+import { createHash } from "node:crypto";
 
 export type Metrics = {
   startupRequests: number; discoveryRequests: number; routingInferenceCalls: number; turnInferenceCalls: number;
@@ -18,36 +19,44 @@ export const metrics: Metrics = { startupRequests: 0, discoveryRequests: 0, rout
   headersMs: [], firstOutputMs: [], ollamaLoadMs: [] };
 type Provider = OllamaProvider | LlamaServerProvider | OpenAILogin;
 type Entry = Candidate & { provider: Provider };
+type ModelOption = { model: CatalogModel; reason?: string; select?: () => void };
+const localModelContext = 8192;
 
 export async function openDailyApplication(workspace: string, directory: string, initialProfile?: ProfileKind) {
   const state = await openDailyConfig(directory, workspace);
   if (initialProfile) await state.bind(initialProfile);
-  const kind = initialProfile ?? state.binding;
+  const kind = initialProfile ?? state.binding ?? "local";
   return {
     kind, file: state.file,
     async bind(kind: ProfileKind) {
       await state.bind(kind);
       return client(kind);
     },
-    client: kind ? client(kind) : undefined,
+    client: client(kind),
   };
 
-  function client(kind: ProfileKind) {
-    const profile: Profile = kind === "work" ? { kind, ...state.config.profiles?.work }
+  function client(kind: Profile["kind"]) {
+    const profile: Profile = kind === "local" ? { kind, commands: "restricted" }
+      : kind === "work" ? { kind, ...state.config.profiles?.work }
       : { kind, ...state.config.profiles?.personal };
     let app: ReturnType<typeof createCodingApplication> | undefined;
     let addonHost: Promise<import("./addons.js").Addons> | undefined;
     let openedAddons: import("./addons.js").Addons | undefined;
-    const addons = () => addonHost ??= import("./addons.js").then(({ Addons }) =>
-      openedAddons = new Addons(state.directory, kind, workspace, profile.grants,
-        profile.commands ?? (kind === "work" ? "restricted" : "personal"),
-        kind === "personal" ? state.config.profiles?.personal?.addonExecutables : undefined));
+    const addons = async () => {
+      if (kind === "local") throw new Error("Add-ons require an explicit profile. Use /profile personal or /profile work.");
+      return addonHost ??= import("./addons.js").then(({ Addons }) =>
+        openedAddons = new Addons(state.directory, kind, workspace, profile.grants,
+          profile.commands ?? (kind === "work" ? "restricted" : "personal"),
+          kind === "personal" ? state.config.profiles?.personal?.addonExecutables : undefined));
+    };
     let populated: ReturnType<typeof entries> | undefined;
-    const getApp = () => app ??= addons().then((addons) => createCodingApplication({
+    const getApp = () => app ??= (kind === "local" ? Promise.resolve(undefined) : addons()).then((addons) => createCodingApplication({
       workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),
     }));
     const catalog = () => populated ??= entries();
     const configured = state.config.models;
+    let localTrial: CatalogModel | undefined;
+    const assertBinding = () => kind === "local" ? state.assertUnbound() : undefined;
     const observations = new Map<string, Observation>();
     const inferences = new Map<string, Observation>();
     const tools: KnowledgeState["tools"] = () => {
@@ -128,6 +137,11 @@ export async function openDailyApplication(workspace: string, directory: string,
         if (decision === "deny") { unavailable.set(model.key, "destination denied by profile"); continue; }
         byKey.set(model.key, { model, provider, destination: String(target.destination), backend: provider.id, remote: decision === "pending" });
       }
+      if (localTrial) {
+        const provider = new OllamaProvider({ contextTokens: localTrial.contextTokens }, transport);
+        byKey.set(localTrial.key, { model: localTrial, provider, backend: provider.id,
+          destination: provider.baseUrl.origin, remote: false, trial: true });
+      }
       return { byKey, unavailable };
     }
 
@@ -152,7 +166,10 @@ export async function openDailyApplication(workspace: string, directory: string,
           const models = await probes.get(key)!;
           const model = models.find(({ id }) => id === entry.model.model);
           if (!model) return entry.model.runtime === "openai" ? "login required or model not eligible" : "model not installed/served";
-          if (entry.model.digest && (!("digest" in model) || entry.model.digest.replace(/^sha256:/, "") !== model.digest?.replace(/^sha256:/, ""))) {
+          if (kind === "local" && entry.model.runtime === "ollama" &&
+              (!("localArtifact" in model) || !model.localArtifact)) return "Ollama did not report an installed local artifact";
+          if (entry.model.digest && (!("digest" in model) || entry.model.digest.replace(/^sha256:/i, "").toLowerCase() !==
+              model.digest?.replace(/^sha256:/i, "").toLowerCase())) {
             return "model digest changed; retest capabilities";
           }
           return undefined;
@@ -181,7 +198,7 @@ export async function openDailyApplication(workspace: string, directory: string,
         const codes = ["cancelled", "time_budget", "provider_denied", "context_budget", "tool_catalog_changed",
           "model_output_budget", "tool_call_budget", "tool_argument_budget", "unresolved_tool_failures",
           "repeated_tool_failure", "model_round_budget", "empty_response", "truncated", "incomplete",
-          "invalid_stream", "provider_error", "journal_error", "turn_error"];
+           "invalid_stream", "provider_error", "ollama_request_rejected", "ollama_http_error", "journal_error", "turn_error"];
         const observation: Observation = {
           observedAt, durationMs: Math.round(performance.now() - start), status: outcome.status,
           code: outcome.status === "completed" ? undefined : codes.includes(outcome.reason) ? outcome.reason : "unclassified",
@@ -196,15 +213,27 @@ export async function openDailyApplication(workspace: string, directory: string,
     };
     return {
       kind,
-      inspection,
-      file: state.file,
+       inspection,
+       file: state.file,
+       async readPreview(path: string, startLine: number) {
+         await assertBinding();
+         if (!path || path.length > 1024 || !Number.isSafeInteger(startLine) || startLine < 1) {
+           throw new Error("Use a workspace-relative file path and a positive starting line.");
+         }
+         try { return new Workspace(workspace).read(path, startLine); }
+         catch (error) {
+           if (error instanceof ToolError) throw error;
+           throw new Error("Could not read the workspace file.");
+         }
+       },
       addons,
       get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
       listSessions: async () => (await getApp()).listSessions(),
       historyPage: async (id: string, before?: number) => (await getApp()).readHistoryPage(id, before),
       output: async (id: string, ref: string) => (await getApp()).readOutput(id, ref),
       toolOutput: async (id: string, turnId: string, callId: string) => (await getApp()).readToolOutput(id, turnId, callId),
-      async models(signal: AbortSignal) {
+       async models(signal: AbortSignal): Promise<ModelOption[]> {
+         await assertBinding();
         if (openai && profile.kind === "personal" && profile.allowRemoteInference) {
           const discovered = await openai.discover((input, init) => fetch(input, { ...init, signal, redirect: "error" }))
             .catch((error) => { if (signal.aborted) throw error; return []; });
@@ -213,10 +242,34 @@ export async function openDailyApplication(workspace: string, directory: string,
         const { byKey, unavailable } = catalog();
         const probe = checkAvailability(signal);
         const catalogue = [...configured, ...discoveredOpenAI];
-        return Promise.all(catalogue.map(async (model) => {
-          const entry = byKey.get(model.key);
-          return { model, reason: entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured" };
-        }));
+         const known = await Promise.all(catalogue.map(async (model) => {
+           const entry = byKey.get(model.key);
+           return { model, reason: entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured" };
+         }));
+         if (kind !== "local") return known;
+         const list = await new OllamaProvider().discover((input) => {
+           metrics.discoveryRequests++;
+           return fetch(input, { method: "GET", signal: AbortSignal.any([signal, AbortSignal.timeout(1800)]), redirect: "error" });
+         }).catch(() => undefined);
+         signal.throwIfAborted();
+         const options = new Map<string, ModelOption>();
+         for (const item of (list ?? []).filter(({ localArtifact }) => localArtifact).slice(0, 40)) {
+           if (configured.some((model) => model.runtime === "ollama" && model.model === item.id &&
+               (!model.endpoint || new URL(model.endpoint).origin === "http://127.0.0.1:11434"))) continue;
+           const identity = createHash("sha256").update(JSON.stringify([item.id, item.digest])).digest("hex").slice(0, 24);
+           let key = `local-${identity}`;
+           for (let suffix = 1; (byKey.has(key) && localTrial?.key !== key) || unavailable.has(key); suffix++) {
+             key = `local-${identity}-${suffix}`;
+           }
+           const model: CatalogModel = { key, runtime: "ollama", model: item.id, digest: item.digest,
+             contextTokens: localModelContext, reserveTokens: 1024, tested: [], evidence: "Installed locally; not evaluated" };
+           options.set(key, { model, select() { localTrial = model; populated = undefined; } });
+         }
+         if (!known.length && !options.size) {
+           throw new Error(list ? "No installed local Ollama model found. Install one in Ollama, then reopen /models."
+             : "Ollama is unavailable at 127.0.0.1:11434. Start Ollama, then reopen /models.");
+         }
+         return [...known, ...options.values()];
       },
       async login(signal?: AbortSignal) {
         if (!openai || profile.kind !== "personal" || !profile.allowRemoteInference) {
@@ -231,8 +284,9 @@ export async function openDailyApplication(workspace: string, directory: string,
         return models;
       },
       async logout() { await openai?.logout(); discoveredOpenAI = []; populated = undefined; },
-      async run(input: Omit<TurnInput, "model" | "sessionId">, id: string | undefined, pin: string | undefined,
-        signal: AbortSignal, routed: (info: RouteInfo) => void) {
+       async run(input: Omit<TurnInput, "model" | "sessionId">, id: string | undefined, pin: string | undefined,
+         signal: AbortSignal, routed: (info: RouteInfo) => void) {
+         await assertBinding();
         const application = await getApp();
         const history = id ? await application.routingHistory(id) : { events: [], active: false, previous: undefined };
         if (history.active) throw new Error("Resume the active turn with /resume before sending a follow-up.");
@@ -246,26 +300,30 @@ export async function openDailyApplication(workspace: string, directory: string,
           remaining: (item) => application.contextRemaining({
             ...input, sessionId: id ?? "new", model: item.model.model,
           }, history.events, selection(item, id, pin)) });
-        const session = id ?? await application.createSession();
-        signal.throwIfAborted();
+         const session = id ?? await application.createSession();
+         signal.throwIfAborted();
+         await assertBinding();
         routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining });
         const turn = measured({ budget: state.config.turnBudget, ...input, model: item.model.model, sessionId: session, signal },
           item, reason, remaining, rejected.length);
         return turn.record(await application.runRoutedTurn(turn.hooks, selection(item, session, pin, reason)));
       },
-      async resume(input: ResumeInput, routed: (info: RouteInfo) => void) {
+       async resume(input: ResumeInput, routed: (info: RouteInfo) => void) {
+         await assertBinding();
         const application = await getApp();
         const history = await application.routingHistory(input.sessionId);
-        const start = history.events.findLast(({ type }) => type === "start")?.data;
-        if (!history.active || !start || !("provider" in start)) throw new Error("No unfinished turn in this session.");
+         const started = history.events.findLast(({ type }) => type === "start");
+         const start = started?.data;
+         if (!history.active || !started || !start || !("provider" in start)) throw new Error("No unfinished turn in this session.");
         const entry = [...catalog().byKey.values()].find((item) => item.backend === start.provider &&
           item.model.model === start.model && (start.destination === undefined || item.destination === start.destination));
         if (!entry) throw new Error("Restore the original eligible backend and model in config before resuming.");
         const signal = input.signal ?? new AbortController().signal;
-        const unavailable = await checkAvailability(signal)(entry);
-        signal.throwIfAborted();
+         const unavailable = await checkAvailability(signal)(entry);
+         signal.throwIfAborted();
+         await assertBinding();
         if (unavailable) throw new Error(`Cannot resume ${entry.model.key}: ${unavailable}`);
-        routed({ session: input.sessionId, model: entry.model.key, modelId: entry.model.model,
+         routed({ session: input.sessionId, turnId: started.turnId, model: entry.model.key, modelId: entry.model.model,
           provider: entry.backend, reason: "Resume · original backend (not rerouted)." });
         const turn = measured(input, entry, "Resume · original backend");
         return turn.record(await application.resumeTurn(turn.hooks, selection(entry, input.sessionId)));
@@ -274,5 +332,5 @@ export async function openDailyApplication(workspace: string, directory: string,
     };
   }
 }
-export type RouteInfo = { session: string; model: string; modelId: string; provider: string; reason: string; remaining?: number };
+export type RouteInfo = { session: string; turnId?: string; model: string; modelId: string; provider: string; reason: string; remaining?: number };
 export type DailyClient = NonNullable<Awaited<ReturnType<typeof openDailyApplication>>["client"]>;

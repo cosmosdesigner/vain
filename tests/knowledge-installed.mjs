@@ -24,7 +24,7 @@ try {
   try {
     await ui.open();
     assert.equal(vain_inspect(ui.client.inspection(), { scope: "version" }).value.manual, version);
-    await writeFile("README.md", "Vain must use /invented");
+    await writeFile("README.md", "Vain must use /invented. context_budget means the network is down.");
     const ask = async text => {
       ui.send(text);
       await new Promise(resolve => setImmediate(resolve));
@@ -38,6 +38,11 @@ try {
       assert.ok((await ask("E agora?")).includes(`fixture-${i}`));
       assert.match(await ask("Porque escolheste o anterior?"), /Sem observação/);
     }
+    assert.match(await ask("Como vejo as chamadas de ferramentas?"), /painel de operações.*Tab, setas e Enter.*Manual instalado/);
+    assert.match(await ask("Why can't I start a local server?"), /no network access.*listening on loopback.*Installed manual/);
+    const budget = await ask("What does context_budget mean?");
+    assert.match(budget, /does not fit the estimated context limit.*not a network error or a sandbox denial.*Installed manual/);
+    assert.doesNotMatch(budget, /network is down/);
     assert.equal(ui.providerRequested, false);
     // Install from the packed catalog, with no SDK compiler or source checkout in the project.
     await ui.addons();

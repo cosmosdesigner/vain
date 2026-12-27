@@ -19,6 +19,7 @@ import { inspectionTool } from "../core/questions.js";
 import type { Inspector } from "../sdk/inspection.js";
 
 export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
+  | { kind: "local"; commands?: "restricted" | "disabled" }
   | { kind: "work"; commands?: "restricted" | "disabled" }
   | { kind: "personal"; commands?: CommandMode; allowRemoteInference?: boolean }
 );
@@ -60,7 +61,7 @@ export async function createCodingApplication(options: {
   const modelBudgets = new Map(Object.entries(structuredClone(options.modelBudgets ?? {})));
   for (const budget of modelBudgets.values()) checkModelBudget(budget);
   const workspace = new Workspace(options.workspace);
-  const mode = profile.kind === "work"
+  const mode = profile.kind !== "personal"
     ? profile.commands === "disabled" ? "disabled" : "restricted"
     : profile.commands ?? "personal";
   const tools = workspace.tools(mode);

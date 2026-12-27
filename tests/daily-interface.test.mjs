@@ -13,7 +13,7 @@ import { OpenAILogin } from "../build/providers/openai-login.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { edit, emptyDraft, printable, wrap } from "../build/terminal/editor.js";
 import { answerLines } from "../build/terminal/answer.js";
-import { toolActivity } from "../build/terminal/activity.js";
+import { operationLine } from "../build/terminal/activity.js";
 import { Transcript, rowDetail } from "../build/terminal/transcript.js";
 import { Conversation } from "../build/terminal/conversation.js";
 
@@ -124,11 +124,66 @@ test("routed handoff previews context before invoking a cloud transport", async 
   } finally { app.close(); }
 });
 
-test("activity labels describe known tool operations, not speculative edits", () => {
-  assert.equal(toolActivity("patch"), "is editing a file…");
-  assert.equal(toolActivity("read"), "is reading a file…");
-  assert.equal(toolActivity("run"), "is running a command…");
-  assert.equal(toolActivity("unrecognised-tool"), undefined);
+test("live operations project actual approval, execution, elapsed time and results", () => {
+  const transcript = new Transcript();
+  const ids = { sessionId: "s", turnId: "t" };
+  const event = (type, callId, data, at) =>
+    transcript.append({ ...ids, id: `${type}:${callId}`, type, callId, data }, at);
+  const line = () => operationLine(transcript.operations("t", 1)[0], 3500);
+  event("start", undefined, { instruction: "Update and verify." });
+  event("tool-call", "search", { toolName: "search", argumentsRaw: '{"path":"src","query":"AccountDto"}' });
+  event("tool-intent", "search", { toolName: "search", target: { path: "src" } }, 500);
+  event("tool-result", "search", { result: '{"ok":true}', target: { path: "src" } });
+  assert.equal(line(), '✓ search · ok · src: "AccountDto"');
+  event("tool-call", "patch", { toolName: "patch", argumentsRaw: '{"path":"src/a.ts","oldText":"old","newText":"new"}' });
+  event("tool-result", "patch", { result: '{"ok":true,"changed":true,"diff":{"before":"old\\n","after":"new\\nmore\\n"}}' });
+  assert.equal(line(), "✓ patch · +2 −1 · src/a.ts");
+  event("tool-call", "command", { toolName: "run", argumentsRaw: '{"command":"npm","args":["test"]}' });
+  event("tool-call", "queued", { toolName: "read", argumentsRaw: '{"path":"src/b.ts","startLine":8,"endLine":10}' });
+  assert.equal(line(), "• run · queued · npm test");
+  const target = { command: "npm", args: ["test"], cwd: "/private/project" };
+  const request = { ...ids, callId: "command", capabilityType: "run", target };
+  event("approval", "command", { request, decision: "pending" });
+  assert.equal(line(), "? run · awaiting approval · npm test");
+  event("approval", "command", { request, decision: "allow" });
+  assert.equal(line(), "• run · approved · npm test");
+  event("tool-intent", "command", { toolName: "run", target }, 1400);
+  assert.equal(line(), "◌ run · running 2.1 s · npm test @ project");
+  event("tool-output", "command", { channel: "stdout", text: "checking…\n" }, 2000);
+  assert.equal(line(), "◌ run · running 2.1 s · npm test @ project");
+  assert.match(rowDetail(transcript.operations("t", 1)[0]), /checking…[\s\S]*Arguments:\n\{"command":"npm"/);
+  event("tool-result", "command", { result: '{"ok":false,"code":"nonzero_exit","exitCode":1,"stderr":"fixture failed"}', target });
+  const failed = transcript.operations("t", 2, true);
+  assert.equal(failed.length, 1);
+  assert.equal(operationLine(failed[0], 3500), "× run · exit 1 · npm test @ project");
+  assert.match(rowDetail(failed[0]), /stderr:\nfixture failed/);
+  assert.equal(line(), "• read · queued · src/b.ts:8–10");
+  assert.deepEqual(transcript.operations("different-turn", 4), []);
+  assert.equal(transcript.summary(), "4 operations this turn");
+});
+
+test("a paginated approval recovers the tool name and a restored intent never implies a live command", () => {
+  const transcript = new Transcript();
+  const ids = { sessionId: "s", turnId: "t", callId: "command" };
+  const target = { command: "node", args: ["check.mjs"], cwd: "/workspace" };
+  const call = { ...ids, id: "call", type: "tool-call",
+    data: { toolName: "run", argumentsRaw: '{"command":"node","args":["check.mjs"]}' } };
+  const approval = { ...ids, id: "approval", type: "approval",
+    data: { request: { ...ids, capabilityType: "run", target }, decision: "pending" } };
+  const intent = { ...ids, id: "intent", type: "tool-intent", data: { toolName: "run", target } };
+  const recovery = { ...ids, id: "recovery", type: "recovery", data: { target, resolution: "outcome_unknown" } };
+  const line = () => operationLine(transcript.operations("t", 1)[0], 3500);
+  transcript.prepend([approval]);
+  transcript.prepend([call]);
+  assert.equal(transcript.rows.length, 1);
+  assert.equal(line(), "? run · awaiting approval · node check.mjs");
+  transcript.append(intent, 1500);
+  assert.match(line(), /running 2\.0 s/);
+  transcript.append(recovery, 2000);
+  assert.equal(line(), "? run · outcome unknown · node check.mjs @ workspace");
+  const history = new Transcript();
+  history.prepend([call, intent, { ...ids, id: "output", type: "tool-output", data: { channel: "stdout", text: "prior output" } }]);
+  assert.equal(operationLine(history.operations("t", 1)[0], 3500), "? run · outcome unknown · node check.mjs @ workspace");
 });
 
 test("answer formatting wraps prose and preserves paragraphs and fenced code", () => {

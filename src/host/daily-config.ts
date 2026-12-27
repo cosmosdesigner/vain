@@ -7,7 +7,7 @@ import { checkModelBudget } from "../core/session-context.js";
 import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
 
-export type ProfileKind = Profile["kind"];
+export type ProfileKind = Exclude<Profile["kind"], "local">;
 export type AddonExecutable = { addon: string; executable: string; metadata?: string };
 export type DailyConfig = {
   models: CatalogModel[];
@@ -130,6 +130,9 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     config, file, directory: location, database: join(location, "sessions.sqlite"),
     configPresent: raw !== undefined,
     binding: await readBinding(),
+    async assertUnbound() {
+      if (await readBinding()) throw new Error("This workspace was bound to a profile. Restart Vain to use it.");
+    },
     async bind(profile: ProfileKind) {
       if (readOnly) throw new Error("Cannot bind a profile in read-only mode");
       try { await writeFile(bindingFile, `${profile}\n`, { flag: "wx", mode: 0o600 }); }

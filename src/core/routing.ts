@@ -22,7 +22,11 @@ export function taskCapabilities(text: string, previous: readonly Capability[] =
   return previous.length ? [...previous] : ["read", "edit", "run"]; // Unknown intent: don't promote a read-only model.
 }
 
-export type Candidate = { model: CatalogModel; destination: string; backend: string; remote: boolean };
+export type Candidate = {
+  model: CatalogModel; destination: string; backend: string; remote: boolean;
+  /** Explicit, local-only trial. Never eligible in Auto, or presented as tested. */
+  trial?: true;
+};
 type Previous = { provider: string; model: string; destination?: string };
 const same = (c: Candidate, previous?: Previous) => previous?.provider === c.backend &&
   previous.model === c.model.model && previous.destination === c.destination;
@@ -45,13 +49,16 @@ export async function selectRoute<C extends Candidate>(options: {
     signal.throwIfAborted();
     const { model } = item;
     const missing = required.filter((capability) => !model.tested.includes(capability));
-    const room = missing.length ? undefined : remaining(item);
-    const reason = missing.length ? `not tested for ${missing.join(", ")}` : room === undefined
+    const trial = item.trial && !item.remote && pin === model.key;
+    const room = missing.length && !trial ? undefined : remaining(item);
+    const reason = item.trial && !trial ? "select this unverified local model explicitly" :
+      missing.length && !trial ? `not tested for ${missing.join(", ")}` : room === undefined
       ? "context does not fit" : await availability(item);
     signal.throwIfAborted();
     if (reason) { rejected.push(`${model.key}: ${reason}`); continue; }
     return { item, remaining: room!, reason: `${pin ? "Pinned" : item.remote ? "Auto · no eligible local model" :
-      same(item, previous) ? "Auto · keeping eligible local model" : "Auto · first eligible local model"}; tested ${required.join("+")}; context fits${item.remote ? "; outbound approval required" : ""}.`,
+      same(item, previous) ? "Auto · keeping eligible local model" : "Auto · first eligible local model"}; ${trial ?
+      "unverified tool support" : `tested ${required.join("+")}`}; context fits${item.remote ? "; outbound approval required" : ""}.`,
       rejected };
   }
   throw new Error(`${pin ? `Pinned model ${pin} cannot run this turn` : "No eligible model"}` +

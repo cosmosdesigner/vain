@@ -40,13 +40,16 @@ the installed prefix (including `pnpm-lock.yaml`) for rollback; the checksums
 pin the two Vain artifacts, not every dependency resolved on first install. Add-on authors can
 install only the SDK tarball in their projects.
 
-Start in the intended repository. Vain creates the private state directory
-on first interactive use. To supply a catalogue first, create it with
+Start `vain` in the intended workspace. On a fresh workspace, `/models` (Ctrl+T)
+can select a model already installed on the local Ollama daemon, without editing
+JSON or choosing a profile. No download is performed. Local mode disables cloud
+and add-ons and restricts commands to individually approved sandboxed runs.
+Vain creates its private state directory when opened. To supply a catalogue, create it with
 `mkdir -m 700 "$HOME/.vain"` if absent and place a copy of
 `vain.config.example.json` there as `config.json`. Set the actual model IDs,
-context limits and tested capabilities. Choose `--profile personal` or
-`--profile work` on first use; `--state-dir DIR` lets you use separate private
-state directories. A workspace binding is remembered.
+context limits and tested capabilities. Optionally choose `--profile personal`
+or `--profile work`; `--state-dir DIR` lets you use separate private state
+directories. An explicit workspace binding is remembered.
 
 ```sh
 "$PREFIX/node_modules/.bin/vain" doctor --profile work

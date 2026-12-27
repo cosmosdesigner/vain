@@ -467,16 +467,52 @@ def native_scrollback(binary, root, port):
     print(json.dumps({"native_scrollback": "pass", "columns": 42, "rows": 18}), flush=True)
 
 
+def file_preview(binary, root):
+    workspace, state, log = root / "show", root / "show-state", root / "show-network"
+    workspace.mkdir()
+    (workspace / "note card.md").write_text("# Literal heading\n**raw markup**\n```\n" + "middle\n" * 197 + "last line\n")
+    (workspace / "fragment.html").write_text("<p>literal & local</p>\n")
+    t = Terminal(binary, workspace, state, log, size=(42, 18))
+    try:
+        t.ready()
+        t.command('Mostra-me o ficheiro "note card.md".')
+        t.wait("Local file · note card.md")
+        t.wait("# Literal heading")
+        t.wait("**raw markup**")
+        t.wait("```")
+        assert "last line" not in t.screen.text()
+        t.send(b"\x1b[F")  # End: see the continuation hint at the end of the preview.
+        t.wait('More: Show "note card.md" from line 201')
+        t.command('Mostra "note card.md" a partir da linha 201')
+        t.wait("last line")
+        metrics = t.close()
+        assert metrics["turnInferenceCalls"] == metrics["startupRequests"] == 0
+    finally: t.dispose()
+    t = Terminal(binary, workspace, state, log, ("--scrollback",), size=(42, 18), details=False)
+    try:
+        t.ready()
+        t.command("/show fragment.html")
+        t.wait("<p>literal & local</p>", raw=True)
+        metrics = t.close()
+        assert metrics["turnInferenceCalls"] == metrics["startupRequests"] == 0
+        assert t.raw.count("<p>literal & local</p>") == 1
+    finally: t.dispose()
+    assert not log.exists()
+    assert not list(state.iterdir()), "preview must not create persistent session or config data"
+    print(json.dumps({"local_file_preview": "pass", "normal_and_scrollback": True, "provider_calls": 0}), flush=True)
+
+
 def answer_view(binary, root, port):
     workspace, state, log = root / "answer-view", root / "answer-state", root / "answer-network"
     workspace.mkdir()
     (workspace / "README.md").write_text("# Disposable fixture\n")
+    (workspace / "activity-check.mjs").write_text('console.log("live-verification"); setTimeout(() => {}, 2400);\n')
     config(state, port)
     path = state / "config.json"
     trusted = json.loads(path.read_text())
     trusted["models"][0]["key"] = "display-alias"
     path.write_text(json.dumps(trusted))
-    activity = r"^fixture-auto is (thinking|overthinking|finding the words|connecting the dots)…$"
+    activity = r"^Waiting for fixture-auto…$"
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"), size=(42, 18), details=False)
     try:
         t.ready()
@@ -492,11 +528,13 @@ def answer_view(binary, root, port):
         t.wait(lambda screen: "Keys and commands" not in screen)
         t.command("Read the presentation fixture")
         t.wait("Final answer boundary.")
+        t.wait("1 operation this turn")
         t.wait("\x1b[?1002h\x1b[?1006h", raw=True)
+        first = int(re.fullmatch(r"Response line (\d+)", t.screen.text().splitlines()[1]).group(1))
         t.send(b"\x1b[<64;2;1M\x1b[<64;2;5M")  # Header ignored; wheel up inside answer.
-        t.wait(lambda screen: screen.splitlines()[1] == "Response line 7")
+        t.wait(lambda screen: screen.splitlines()[1] == f"Response line {first - 3}")
         t.send(b"\x1b[<0;2;4M\x1b[<32;2;8M\x1b[<0;2;8m")  # Drag down reveals earlier lines.
-        t.wait(lambda screen: screen.splitlines()[1] == "Response line 3")
+        t.wait(lambda screen: screen.splitlines()[1] == f"Response line {first - 7}")
         t.send(b"\x1b[<0;2;8M\x1b[<32;2;4M\x1b[<0;2;4m\x1b[<65;2;5M")
         t.wait("Final answer boundary.")
         t.wait("answer-view · personal")
@@ -519,7 +557,7 @@ def answer_view(binary, root, port):
         t.wait("Final answer boundary.")
         t.command("Read the empty presentation fixture")
         t.wait(lambda screen: re.search(activity, screen, re.MULTILINE) is not None)
-        assert "display-alias is" not in t.screen.text()
+        assert "Waiting for display-alias" not in t.screen.text()
         t.command("Read a queued presentation request")
         t.wait("The model did not return a final answer.")
         t.wait("Queue paused. Use /go to continue.")
@@ -530,21 +568,43 @@ def answer_view(binary, root, port):
         t.wait(lambda screen: "Queue paused" not in screen)
         t.command("Run the presentation fixture")
         t.wait("Approve run")
+        t.wait("? run · awaiting approval · node")
         t.send(b"\x0e")  # Deny rather than executing the command.
         t.wait("Approval declined.")
         t.wait("/details.")
+        t.wait("Last tool failure")
+        t.wait("× run · denied")
+        failed_row = next(i for i, line in enumerate(t.screen.text().splitlines(), 1) if "× run · denied" in line)
+        t.send(f"\x1b[<0;2;{failed_row}M\x1b[<0;2;{failed_row}m")
+        t.wait("run detail")
+        t.send(ESC)
+        t.wait(lambda screen: "run detail" not in screen)
         assert not re.search(activity, t.screen.text(), re.MULTILINE)
         t.command("Run the slow presentation fixture")
         t.wait("Approve run")
         t.wait('"node"')
-        assert "is running a command…" not in t.screen.text()
+        t.wait("✓ write · +1 −0 · activity-note.txt")
+        t.wait("? run · awaiting approval · node")
+        assert "run · running" not in t.screen.text()
         t.send(CTRL_Y)
-        t.wait("fixture-auto is running a command…")
-        t.command("/pin fixture-pin")
+        t.wait(lambda screen: re.search(r"◌ run · running [0-9.]+ s · node", screen) is not None)
+        t.send(b"\t")
+        t.wait(lambda _: any("run · running" in "".join(c for c, _ in row) and row[0][1] for row in t.screen.cells))
+        t.send(ENTER)
+        t.wait("run detail")
+        t.wait("live-verification")
+        t.send(ESC)
+        t.wait(lambda screen: "run detail" not in screen)
+        # Tab and composer input can arrive in the same terminal read.
+        t.send(b"\t/pin fixture-pin\r")
         t.wait(lambda screen: "Pinned fixture-pin for the next turn." in screen
-               and "fixture-auto is running a command…" in screen)
+               and "run · running" in screen)
+        t.wait("✓ run · exit 0")
         t.wait("Command finished.")
         t.wait(lambda screen: re.search(activity, screen, re.MULTILINE) is None)
+        t.wait("2 operations this turn")
+        assert (workspace / "activity-note.txt").read_text() == "checked\n"
+        assert "Operations · Tab" not in t.screen.text()
         t.close()
         assert t.raw.rindex("\x1b[?1006l\x1b[?1002l") > t.raw.rindex("\x1b[?1002h\x1b[?1006h")
         assert "[<64;" not in t.raw  # Reports never become draft text.
@@ -597,23 +657,28 @@ def work_read(binary, root, port, live=None):
     print(json.dumps({"work_read": live or "fixture", "cloud": "denied", "result": "pass"}), flush=True)
 
 
-def recover(binary, root, port):
-    workspace, state, log = root / "resume", root / "resume-state", root / "resume-network"
+def recover(binary, root, port, unknown=False):
+    name = "resume-unknown" if unknown else "resume"
+    workspace, state, log = root / name, root / f"{name}-state", root / f"{name}-network"
     workspace.mkdir()
     config(state, port)
     (workspace / "resume.mjs").write_text(
-        'import { appendFileSync } from "node:fs"; appendFileSync("effect.txt", "once\\n");')
+        'import { appendFileSync } from "node:fs"; appendFileSync("effect.txt", "once\\n");' +
+        ('setTimeout(() => {}, 1600);' if unknown else ''))
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"))
     try:
         t.ready()
-        t.command("Run unfinished recovery fixture")
+        t.command("Run the unknown recovery fixture" if unknown else "Run unfinished recovery fixture")
         t.wait("Approve run")
         assert not (workspace / "effect.txt").exists()
-        # Kill only this disposable client while it awaits consent, before any command.
+        if unknown:
+            t.send(CTRL_Y)
+            t.wait(lambda _: (workspace / "effect.txt").exists())
+        # Kill only this disposable client, before approval or before the command reports a result.
         t.proc.kill()
         t.proc.wait(timeout=5)
     finally: t.dispose()
-    t = Terminal(binary, workspace, state, log, ("--model", "fixture-pin"))
+    t = Terminal(binary, workspace, state, log, ("--model", "fixture-pin"), details=False)
     try:
         t.ready()
         t.send(CTRL_R)
@@ -623,14 +688,29 @@ def recover(binary, root, port):
         t.send(ENTER)
         t.wait("Session opened · /resume")
         t.command("/resume")
-        approval(t, "node")
-        t.wait("Original turn recovered.")
-        t.wait("completed · final_answer")
+        if unknown:
+            t.wait("Previous command outcome unknown")
+            t.wait("? run · outcome unknown · node resume.mjs")
+            assert "run · running" not in t.screen.text()
+            t.send(ESC)
+            t.wait(lambda screen: "› Previous command outcome unknown" not in screen and "? run · outcome unknown" in screen)
+            t.send(b"\x0e")  # Skip. Never replay the command with an unknown outcome.
+            t.wait("No command was replayed.")
+            t.wait("Last tool failure")
+        else:
+            t.wait("Approve run")
+            t.wait("? run · awaiting approval · node resume.mjs")
+            t.send(ESC)
+            t.wait(lambda screen: "› Approve run" not in screen and "? run · awaiting approval" in screen)
+            t.send(CTRL_Y)
+            t.wait("Original turn recovered.")
+            t.wait("1 operation this turn")
         result = t.close()
         assert result["turnInferenceCalls"] == 1
         assert (workspace / "effect.txt").read_text() == "once\n"
     finally: t.dispose()
-    print(json.dumps({"resumed": "original backend under different pin", "command_effects": 1}), flush=True)
+    print(json.dumps({"resumed": "original backend under different pin",
+                      "operation": "outcome unknown" if unknown else "awaiting approval", "command_effects": 1}), flush=True)
 
 
 def main():
@@ -658,11 +738,13 @@ def main():
                 port = int(server.stdout.readline())
                 work_read(binary, root, port)
                 if args.work_read_only: return
+                file_preview(binary, root)
                 answer_view(binary, root, port)
                 native_scrollback(binary, root, port)
                 echo = stress(binary, root, port)
                 dto(binary, root, port)
                 recover(binary, root, port)
+                recover(binary, root, port, unknown=True)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/observations", timeout=2) as response:
                     observed = json.load(response)
                 for key in ("fixture-auto", "fixture-pin"):

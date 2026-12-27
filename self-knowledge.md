@@ -1,5 +1,10 @@
 # Vain self-knowledge · SK-0
 
+This is the historical SK-0 baseline, not the current runtime reference. Vain
+answers product questions from the shipped bilingual `manual.json` and the
+generated product index. See [daily-interface.md](daily-interface.md) for the
+current UI and `tests/knowledge.test.mjs` for offline answer coverage.
+
 Node 24.22.1, pnpm 12.29.0, CLI 0.3.0, SDK 1.0.0. Authentication, discovery,
 streaming and lockfile changes predate SK. `pnpm test` initially failed in
 doctor: macOS intentionally reports `keychain-not-probed`, not file presence.

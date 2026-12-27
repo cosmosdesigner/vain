@@ -96,10 +96,21 @@ Or install the package's `vain` executable and run `vain` in that workspace.
 See [Local release and installation](release.md) for the versioned release
 workflow.
 
-### Configure a local model
+### Start with an installed Ollama model
+
+Start Ollama with a model already installed, run `vain` in your workspace and
+open `/models` (Ctrl+T). Select an installed model and send a prompt. No JSON or
+profile choice is required. Vain does not download models. Discovery is local;
+it does not certify tool support. The selection applies to this launch.
+
+An unbound workspace starts in local mode: no cloud or add-ons, commands require
+approval and the restricted runner has no unrestricted fallback. Optional
+`personal` and `work` profiles are available from `/profile` or via `--profile`.
+
+### Configure a catalogue or an optional profile
 
 Vain keeps configuration and session state in a private `~/.vain` directory,
-outside the workspace. Start with the example:
+outside the workspace. For an explicit catalogue, start with the example:
 
 ```sh
 mkdir -m 700 -p "$HOME/.vain"
@@ -111,7 +122,7 @@ effective context size, and capabilities you have tested. The example uses
 Ollama at `127.0.0.1:11434`; it is not a universal model or capability claim.
 Never put access tokens, passwords or credentials in this file.
 
-Start Vain and bind the workspace to a profile on first use:
+To opt into a profile:
 
 ```sh
 vain --profile personal
@@ -119,8 +130,9 @@ vain --profile personal
 vain --profile work
 ```
 
-The binding is remembered; Vain will not silently switch it later. Use
-`--state-dir DIR` if you want a different private state directory.
+The binding is remembered; Vain will not silently switch it later. Local-mode
+sessions are kept separate from both profiles. Use `--state-dir DIR` if you want
+a different private state directory.
 
 ## OpenAI sign-in (optional)
 

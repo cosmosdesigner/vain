@@ -116,13 +116,24 @@ if (process.argv[2] === "seed") {
         if (round === 0) return call([run("node", ["--version"])]);
         write({ message: { content: "Approval declined." } });
       } else if (last === "Run the slow presentation fixture") {
-        if (round === 0) return call([run("node", ["-e", "setTimeout(() => {}, 1400)"])]);
+        if (round === 0) return call([tool("write", { path: "activity-note.txt", content: "checked\n" })]);
+        if (round === 1) {
+          assert.equal(JSON.parse(messages.at(-1).content).verified, true);
+          return call([run("node", ["activity-check.mjs"])]);
+        }
         assert.equal(JSON.parse(messages.at(-1).content).exitCode, 0);
+        await new Promise((resolve) => setTimeout(resolve, 450));
         write({ message: { content: "Command finished." } });
       } else if (last.startsWith("Run unfinished")) {
+        assert.equal(model, "fixture-auto");
         if (round === 0) return call([run("node", ["resume.mjs"])]);
         assert.equal(JSON.parse(messages.at(-1).content).exitCode, 0);
         write({ message: { content: "Original turn recovered." } });
+      } else if (last === "Run the unknown recovery fixture") {
+        assert.equal(model, "fixture-auto");
+        if (round === 0) return call([run("node", ["resume.mjs"])]);
+        assert.equal(JSON.parse(messages.at(-1).content).code, "outcome_unknown");
+        write({ message: { content: "No command was replayed." } });
       } else if (last.startsWith("Inspect streaming")) {
         let chunk = 0;
         const timer = setInterval(() => {

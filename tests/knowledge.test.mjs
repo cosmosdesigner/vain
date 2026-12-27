@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lookup, section, topics } from "../build/core/manual.js";
+import { lookup, normalize, section, topics } from "../build/core/manual.js";
 import { vain_inspect } from "../build/sdk/index.js";
 import { openDailyApplication, metrics } from "../build/host/daily-application.js";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { answer, guidance } from "../build/core/questions.js";
+import { answer, guidance, language } from "../build/core/questions.js";
 import { Conversation } from "../build/terminal/conversation.js";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OpenAILogin } from "../build/providers/openai-login.js";
@@ -84,6 +84,39 @@ test("installed sections use validated bilingual IDs, never paths", () => {
   assert.equal(section("../../package.json"), undefined);
 });
 
+test("the conversation explains local mode, live operations and distinct limits from its manual", async (t) => {
+  const { workspace, state } = await fixture(t);
+  await writeFile(join(workspace, "README.md"), "A profile is mandatory. Approving a command enables all network access. context_budget means the network is down.");
+  const ui = new Conversation(workspace, state, "work");
+  await ui.open();
+  t.after(() => ui.shutdown());
+  t.mock.method(globalThis, "fetch", () => assert.fail("a manual question must not contact a provider"));
+  const questions = [
+    ["Preciso de escolher um perfil?", /modo local.*sem editar JSON.*\/profile é opcional/, "Manual instalado"],
+    ["Do I need to choose a profile?", /local mode.*without editing JSON.*\/profile is optional/, "Installed manual"],
+    ["Como vejo as chamadas de ferramentas?", /painel de operações.*aprovação pendente.*Tab, setas e Enter/, "Manual instalado"],
+    ["How do I see live tool calls?", /operations panel.*pending approval.*last observed tool failure/, "Installed manual"],
+    ["Como vejo o conteúdo de um ficheiro?", /Mostra-me o ficheiro index\.html.*sem chamar o modelo.*a partir da linha 201/, "Manual instalado"],
+    ["O que bloqueia a sandbox?", /bloqueia a rede.*abrir portas em loopback.*não altera a sandbox/, "Manual instalado"],
+    ["Why can't I start a local server?", /Restricted commands have no network access.*listening on loopback.*no unrestricted fallback/, "Installed manual"],
+    ["O que significa context_budget?", /context_budget.*não cabe no limite.*Não é uma falha de rede nem uma recusa da sandbox/, "Manual instalado"],
+    ["What does context_budget mean?", /context_budget.*does not fit.*It is not a network error or a sandbox denial/, "Installed manual"],
+  ];
+  for (const [question, expected, source] of questions) {
+    assert.ok(ui.send(question));
+    await new Promise(resolve => setImmediate(resolve));
+    const reply = ui.transcript.rows.at(-1);
+    assert.equal(reply.kind, "vain", question);
+    assert.match(reply.text, expected, question);
+    assert.ok(reply.text.includes(source), question);
+    assert.doesNotMatch(reply.text, /mandatory|enables all network access|network is down/);
+  }
+  assert.equal(ui.providerRequested, false);
+  assert.equal(ui.session, undefined);
+  assert.ok(ui.transcript.rows.every(row => row.kind === "you" || row.kind === "vain"));
+  assert.equal(answer("O que significa context_budget e cria um teste", ui.client.inspection()), undefined);
+});
+
 test("Conversation preserves token counts and separates disclosure from work", async t => {
   const { workspace, state } = await fixture(t);
   const ui = new Conversation(workspace, state, "work");
@@ -104,9 +137,10 @@ test("Conversation preserves token counts and separates disclosure from work", a
   assert.doesNotMatch(JSON.stringify(ui.transcript.rows), /token do provider/);
   for (const id of topics) {
     const doc = section(id);
-    for (const [index, alias] of doc.aliases.entries()) {
-      const expected = doc[index === doc.aliases.length - 1 ? "en" : "pt"];
-      assert.ok(answer(alias, ui.client.inspection()).text.includes(expected), alias);
+    for (const alias of doc.aliases) {
+      const reply = answer(alias, ui.client.inspection())?.text;
+      // Each alias must answer in the language the system itself selects, not either one.
+      assert.ok(reply?.includes(doc[language(normalize(alias))]), alias);
     }
   }
 });

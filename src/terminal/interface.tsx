@@ -1,11 +1,12 @@
 import { Box, Static, Text, useApp, useInput, usePaste, useStdout, useWindowSize, type Key } from "ink";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { basename } from "node:path";
-import { answerLines, wrapProse, type AnswerLine } from "./answer.js";
+import { answerLines, filePreviewLines, wrapProse, type AnswerLine } from "./answer.js";
 import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
 import type { Conversation, Sheet } from "./conversation.js";
 import { rowTitle, type Row } from "./transcript.js";
+import { operationLine } from "./activity.js";
 import { glyph, theme } from "./theme.js";
 
 function MarkdownLine({ line: { text, style, spans } }: { line: AnswerLine }) {
@@ -39,14 +40,16 @@ const help = `# Conversation
 - Ctrl+N — deny or skip a retry.
 
 # Tools and diagnostics
-- /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
-- /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
+ - Live operations: Tab, arrows, Enter to inspect; click or tap when supported.
+ - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
+ - /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
+ - /show PATH — show a local text file here. /show --from LINE PATH — continue.
 - /addons — manage add-ons.
 - /addon ID.COMMAND — invoke an enabled command.
-- /profile personal|work — bind the workspace to a profile.
+- /profile — optionally bind the workspace to a personal or work profile.
 - /config — show configuration diagnostics.`;
 type Position = { top?: string; selected?: string };
-type PrintedAnswer = Pick<Row, "id" | "text">;
+type PrintedAnswer = Pick<Row, "id" | "text" | "filePreview">;
 const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
 const safe = (text: string) => printable(text);
 
@@ -80,8 +83,15 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const { stdout } = useStdout();
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [position, setPosition] = useState<Position>({});
+  const [operationFocus, setOperationFocus] = useState<string>();
+  const operationFocusRef = useRef<string | undefined>(undefined);
+  const focusOperation = (id: string | undefined) => {
+    operationFocusRef.current = id;
+    setOperationFocus(id);
+  };
   const [details, setDetails] = useState(initialDetails);
   const priorTranscript = useRef(c.transcript);
+  const shownPreview = useRef<string | undefined>(undefined);
   const [view, setView] = useState<{ sheet?: Sheet; index: number; offset: number; filter: string }>({ index: 0, offset: 0, filter: "" });
   const shutdown = useRef(false);
   const run = (action: () => void | Promise<void>) => {
@@ -107,6 +117,13 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   if (priorTranscript.current !== c.transcript) {
     priorTranscript.current = c.transcript;
     setPosition({});
+    focusOperation(undefined);
+  }
+  const latest = c.transcript.rows.at(-1);
+  if (latest?.filePreview && latest.id !== shownPreview.current) {
+    shownPreview.current = latest.id;
+    setDetails(false);
+    setPosition({ top: `${latest.id}:0` });
   }
   if (view.sheet !== c.sheet) setView({ sheet: c.sheet, index: 0, offset: 0, filter: view.sheet?.title.startsWith("Models") && c.sheet?.title.startsWith("Models") ? view.filter : "" });
 
@@ -116,13 +133,30 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const composerHeight = Math.min(4, Math.max(1, height - 7));
   const firstComposer = Math.max(0, caretLine - composerHeight + 1);
   const composer = composed.slice(firstComposer, firstComposer + composerHeight);
+  const recentOperations = details || (c.state === "idle" && !c.showFailedOperation) ? []
+    : c.transcript.operations(c.operationTurn, 4, c.state === "idle");
   const activity = c.state === "routing" || c.state === "working" ? c.activity :
     c.state === "interrupting" ? "Interrupting…" : "";
-  const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "", activity, c.feedback]
+  const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "",
+    recentOperations.length && c.state !== "interrupting" ? "" : activity, c.feedback]
     .filter(Boolean).flatMap((text) => safe(text).split("\n").flatMap((line) => wrapProse(line, width)))
     .slice(0, Math.min(3, Math.max(1, height - composer.length - 4)));
+  const operationCapacity = Math.max(0, height - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
+  const operations = operationCapacity ? recentOperations.slice(-operationCapacity) : [];
+  const operationHeight = operations.length ? operations.length + 1 : 0;
+  const focusedOperation = operations.findIndex(({ id }) => id === operationFocus);
+  useEffect(() => {
+    if (focusedOperation === -1 && operationFocus && operationFocusRef.current === operationFocus) focusOperation(undefined);
+  }, [focusedOperation, operationFocus]);
+  const ticking = operations.some(({ phase, runningSince }) => phase === "running" && runningSince !== undefined);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => tick((value) => value + 1), 250);
+    return () => clearInterval(timer);
+  }, [ticking]);
   const bodyHeight = Math.max(1, height - composer.length -
-    (details ? 4 : 2 + feedbackLines.length) - Number(Boolean(c.decision)));
+    (details ? 4 : 2 + feedbackLines.length + operationHeight) - Number(Boolean(c.decision)));
   const historyCount = Math.max(1, Math.floor(bodyHeight / 2));
   const rows = c.transcript.rows;
   const partialAnswer = c.before === undefined ? undefined : c.transcript.leadingDeltaId;
@@ -131,10 +165,10 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   useEffect(() => {
     if (!scrollback || c.state !== "idle") return;
     const batch: PrintedAnswer[] = [];
-    for (const { id, kind, text } of rows) {
-      if (kind !== "vain" || !text.trim() || id === partialAnswer || printedIds.current.has(id)) continue;
+    for (const { id, kind, text, filePreview } of rows) {
+      if (kind !== "vain" || (!filePreview && !text.trim()) || id === partialAnswer || printedIds.current.has(id)) continue;
       printedIds.current.add(id);
-      batch.push({ id, text });
+      batch.push({ id, text, filePreview });
     }
     if (batch.length) setPrinted((previous) => [...previous, ...batch]);
   }, [scrollback, c.state, rows, partialAnswer, version]);
@@ -142,10 +176,10 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const top = position.top ? Math.max(0, rows.findIndex(({ id }) => id === position.top)) : tail;
   const answers = useMemo(() => {
     if (details || scrollback) return [];
-    return rows.filter(({ kind }) => kind === "you" || kind === "vain").flatMap(({ id, text, historical, kind }, index) => {
+    return rows.filter(({ kind }) => kind === "you" || kind === "vain").flatMap(({ id, text, historical, kind, filePreview }, index) => {
       // The missing prefix may contain an opening code fence; show the fragment verbatim.
       const prompt = kind === "you";
-      const formatted = prompt || id === partialAnswer
+      const formatted = filePreview ? filePreviewLines(filePreview, text, width) : prompt || id === partialAnswer
         ? wrap(safe(text), prompt ? Math.max(1, width - 8) : width)
           .map(({ before }) => ({ text: before, style: "prose" as const }))
         : answerLines(text, width);
@@ -159,7 +193,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const answerAnchor = answers.findIndex(({ key }) => key === position.top);
   const answerTop = answerAnchor < 0 ? answerTail : Math.min(answerTail, answerAnchor);
   const sheet = c.sheet;
-  const pointerActive = !details && !scrollback && !sheet && !c.decision && (answerTail > 0 || c.before !== undefined);
+  const pointerActive = !details && !scrollback && !sheet &&
+    (operations.length > 0 || !c.decision && (answerTail > 0 || c.before !== undefined));
   const dragY = useRef<number | undefined>(undefined);
   const loadingHistory = useRef(false);
   useEffect(() => {
@@ -208,7 +243,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   };
   const command = (text: string) => {
     const [name, arg, ...extra] = text.trim().split(/\s+/);
-    if (extra.length) throw new Error("Too many slash-command arguments. See /help.");
+    if (extra.length && name !== "/show") throw new Error("Too many slash-command arguments. See /help.");
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/details": setDetails((value) => !value); setPosition({}); return;
@@ -219,13 +254,14 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/resume": return c.resume();
       case "/tools": return c.tools(false);
       case "/changes": return c.tools(true);
+      case "/show": return c.showFile(text.trim().slice(name.length).trim()).then(() => {});
       case "/addons": return c.addons();
       case "/addon": if (arg) return c.addons(arg); throw new Error("Use /addon ID.COMMAND.");
       case "/go": return c.go();
       case "/drop": return c.drop();
       case "/config": return c.showDetail("Configuration", () =>
-        `${c.config?.file ?? "Config did not load"}\nWorkspace: ${c.workspace}\nProfile: ${c.client?.kind ?? "not bound"}\n${c.notice}\nUse /models to probe configured providers; startup does not contact them.`);
-      case "/profile": if (arg === "personal" || arg === "work") return c.bind(arg); throw new Error("Use /profile personal or /profile work.");
+        `${c.config?.file ?? "Config did not load"}\nWorkspace: ${c.workspace}\nMode: ${c.client?.kind ?? "loading"}\n${c.notice}\nUse /models to find local or configured models; startup does not contact providers.`);
+      case "/profile": if (!arg) return c.profiles(); if (arg === "personal" || arg === "work") return c.bind(arg); throw new Error("Use /profile, /profile personal or /profile work.");
       case "/quit": return quit();
       default: throw new Error("Unknown Vain command. See /help.");
     }
@@ -247,9 +283,14 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   usePaste((text) => { if (prompt) editPrompt(text); else if (!choices) changeDraft("insert", text); });
   const receive = (input: string, key: Key) => {
     if (shutdown.current || key.eventType === "release") return;
+    // Ink may deliver Tab, text and Enter together before React paints the focus update.
+    const operationIndex = operations.findIndex(({ id }) => id === operationFocusRef.current);
     const pointer = pointerReport(input);
     if (pointer) {
       if (!pointerActive || pointer.released) { dragY.current = undefined; return; }
+      const operation = pointer.x > 0 && pointer.x <= width ? operations[pointer.y - bodyHeight - 3] : undefined;
+      if (operation && pointer.button === 0) { dragY.current = undefined; return run(() => c.expand(operation)); }
+      if (c.decision) return;
       const inside = pointer.x > 0 && pointer.x <= width && pointer.y >= 2 && pointer.y <= bodyHeight + 1;
       if (!inside) { dragY.current = undefined; return; }
       if (pointer.button === 64 || pointer.button === 65) moveAnswers(pointer.button === 64 ? -3 : 3);
@@ -289,6 +330,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     if (key.escape) {
       if (c.sheet) c.dismiss();
       else if (position.selected) setPosition(({ top }) => ({ top }));
+      else if (operationIndex >= 0) focusOperation(undefined);
       else c.interrupt();
       return;
     }
@@ -317,7 +359,17 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     if (!details && key.end && position.top && !sheet) { setPosition({}); return; }
     if (key.tab && !sheet) {
       if (details) setPosition(position.selected ? { top: position.top } : { top: rows[top]?.id, selected: rows[top]?.id });
+      else focusOperation(operationIndex >= 0 ? undefined : operations.at(-1)?.id);
       return;
+    }
+    if (operationIndex >= 0 && !sheet) {
+      if (key.return) return run(() => c.expand(operations[operationIndex]));
+      if (key.upArrow || key.downArrow) {
+        const next = Math.max(0, Math.min(operations.length - 1, operationIndex + (key.upArrow ? -1 : 1)));
+        focusOperation(operations[next]?.id);
+        return;
+      }
+      if (input || key.backspace || key.delete) focusOperation(undefined);
     }
     if (position.selected && !sheet) {
       const index = rows.findIndex((row) => row.id === position.selected);
@@ -347,18 +399,20 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     if (input && !key.ctrl && !key.meta) changeDraft("insert", input);
   };
   useInput(receive);
+  const now = performance.now();
 
-   const mode = c.pin ? `pin:${c.pin}` : "Auto";
+    const mode = c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto";
    const route = [c.model, c.provider].filter(Boolean).join(" ");
    const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip" : "Ctrl+Y allow once · Ctrl+N deny";
    return <Box flexDirection="column" height={scrollback ? undefined : Math.max(1, height)} width={width}>
-    {scrollback && <Static items={printed}>{({ id, text }) =>
-      <Box key={id} flexDirection="column" width={width}>
-        {answerLines(text, width).map((line, i) => <MarkdownLine key={i} line={line} />)}
+     {scrollback && <Static items={printed}>{({ id, text, filePreview }) =>
+       <Box key={id} flexDirection="column" width={width}>
+         {(filePreview ? filePreviewLines(filePreview, text, width) : answerLines(text, width))
+           .map((line, i) => <MarkdownLine key={i} line={line} />)}
         <Text>{" "}</Text>
-      </Box>}
+       </Box>}
     </Static>}
-     <Text bold color={theme.accent}>{cut(`vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "unbound"}`, width)}</Text>
+      <Text bold color={theme.accent}>{cut(`vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`, width)}</Text>
     {(sheet || details || !scrollback) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
       {sheet ? <>
          <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>
@@ -380,12 +434,19 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         : answers.slice(answerTop, answerTop + bodyHeight).map(({ key, text, prompt, ...line }) => prompt
            ? <Box key={key} justifyContent="flex-end"><Text color={theme.accent}>{text || " "}</Text></Box>
            : <MarkdownLine key={key} line={{ text, ...line }} />)}
-     </Box>}
-     {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
+      </Box>}
+      {operations.length > 0 && <>
+        <Text color={theme.muted}>{cut(`${c.state === "idle" ? "Last tool failure" : "Operations"}${sheet ? "" : " · Tab, Enter inspect"}`, width)}</Text>
+        {operations.map((row, i) => <Text key={row.id} inverse={focusedOperation === i && !sheet}
+          color={row.phase === "failed" ? theme.danger : row.phase === "approval" || row.phase === "unknown" ? theme.warning : theme.tool}>
+          {cut(operationLine(row, now), width)}
+        </Text>)}
+      </>}
+      {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
        : feedbackLines.map((line, i) => <Text key={i} color={theme.muted}>{line || " "}</Text>)}
      {c.decision && <Text bold color={theme.warning}>{cut(`${glyph.warning} ${approval}  ·  Ctrl+O details  ·  ${c.decision.title}`, width)}</Text>}
      {composer.map((line, index) => <Text key={firstComposer + index}><Text color={theme.accent}>{index === 0 ? `${glyph.prompt}  ` : "   "}</Text>
-       {line.before}<Text inverse={!choices && !prompt && !position.selected}>{line.caret}</Text>{line.after}</Text>)}
+        {line.before}<Text inverse={!choices && !prompt && !position.selected && focusedOperation < 0}>{line.caret}</Text>{line.after}</Text>)}
      {details && <Text color={theme.muted}>{cut(`${mode}${route ? `  ·  ${route}` : ""}  ·  ${c.state}${c.queued.length ? `  ·  queue:${c.queued.length}${c.paused ? " paused" : ""}` : ""}${c.remaining === undefined ? "" : `  ·  ~${c.remaining} context at route`}`, width)}</Text>}
   </Box>;
 }

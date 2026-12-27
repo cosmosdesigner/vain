@@ -5,7 +5,7 @@ import type { CodingTool } from "./coding-turn.js";
 
 type Subject = Topic | Scope;
 const automatic = () => process.env.VAIN_SELF_KNOWLEDGE !== "0";
-const language = (s: string): Language =>
+export const language = (s: string): Language =>
   /\b(who|what|how|why|which|your|are you|and now|where|show|explain|help|list|getting|do i|can i|sign in|diagnose|give|print)\b/.test(s) ? "en" : "pt";
 
 function subject(text: string): Subject | undefined {

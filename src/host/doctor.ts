@@ -16,13 +16,13 @@ export async function doctor(workspace: string, directory: string, requestedProf
   if (requestedProfile && state.binding && requestedProfile !== state.binding) {
     return { runtime, config: "profile-conflict" };
   }
-  const profile = requestedProfile ?? state.binding;
+  const profile = requestedProfile ?? state.binding ?? "local";
   const personal = state.config.profiles?.personal;
   const login = profile !== "personal" || !personal?.allowRemoteInference ? "disabled-by-profile"
     : !personal.openAIHostId ? "host-not-configured"
     : (await localLoginStatus()) ?? "no-local-record";
   const commandMode = profile === "work" ? state.config.profiles?.work?.commands ?? "restricted"
-    : profile === "personal" ? personal?.commands ?? "personal" : "unbound";
+    : profile === "personal" ? personal?.commands ?? "personal" : "restricted";
   const detect = async () => {
     if (process.platform !== "darwin") return "unsupported";
     try {
@@ -63,11 +63,15 @@ export async function doctor(workspace: string, directory: string, requestedProf
       return { ...metadata, endpoint, status: model.digest && normalize(model.digest) !== normalize(digest)
         ? "digest-mismatch" : "model-served" };
     })),
-    Promise.all([new OllamaProvider(), new LlamaServerProvider()].map(async (provider) => ({
-      provider: provider.id, endpoint: provider.baseUrl.origin,
-      status: (await local(provider))?.models ? "reachable" : "unavailable",
-    }))),
+    Promise.all([new OllamaProvider(), new LlamaServerProvider()].map(async (provider) => {
+      const served = (await local(provider))?.models;
+      return { provider: provider.id, endpoint: provider.baseUrl.origin,
+        status: served ? "reachable" : "unavailable",
+        ...(provider instanceof OllamaProvider && served ? {
+          installedLocalModels: served.filter((model) => "localArtifact" in model && model.localArtifact).length,
+        } : {}) };
+    })),
   ]);
-  return { runtime, config: state.configPresent ? "valid" : "absent", profile: profile ?? "unbound",
+  return { runtime, config: state.configPresent ? "valid" : "absent", profile,
     login, commands: { mode: commandMode, restricted }, defaultEndpoints, models };
 }

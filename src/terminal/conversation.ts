@@ -2,8 +2,8 @@ import type { Approval, RecoveryRequest } from "../core/coding-turn.js";
 import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../host/daily-application.js";
 import type { ProfileKind } from "../host/daily-config.js";
 import { rowDetail, Transcript, type Row } from "./transcript.js";
-import { thinkingActivity, toolActivity } from "./activity.js";
 import { answer, redactDisclosure } from "../core/questions.js";
+import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
 
 type Configuration = Awaited<ReturnType<typeof openDailyApplication>>;
@@ -24,17 +24,17 @@ export class Conversation {
   notice = "/help · Ctrl+T models · Ctrl+R sessions";
   feedback = "";
   feedbackTone: "info" | "warning" | "error" = "info";
+  operationTurn?: string;
+  showFailedOperation = false;
   private activeModel?: string;
-  private thinking?: string;
-  private toolAction?: string;
   get activity() {
     if (this.state === "routing") return "Selecting a model…";
-    const phrase = this.toolAction ?? this.thinking;
-    return this.activeModel && phrase ? `${this.activeModel} ${phrase}` : "";
+    return this.activeModel ? `Waiting for ${this.activeModel}…` : "";
   }
   queued: string[] = [];
   paused = false;
   pin?: string;
+  pinLabel?: string;
   model?: string;
   provider?: string;
   remaining?: number;
@@ -45,9 +45,11 @@ export class Conversation {
   private load?: AbortController;
   private turn?: AbortController;
   private running?: Promise<void>;
+  private previewing?: Promise<string | undefined>;
   private closing?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
   private exiting = false;
+  private binding?: Promise<void>;
   private version = 0;
   private listeners = new Set<() => void>();
   constructor(readonly workspace: string, private directory: string, readonly requestedProfile?: ProfileKind, pin?: string) {
@@ -72,32 +74,59 @@ export class Conversation {
         this.metrics = host.metrics;
         this.config = await host.openDailyApplication(this.workspace, this.directory, this.requestedProfile);
         this.client = this.config.client;
-        if (!this.client) this.message("Bind this workspace: /profile personal or /profile work (drafts can queue first).");
+        if (this.client.kind === "local") this.message("Local mode · /models to choose an installed Ollama model · /profile optional");
         else this.changed();
       } catch (error) { this.report(error); }
     })();
   }
   async bind(kind: ProfileKind) {
     await this.open();
-    if (this.client) throw new Error(`Workspace already bound to ${this.client.kind}.`);
-    if (!this.config) throw new Error("Fix the configuration and restart Vain.");
-    this.client = await this.config.bind(kind);
-    this.message(`Workspace bound to ${kind}.`);
-    this.pump();
+    this.canSwitch();
+    const config = this.config, current = this.clientRequired();
+    if (!config || this.exiting) throw new Error("Cannot change profile now.");
+    if (current.kind !== "local") throw new Error(`Workspace already bound to ${current.kind}.`);
+    this.dismiss();
+    const binding = this.binding = (async () => {
+      const next = await config.bind(kind);
+      this.client = next;
+      this.session = this.pin = this.pinLabel = this.model = this.provider = undefined;
+      this.remaining = this.before = undefined;
+      this.paused = false;
+      this.subjects.clear();
+      this.transcript = new Transcript();
+      this.operationTurn = undefined;
+      await current.close();
+      this.message(`Workspace bound to ${kind} · started a separate conversation.`);
+    })();
+    try { await binding; }
+    finally { this.binding = undefined; }
+  }
+  async profiles() {
+    await this.open();
+    this.canSwitch();
+    const client = this.clientRequired();
+    if (client.kind !== "local") return this.message(`Workspace already bound to ${client.kind}.`);
+    this.dismiss();
+    this.sheet = { title: "Optional profile · separate sessions from local mode", choices: [
+      { label: "Keep local mode · no profile", choose: () => this.dismiss() },
+      { label: "Use personal profile", choose: () => this.bind("personal") },
+      { label: "Use work profile", choose: () => this.bind("work") },
+    ] };
+    this.changed();
   }
   private clientRequired() {
-    if (!this.client) throw new Error("Bind a profile first: /profile personal or /profile work.");
+    if (!this.client) throw new Error("Fix the configuration and restart Vain.");
     return this.client;
   }
   send(text: string) {
-    if (this.exiting || !text.trim() || this.queued.length >= 16) return false;
+    if (this.exiting || this.binding || !text.trim() || this.queued.length >= 16) return false;
     this.queued.push(text);
     this.changed();
     void this.open().then(() => this.pump());
     return true;
   }
   private pump() {
-    if (!this.client || this.turn || this.paused || this.exiting || !this.queued.length) return;
+    if (!this.client || this.turn || this.previewing || this.paused || this.exiting || !this.queued.length) return;
     const submitted = this.queued.shift()!;
     const secret = redactDisclosure(submitted);
     const text = secret?.work ?? submitted;
@@ -108,6 +137,12 @@ export class Conversation {
     }
     const pin = this.pin;
     const key = this.session ?? "";
+    const preview = fileRequest(text);
+    if (preview) {
+      this.subjects.delete(key);
+      void this.previewFile(preview.path, preview.startLine, text, true);
+      return;
+    }
     const local = answer(text, this.client.inspection(this.session, pin), this.subjects.get(key));
     if (local) {
       this.subjects.set(key, local.subject);
@@ -144,28 +179,26 @@ export class Conversation {
       this.interrupt();
       await this.running;
       await this.opening;
+      await this.previewing?.catch(() => {});
+      await this.binding?.catch(() => {});
       await this.client?.close();
       clearTimeout(this.timer);
     })();
   }
   private routed(info: RouteInfo) {
     this.session = info.session;
-    this.model = info.model;
+    if (info.turnId) this.operationTurn = info.turnId;
+    this.model = this.pin === info.model ? this.pinLabel ?? info.model : info.model;
     this.provider = info.provider;
     this.remaining = info.remaining;
     this.state = "working";
     this.activeModel = info.modelId;
-    this.thinking = thinkingActivity();
     this.notice = info.reason;
     this.changed();
   }
   private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
-    if (event.type === "tool-intent" && event.data && "toolName" in event.data) {
-      this.toolAction = toolActivity(event.data.toolName);
-    } else if (event.type === "tool-result" || event.type === "model-round") {
-      this.toolAction = undefined;
-    }
-    this.transcript.append(event);
+    this.operationTurn = event.turnId;
+    this.transcript.append(event, performance.now());
     this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
   };
   private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T): Promise<T> {
@@ -200,20 +233,26 @@ export class Conversation {
     this.providerRequested = true;
     const controller = this.turn = new AbortController();
     this.state = "routing";
+    this.operationTurn = undefined;
+    this.showFailedOperation = false;
     this.feedback = "";
     this.changed();
     this.running = (async () => {
       try {
         const result = await action(controller.signal, this.hooks);
+        this.showFailedOperation = result.status === "failed" || result.status === "blocked";
         if (result.status !== "completed") this.paused = this.queued.length > 0;
          this.notice = `${result.status} · ${result.reason}` +
           (result.reason.includes("failure") || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
           (this.paused ? " · /go to release queue" : "");
-         this.feedback = result.status === "completed" ? this.transcript.summary() :
-           result.reason === "empty_response" ? "The model did not return a final answer." :
-           result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.";
+          this.feedback = result.status === "completed" ? this.transcript.summary() :
+            result.reason === "empty_response" ? "The model did not return a final answer." :
+            result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
+            result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
+            result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.";
          this.feedbackTone = result.status === "cancelled" ? "warning" : result.status === "completed" ? "info" : "error";
        } catch (error) {
+        this.showFailedOperation = !controller.signal.aborted;
         onError?.();
         this.paused = this.queued.length > 0;
         this.notice = controller.signal.aborted ? "cancelled · /go to release queue" : errorText(error);
@@ -222,7 +261,7 @@ export class Conversation {
       } finally {
         this.turn = undefined;
         this.state = "idle";
-        this.activeModel = this.thinking = this.toolAction = undefined;
+         this.activeModel = undefined;
         this.changed();
         this.pump();
       }
@@ -232,13 +271,14 @@ export class Conversation {
     const client = this.clientRequired();
     const id = this.session;
     if (!id) throw new Error("Choose a session with /sessions first.");
-    if (this.turn) throw new Error("Wait for the current turn.");
+    if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
     this.run((signal, hooks) => client.resume({ sessionId: id, signal, ...hooks }, this.routed.bind(this)));
   }
-  setPin(key?: string) {
+  setPin(key?: string, label?: string) {
     this.pin = key;
+    this.pinLabel = label;
     this.dismiss();
-    this.message(key ? `Pinned ${key} for the next turn.` : "Auto for the next turn.");
+    this.message(key ? `Pinned ${label ?? key} for the next turn.` : "Auto for the next turn.");
   }
   dismiss() {
     this.load?.abort();
@@ -258,6 +298,7 @@ export class Conversation {
   }
   async models() {
     await this.open();
+    if (this.binding) throw new Error("Wait for the profile change.");
     const client = this.clientRequired();
     this.providerRequested = true;
     this.dismiss();
@@ -275,11 +316,25 @@ export class Conversation {
         catch (error) { this.report(error); }
         finally { if (this.load === controller) this.load = undefined; }
       } };
-      this.sheet = { title: "Models · applies at next turn boundary", choices: [automatic, connect, ...models.map(({ model, reason }) => ({
-        label: `${model.runtime} · ${model.key} (${model.model}) · ${reason ?? `tested ${model.tested.join("+")}; ${model.contextTokens} context`}`,
-        choose: () => reason ? this.message(reason) : this.setPin(model.key),
-      }))] };
+      this.sheet = { title: "Models · applies at next turn boundary", choices: [
+        automatic, ...(client.kind === "local" ? [] : [connect]), ...models.map(({ model, reason, select }) => ({
+          label: select ? `ollama · ${model.model} · installed; tool support unverified`
+            : `${model.runtime} · ${model.key} (${model.model}) · ${reason ?? `tested ${model.tested.join("+")}; ${model.contextTokens} context`}`,
+          choose: () => {
+            if (this.binding || this.client !== client) return;
+            if (reason) return this.message(reason);
+            select?.();
+            this.setPin(model.key, select ? model.model : undefined);
+            if (select) this.message(`Selected ${model.model} for this launch${this.paused && this.queued.length ? " · /go to send queued prompt" : ""}.`);
+          },
+        })),
+      ] };
       this.changed();
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.dismiss();
+        throw error;
+      }
     } finally { if (this.load === controller) this.load = undefined; }
   }
   async addons(selected?: string) {
@@ -426,7 +481,7 @@ export class Conversation {
     ]);
   }
   private canSwitch() {
-    if (this.turn || this.queued.length) throw new Error("Finish the turn and clear queued follow-ups before switching sessions.");
+    if (this.turn || this.binding || this.previewing || this.queued.length) throw new Error("Finish the current operation and clear queued follow-ups before switching.");
   }
   async sessions() {
     await this.open();
@@ -449,6 +504,7 @@ export class Conversation {
     this.session = this.model = this.provider = undefined;
     this.remaining = this.before = undefined;
     this.transcript = new Transcript();
+    this.operationTurn = undefined;
     this.dismiss();
     this.message("New conversation.");
   }
@@ -459,6 +515,7 @@ export class Conversation {
     this.canSwitch();
     this.session = id;
     this.transcript = new Transcript();
+    this.operationTurn = undefined;
     this.transcript.prepend(page.events);
     this.before = page.before;
     this.model = this.provider = undefined;
@@ -502,5 +559,46 @@ export class Conversation {
         this.changed();
       }
     }
+  }
+  async showFile(argument: string) {
+    const from = /^--from\s+([0-9]+)\s+(.+)$/u.exec(argument);
+    if (!argument || (argument === "--from" || /^--from\s/u.test(argument)) && !from) {
+      throw new Error("Use /show PATH or /show --from LINE PATH.");
+    }
+    const path = from?.[2] ?? argument;
+    await this.open();
+    this.canSwitch();
+    return this.previewFile(path, from ? Number(from[1]) : 1, `/show ${argument}`);
+  }
+  private previewFile(path: string, start: number, instruction: string, conversational = false) {
+    const current = this.transcript;
+    const currentView = () => this.transcript === current && !this.exiting;
+    return this.previewing = (async () => {
+      try {
+        const { path: displayedPath, startLine, endLine, totalLines, truncated, content } =
+          await this.clientRequired().readPreview(path, start);
+        if (!currentView()) return;
+        const id = randomUUID();
+        current.rows.push({ id: randomUUID(), kind: "you", text: instruction }, {
+          id, kind: "vain", text: content, filePreview: { path: displayedPath, startLine, endLine, totalLines, truncated },
+        });
+        this.operationTurn = undefined;
+        this.feedback = "";
+        this.dismiss();
+        return id;
+      } catch (error) {
+        if (!conversational) throw error;
+        if (currentView()) {
+          current.rows.push({ id: randomUUID(), kind: "you", text: instruction },
+            { id: randomUUID(), kind: "vain", text: errorText(error) });
+          this.operationTurn = undefined;
+          this.feedback = "";
+          this.changed();
+        }
+      }
+    })().finally(() => {
+      this.previewing = undefined;
+      this.pump();
+    });
   }
 }
