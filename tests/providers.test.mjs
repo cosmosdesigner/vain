@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
+import { SplashProvider } from "../build/providers/splash-provider.js";
 import { FileCredentialStore, OpenAILogin, pkceChallenge } from "../build/providers/openai-login.js";
 
 function stream(parts) {
@@ -193,3 +194,106 @@ test("Sign in authorization binds callback exchange to state and PKCE", async ()
   await assert.rejects(() => login.exchangeCode("code", "client",
     "http://127.0.0.1:1234/auth/callback", "wrong-state", authorization.verifier), /state or PKCE/);
 });
+
+test("Splash parses fragmented SSE tool calls and completion", async () => {
+  const provider = new SplashProvider({ model: "fixture" });
+  const events = [];
+  for await (const event of provider.stream({
+    model: "fixture",
+    messages: [{ role: "user", content: "read fixture" }],
+  }, undefined, async () => response([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\\"path\\":"}}]}}]}\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"src/account.ts\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+    "data: [DONE]\n",
+  ]))) events.push(event);
+  assert.deepEqual(events.map((event) => event.type), ["tool-call", "complete"]);
+  assert.equal(events[0].name, "read");
+  assert.equal(events[0].argumentsRaw, '{"path":"src/account.ts"}');
+  assert.equal(events[0].callId, "call_1");
+});
+
+test("Splash sends the configured model and tools in the request body", async () => {
+  const bodies = [];
+  const fetcher = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return response(['data: {"choices":[{"delta":{"content":"ok"}}]}\n', "data: [DONE]\n"]);
+  };
+  const provider = new SplashProvider({ model: "test-model" });
+  for await (const _event of provider.stream({
+    model: "test-model",
+    messages: [{ role: "user", content: "read fixture" }],
+    tools: [{ type: "function", function: { name: "read", description: "Read a file", parameters: { type: "object" } } }],
+  }, undefined, fetcher)) { /* drain */ }
+  assert.equal(bodies[0].model, "test-model");
+  assert.ok(Array.isArray(bodies[0].messages));
+  assert.ok(Array.isArray(bodies[0].tools));
+  assert.equal(bodies[0].stream, true);
+});
+
+test("Splash reports deterministic truncation and unavailable model", async () => {
+  const provider = new SplashProvider({ model: "missing" });
+  const truncated = [];
+  for await (const event of provider.stream({ model: "missing", messages: [{ role: "user", content: "read" }] }, undefined, async () =>
+    response(['data: {"choices":[{"delta":{"content":"partial"}}]}\n'])
+  )) truncated.push(event);
+  assert.equal(truncated.at(-1).code, "truncated");
+
+  await assert.rejects(() => provider.discover(async () => response([], 404)), /unavailable/);
+});
+
+test("Splash assembles interleaved calls before completion and encodes their paired results", async () => {
+  const provider = new SplashProvider({ model: "fixture" });
+  const messages = [{ role: "user", content: "inspect" }];
+  const events = [];
+  const wire = (tool_calls) => `data: ${JSON.stringify({ choices: [{ delta: { tool_calls } }] })}\n`;
+  for await (const event of provider.stream({ model: "fixture", messages }, undefined, async () => response([
+    wire([{ index: 1, id: "call_1", function: { name: "search", arguments: '{"query":' } },
+      { index: 0, id: "call_0", function: { name: "re", arguments: '{"pa' } }]),
+    wire([{ index: 0, function: { name: "ad", arguments: 'th":"a"}' } },
+      { index: 1, function: { arguments: '"text"}' } }]),
+    "data: [DONE]",
+  ]))) events.push(event);
+  assert.deepEqual(events, [
+    { type: "tool-call", name: "read", argumentsRaw: '{"path":"a"}', index: 0, callId: "call_0" },
+    { type: "tool-call", name: "search", argumentsRaw: '{"query":"text"}', index: 1, callId: "call_1" },
+    { type: "complete" },
+  ]);
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "assistant", content: event.argumentsRaw, toolCallId: event.callId, toolName: event.name });
+  }
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "tool", content: "ok", toolCallId: event.callId, toolName: event.name });
+  }
+  for await (const _event of provider.stream({ model: "fixture", messages }, undefined, async (_url, init) => {
+    const history = JSON.parse(init.body).messages;
+    assert.deepEqual(history[1].tool_calls.map(({ id }) => id), ["call_0", "call_1"]);
+    assert.deepEqual(history.slice(2).map(({ tool_call_id }) => tool_call_id), ["call_0", "call_1"]);
+    assert.equal(init.redirect, "error");
+    return response(["data: [DONE]\n"]);
+  })) { /* drain stream */ }
+});
+
+test("Splash cancellation is passed to the provider transport", async () => {
+  const controller = new AbortController();
+  let received;
+  const provider = new SplashProvider({ model: "fixture" });
+  const fetcher = async (_url, init) => {
+    received = init.signal;
+    return response([]);
+  };
+  for await (const _event of provider.stream({ model: "fixture", messages: [{ role: "user", content: "cancel" }] }, controller.signal, fetcher)) break;
+  assert.equal(received, controller.signal);
+});
+
+test("Splash discovery returns model catalogue with runtime and capabilities", async () => {
+  const provider = new SplashProvider({ baseUrl: "http://127.0.0.1:8765" });
+  const models = await provider.discover(async () => response([
+    '{"data":[{"id":"mlx-community/Qwen4-35B-A3B-4bit","name":"Qwen4-35B-A3B"}]}',
+  ]));
+  assert.equal(models.length, 1);
+  assert.equal(models[0].id, "mlx-community/Qwen4-35B-A3B-4bit");
+  assert.equal(models[0].runtime, "splash");
+  assert.equal(models[0].supportsTools, true);
+  assert.equal(models[0].supportsStreaming, true);
+});
+
