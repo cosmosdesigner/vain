@@ -1,7 +1,7 @@
 # Vain 0.3.0 · local cutover
 
 The local candidate is `release-artifacts/0.3.0/` (`vain-0.3.0.tgz`,
-`vain-sdk-1.0.0.tgz`, `SHA256SUMS`). See [release.md](release.md) for
+`vain-sdk-1.1.0.tgz`, `SHA256SUMS`). See [release.md](release.md) for
 installation, backup, upgrade and rollback. No publication or launcher change.
 
 | Profile | Default cutover | Verified | Remaining blockers |
@@ -183,7 +183,7 @@ or actual Vain state as its test profile.
 |---|---|
 | Build and reproducibility | **PASS** `pnpm run pack:release` twice to distinct empty paths; `cmp` matched the checksum manifests; `shasum -a 256 -c SHA256SUMS` verified each tarball |
 | Types | **PASS** `pnpm run typecheck`; both packages compiled from clean source; strict `tsc --module Node16 --target ES2024 --noEmit` in an installed external SDK consumer |
-| Unit/integration | **PASS** `pnpm test`: 47 passed; 1 skipped (non-macOS case); includes macOS restricted command enforcement and wire tests for all three adapters |
+| Unit/integration | **PASS** `pnpm test`: 107 tests; 106 pass; 1 skipped (non-macOS case); includes macOS restricted command enforcement and wire tests for all three adapters |
 | Lint | **NOT TESTED (not applicable)**: no project lint script/configuration |
 | Clean install | **PASS** `pnpm --dir "$PREFIX" add --offline --ignore-scripts <CLI> <SDK>`; SDK root and schemas ESM imports; installed `--version`, `--help`, `doctor`. `npm install --offline` was attempted first and **failed** with an empty registry cache entry for Ink; it is not the documented install path |
 | Disposable installed PTYs | **PASS** the four deterministic Python replay invocations above after fixing test instrumentation (Yoga's embedded `data:` WASM is not traffic; expand the running command to observe output before cancelling) |

@@ -43,7 +43,7 @@ export interface InternalRequest {
 export interface ModelCapability {
   readonly id: string;
   readonly name: string;
-  readonly runtime: "ollama" | "llama-server" | "openai";
+  readonly runtime: "ollama" | "llama-server" | "splash" | "openai";
   readonly template: string;
   readonly supportsTools: boolean;
   readonly supportsStreaming: boolean;

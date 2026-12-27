@@ -45,7 +45,7 @@ const validate = new AjvNamespace.default().compile<DailyConfig>({
       type: "object", additionalProperties: false,
       required: ["key", "runtime", "model", "contextTokens", "reserveTokens", "evidence", "tested"],
       properties: {
-        key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "openai"] },
+        key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "splash", "openai"] },
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
         tested: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["read", "edit", "run"] } },

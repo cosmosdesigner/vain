@@ -5,6 +5,7 @@ import { runCodingTurn, type ResumeInput, type TurnInput } from "../core/coding-
 import { buildContext, checkModelBudget, contextCost, type ModelBudget } from "../core/session-context.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
+import { SplashProvider } from "../providers/splash-provider.js";
 import { OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
 import type { StreamProvider } from "../providers/internal-types.js";
@@ -26,7 +27,7 @@ export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
 
 export function providerPolicy(provider: StreamProvider, profile: Profile): { decision: Decision; target: Record<string, unknown> } {
   if (provider instanceof ScriptedProvider) return { decision: "allow", target: { destination: "in-process" } };
-  const url = provider instanceof OllamaProvider || provider instanceof LlamaServerProvider ? provider.baseUrl
+  const url = provider instanceof OllamaProvider || provider instanceof LlamaServerProvider || provider instanceof SplashProvider ? provider.baseUrl
     : provider instanceof OpenAILogin ? new URL("https://api.openai.com") : undefined;
   if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     return { decision: "deny", target: { destination: "unapproved" } };

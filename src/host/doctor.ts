@@ -1,5 +1,6 @@
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
+import { SplashProvider } from "../providers/splash-provider.js";
 import { localLoginStatus } from "../providers/openai-login.js";
 import { isProfile, openDailyConfig } from "./daily-config.js";
 import { Workspace } from "./workspace.js";
@@ -31,13 +32,13 @@ export async function doctor(workspace: string, directory: string, requestedProf
       return result.ok ? "probe-passed" : "unavailable";
     } catch { return "unavailable"; }
   };
-  const probeLocal = async (provider: OllamaProvider | LlamaServerProvider) => {
+  const probeLocal = async (provider: OllamaProvider | LlamaServerProvider | SplashProvider) => {
     if (!["127.0.0.1", "[::1]"].includes(provider.baseUrl.hostname)) return;
     return provider.discover((input) => fetch(input, { method: "GET", signal: AbortSignal.timeout(1800), redirect: "error" }))
       .then((models) => ({ models }), () => ({ models: undefined }));
   };
   const providers = new Map<string, NonNullable<ReturnType<typeof probeLocal>>>();
-  const local = (provider: OllamaProvider | LlamaServerProvider) => {
+  const local = (provider: OllamaProvider | LlamaServerProvider | SplashProvider) => {
     const url = provider.baseUrl;
     const key = `${provider.id}:${url.origin}`;
     if (!providers.has(key)) providers.set(key, probeLocal(provider));
@@ -51,6 +52,7 @@ export async function doctor(workspace: string, directory: string, requestedProf
         reserveTokens: model.reserveTokens, configuredTested: model.tested };
       if (model.runtime === "openai") return { ...metadata, status: login, endpoint: "not-probed" };
       const provider = model.runtime === "ollama" ? new OllamaProvider({ baseUrl: model.endpoint })
+        : model.runtime === "splash" ? new SplashProvider({ baseUrl: model.endpoint })
         : new LlamaServerProvider({ baseUrl: model.endpoint });
       const response = await local(provider);
       if (!response) return { ...metadata, status: "remote-not-probed" };
@@ -63,7 +65,7 @@ export async function doctor(workspace: string, directory: string, requestedProf
       return { ...metadata, endpoint, status: model.digest && normalize(model.digest) !== normalize(digest)
         ? "digest-mismatch" : "model-served" };
     })),
-    Promise.all([new OllamaProvider(), new LlamaServerProvider()].map(async (provider) => {
+    Promise.all([new OllamaProvider(), new LlamaServerProvider(), new SplashProvider()].map(async (provider) => {
       const served = (await local(provider))?.models;
       return { provider: provider.id, endpoint: provider.baseUrl.origin,
         status: served ? "reachable" : "unavailable",

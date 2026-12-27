@@ -9,7 +9,7 @@ type Message = {
 };
 
 /** Reconstitute assistant tool-call batches from the portable ordered history. */
-export function chatHistory(messages: InternalRequest["messages"], format: "ollama" | "llama"): Message[] {
+export function chatHistory(messages: InternalRequest["messages"], format: "ollama" | "llama" | "splash"): Message[] {
   const history: Message[] = [];
   for (const message of messages) {
     if (message.role === "assistant" && message.toolCallId && message.toolName) {

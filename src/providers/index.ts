@@ -9,6 +9,7 @@
 
 export { OllamaProvider } from "./ollama-provider.js";
 export { LlamaServerProvider } from "./llama-server-provider.js";
+export { SplashProvider } from "./splash-provider.js";
 export { FileCredentialStore, OpenAILogin, pkceChallenge } from "./openai-login.js";
 export { readRoundTrip } from "./diagnostic.js";
 export { ScriptedProvider } from "./scripted-provider.js";

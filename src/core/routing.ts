@@ -1,7 +1,7 @@
 import type { ModelBudget } from "./session-context.js";
 
 export type Capability = "read" | "edit" | "run";
-export type Runtime = "ollama" | "llama-server" | "openai";
+export type Runtime = "ollama" | "llama-server" | "splash" | "openai";
 export type CatalogModel = ModelBudget & {
   key: string;
   runtime: Runtime;

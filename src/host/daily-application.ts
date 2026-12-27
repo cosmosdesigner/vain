@@ -2,6 +2,7 @@ import { selectRoute, taskCapabilities, type Candidate, type CatalogModel } from
 import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
+import { SplashProvider } from "../providers/splash-provider.js";
 import { OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
 import { createCodingApplication, providerPolicy, type Profile } from "./coding-application.js";
@@ -17,7 +18,7 @@ export type Metrics = {
 };
 export const metrics: Metrics = { startupRequests: 0, discoveryRequests: 0, routingInferenceCalls: 0, turnInferenceCalls: 0,
   headersMs: [], firstOutputMs: [], ollamaLoadMs: [] };
-type Provider = OllamaProvider | LlamaServerProvider | OpenAILogin;
+type Provider = OllamaProvider | LlamaServerProvider | SplashProvider | OpenAILogin;
 type Entry = Candidate & { provider: Provider };
 type ModelOption = { model: CatalogModel; reason?: string; select?: () => void };
 const localModelContext = 8192;
@@ -132,7 +133,10 @@ export async function openDailyApplication(workspace: string, directory: string,
          const provider = model.runtime === "ollama" ? new OllamaProvider({
           baseUrl: model.endpoint, contextTokens: model.contextTokens, think: model.think, onLoadMs: (ms) => metrics.ollamaLoadMs.push(ms),
         }, transport) : model.runtime === "llama-server"
-           ? new LlamaServerProvider({ baseUrl: model.endpoint }, transport) : openai!;
+          ? new LlamaServerProvider({ baseUrl: model.endpoint }, transport)
+          : model.runtime === "splash"
+            ? new SplashProvider({ baseUrl: model.endpoint }, transport)
+            : openai!;
         const { target, decision } = providerPolicy(provider, profile);
         if (decision === "deny") { unavailable.set(model.key, "destination denied by profile"); continue; }
         byKey.set(model.key, { model, provider, destination: String(target.destination), backend: provider.id, remote: decision === "pending" });
