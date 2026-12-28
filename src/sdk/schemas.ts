@@ -99,7 +99,7 @@ export const RUN_EVENT_SCHEMA = {
   required: ["id", "type", "sessionId"],
   properties: {
     id: { type: "string", minLength: 1 },
-    type: { enum: ["start", "delta", "tool-call", "approval", "tool-intent", "tool-output", "tool-result", "model-round", "execution-checkpoint", "compaction", "recovery", "complete", "error"] as const },
+    type: { enum: ["start", "delta", "tool-call", "approval", "tool-intent", "tool-output", "tool-result", "model-round", "steering", "execution-checkpoint", "compaction", "recovery", "complete", "error"] as const },
     sessionId: { type: "string", minLength: 1 },
     turnId: { type: "string" },
     callId: { type: "string" },

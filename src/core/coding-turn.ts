@@ -63,9 +63,11 @@ export interface TurnInput {
   signal?: AbortSignal;
   budget?: Partial<TurnBudget>;
   onEvent?: (event: RunEvent) => void;
+  takeSteering?: () => readonly string[];
+  onSteeringApplied?: (count: number) => void;
   approve?: (request: Approval, signal: AbortSignal) => Decision | Promise<Decision>;
 }
-export type ResumeInput = Pick<TurnInput, "sessionId" | "signal" | "onEvent" | "approve"> & {
+export type ResumeInput = Pick<TurnInput, "sessionId" | "signal" | "onEvent" | "approve" | "takeSteering" | "onSteeringApplied"> & {
   recoverCommand?: (request: RecoveryRequest, signal: AbortSignal) => "skip" | "retry" | Promise<"skip" | "retry">;
 };
 export interface TurnOutcome {
@@ -481,7 +483,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
 
     let contextBudget = counts.rejectedContextTokens === undefined ? services.modelBudget :
       { ...services.modelBudget, contextTokens: Math.min(services.modelBudget.contextTokens, counts.rejectedContextTokens) };
+    let unappliedSteering = 0;
     while (rounds < budget.modelRounds) {
+      requireActive();
+      const steering = input.takeSteering?.() ?? [];
+      unappliedSteering += steering.length;
+      if (steering.length) await append(steering.map((message) => make("steering", { message })));
       requireActive();
       const history = durable ? await durable.history() : journal;
       const available = services.tools();
@@ -555,8 +562,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
           });
           streamSignal.throwIfAborted();
           if (item.done) throw new ToolError("truncated", "Model stream ended without completion");
-          const event = item.value;
-          receivedResponse = true;
+           const event = item.value;
+           receivedResponse = true;
+           if (unappliedSteering && event.type !== "error") {
+             try { input.onSteeringApplied?.(unappliedSteering); } catch { /* observer failure */ }
+             unappliedSteering = 0;
+           }
           if (event.type === "complete") {
             const reported = event.usage;
             if (reported && [reported.input, reported.output].every(n => Number.isSafeInteger(n) && n >= 0)) {

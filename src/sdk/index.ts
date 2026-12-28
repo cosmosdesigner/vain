@@ -138,6 +138,7 @@ export type RunEventType =
   | "tool-output"
   | "tool-result"
   | "model-round"
+  | "steering"
   | "execution-checkpoint"
   | "compaction"
   | "recovery"

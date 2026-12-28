@@ -219,7 +219,7 @@ export class SqliteSessionStore implements SessionStore {
     const rows = this.db.prepare(`
       SELECT e.seq, e.body FROM turns t JOIN events e ON e.turn_seq = t.seq
       WHERE t.workspace = ? AND t.profile = ? AND t.session_id = ? AND e.seq < ?
-         AND (e.type IN ('start', 'delta', 'tool-call', 'tool-intent', 'tool-result', 'model-round', 'complete', 'error')
+         AND (e.type IN ('start', 'delta', 'tool-call', 'tool-intent', 'tool-result', 'model-round', 'steering', 'complete', 'error')
            OR (e.type IN ('approval', 'recovery') AND json_extract(e.body, '$.callId') IS NOT NULL))
       ORDER BY e.seq DESC LIMIT 161
     `).all(...this.namespace, sessionId, before);

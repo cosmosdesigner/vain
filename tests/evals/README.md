@@ -50,3 +50,20 @@ an unexpected write to verify that an apparently successful turn can fail evalua
 
 These results measure harness regressions, not model quality or a comparison
 with OpenChamber. The live cutover remains a separate milestone.
+## Milestone 3: live calibration
+
+The scripted suite and the offline PTY replay are regression gates, not evidence
+of real-model task success. With explicit authorization, use a single already
+installed local Ollama model and the synthetic DTO fixture:
+
+```bash
+python3 tests/terminal-replay.py build/terminal/cli.js \
+  --temp-dir "$APPROVED_TEMP_DIR" --live "$LOCAL_MODEL" --live-only --wire-summary
+```
+
+Run serially via OpenChamber. Record provider/model version, effective context,
+route, success, command exit, unintended paths, time to first output and total
+verification time for each repetition. Keep settings fixed when comparing runs.
+Do not install models, change provider configuration, transmit project code or
+use a cloud backend as part of this run. Keep defaults unchanged until repeated
+live measurements justify tuning.

@@ -77,6 +77,15 @@ to silently change it.
   `/go` to continue or `/drop` to discard the oldest queued request. Drafts and
   queues are in memory; completed events and edits survive process exit. The
   footer shows live state, queue count, and model/provider when space allows.
+- `/steer MESSAGE` guides the active turn without adding a follow-up. Guidance
+  is recorded in order at the next model round and subject to normal provider
+  approval. It does not change operations already in flight or their approvals.
+  Resolve a pending decision before steering, or interrupt to stop an operation.
+  If there is no next round, Vain reports that the queued guidance was not applied.
+- During a coding turn, the live status shows the model round, elapsed time,
+  and time waiting for the first visible model event of that round. `/tools`
+  puts the recorded outcome and exit or error code before the command text;
+  output on stderr alone does not imply failure.
 - Ctrl+R or `/sessions` opens saved conversations for this workspace and profile.
   Unfinished sessions appear first; each group is ordered by latest turn. Type
   to filter by state, model, or ID. Use `/resume` to recover an unfinished turn on its

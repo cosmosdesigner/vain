@@ -145,6 +145,13 @@ export function buildContext(
   const starts = events.flatMap(({ type, data, turnId }) =>
     type === "start" && data && "instruction" in data ? [{ ...data, turnId: turnId ?? "" }] : []);
   const last = starts.at(-1);
+  const steering = new Map<string, Message[]>();
+  for (const { type, turnId, data } of events) {
+    if (type !== "steering" || !turnId || !data || !("message" in data)) continue;
+    const messages = steering.get(turnId) ?? [];
+    messages.push({ role: "user", content: `User guidance for this turn:\n${data.message}` });
+    steering.set(turnId, messages);
+  }
   const pending = groups(events.slice(previous + 1));
   // Only elide whole, identical, successful inspection groups in the same
   // uninterrupted read-only stretch. Commands and add-ons are barriers too.
@@ -191,6 +198,7 @@ export function buildContext(
       }
       if (omitted.has(turnId)) transcript.push({ role: "user", content: "Identical earlier inspections omitted; full history remains local." });
       transcript.push(...latest.filter(({ group }) => group.turnId === turnId).flatMap(({ messages }) => messages));
+      transcript.push(...(steering.get(turnId) ?? []));
     }
     return { model, tools, messages: transcript };
   };

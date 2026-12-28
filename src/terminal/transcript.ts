@@ -12,7 +12,9 @@ export type Row = {
   filePreview?: FilePreview;
   completion?: Completion;
   diagnostics?: TurnDiagnostics;
+  steering?: boolean;
 };
+const beginsTurn = (row: Row) => row.kind === "you" && !row.steering;
 export function filePreviewTitle({ path, startLine, endLine, totalLines, truncated }: FilePreview) {
   const range = totalLines ? `lines ${startLine}–${endLine} of ${totalLines}${truncated ? " (partial)" : ""}` : "empty file";
   return `Local file · ${path} · ${range}`;
@@ -73,6 +75,7 @@ export class Transcript {
     this.beginsWithDelta ??= type === "delta";
     if (type !== "delta" && type !== "tool-output") this.delta = undefined;
     if (type === "start" && "instruction" in data) this.rows.push({ id, kind: "you", text: data.instruction, route: data.route, turnId: event.turnId });
+    if (type === "steering" && "message" in data) this.rows.push({ id, kind: "you", steering: true, text: `/steer ${data.message}`, turnId: event.turnId });
     if (type === "delta" && "delta" in data) {
       if (!this.delta) {
         this.delta = { id, kind: "vain", text: "", turnId: event.turnId };
@@ -137,7 +140,7 @@ export class Transcript {
     for (let i = this.rows.length - 1; i >= 0; i--) {
       const row = this.rows[i];
       if (row.turnId !== turnId) continue;
-      if (row.kind === "you") break;
+      if (beginsTurn(row)) break;
       if (row.kind !== "tool") continue;
       if (failedOnly) { if (row.phase === "failed") return [row]; continue; }
       if (row.phase === "running" || row.phase === "approval" || row.phase === "approved" || row.phase === "unknown") active ??= row;
@@ -151,14 +154,14 @@ export class Transcript {
   summary(): string {
     let start = this.rows.length;
     for (let i = this.rows.length - 1; i >= 0; i--) {
-      if (this.rows[i].kind === "you") { start = i + 1; break; }
+      if (beginsTurn(this.rows[i])) { start = i + 1; break; }
     }
     const ops = this.rows.slice(start).filter((row) => row.kind === "tool").length;
     return ops ? `${ops} operation${ops === 1 ? "" : "s"} this turn` : "";
   }
 
   latestTurn() {
-    const end = this.rows.findLastIndex((row) => row.completion || row.kind === "you");
+    const end = this.rows.findLastIndex((row) => row.completion || beginsTurn(row));
     const row = this.rows[end];
     if (!row?.completion || !row.turnId) return;
     const files = new Set<string>();
@@ -167,7 +170,7 @@ export class Transcript {
     for (let i = end - 1; i >= 0; i--) {
       const operation = this.rows[i];
       if (operation.turnId !== row.turnId) continue;
-      if (operation.kind === "you") { partial = false; break; }
+      if (beginsTurn(operation)) { partial = false; break; }
       if (operation.kind !== "tool") continue;
       const result = json(operation.result ?? "");
       if ((operation.tool === "patch" || operation.tool === "write") && result.ok === true &&
@@ -215,6 +218,11 @@ export class Transcript {
 export function rowTitle(row: Row) {
   if (row.filePreview) return filePreviewTitle(row.filePreview);
   if (row.completion && row.diagnostics) return `${row.text}\n${diagnosticLines(row.diagnostics, row.completion)[1]}`;
+  if (row.kind === "tool" && row.tool === "run") {
+    const outcome = short(row.resultLabel ?? row.text);
+    const code = row.resultCode && row.resultCode !== row.resultLabel ? ` · ${short(row.resultCode)}` : "";
+    return `run · ${outcome}${code}${row.elapsed === undefined ? "" : ` · ${row.elapsed} ms`}${row.target ? ` · ${short(row.target)}` : ""}`;
+  }
   return row.kind === "tool" ? `${short(row.tool ?? "tool")} ${short(row.target ?? "")} · ${short(row.text)}${row.elapsed === undefined ? "" : ` · ${row.elapsed} ms`}`
     : row.kind === "mark" ? row.text : `${row.text}${row.route ? `\n${row.route}` : ""}`;
 }

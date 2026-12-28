@@ -1,7 +1,7 @@
 import type { Approval, RecoveryRequest } from "../core/coding-turn.js";
 import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../host/daily-application.js";
 import type { ProfileKind } from "../host/daily-config.js";
-import { rowDetail, Transcript, type Row } from "./transcript.js";
+import { rowDetail, rowTitle, Transcript, type Row } from "./transcript.js";
 import { answer, redactDisclosure } from "../core/questions.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
@@ -27,9 +27,18 @@ export class Conversation {
   operationTurn?: string;
   showFailedOperation = false;
   private activeModel?: string;
+  private activeSince?: number;
+  private roundSince?: number;
+  private activeRound = 0;
+  get timing() { return this.activeSince !== undefined; }
   get activity() {
     if (this.state === "routing") return "Selecting a model…";
-    return this.activeModel ? `Waiting for ${this.activeModel}…` : "";
+    if (!this.activeModel || this.activeSince === undefined) return "";
+    const now = performance.now();
+    const seconds = (start: number) => `${((now - start) / 1000).toFixed(1)}s`;
+    return [this.activeRound ? `Round ${this.activeRound}` : "",
+      this.roundSince === undefined ? "" : `${seconds(this.roundSince)} waiting`,
+      `${seconds(this.activeSince)} elapsed`, this.provider, this.activeModel].filter(Boolean).join(" · ");
   }
   queued: string[] = [];
   paused = false;
@@ -44,6 +53,10 @@ export class Conversation {
   decision?: { title: string; detail: string; yes: () => void; no: () => void };
   private load?: AbortController;
   private turn?: AbortController;
+  private steering: string[] = [];
+  private steeringCount = 0;
+  private unappliedSteering = 0;
+  private codingTurn = false;
   private running?: Promise<void>;
   private previewing?: Promise<string | undefined>;
   private closing?: Promise<void>;
@@ -164,6 +177,19 @@ export class Conversation {
   }
   go() { this.paused = false; this.changed(); this.pump(); }
   drop() { this.queued.shift(); this.changed(); }
+  steer(text: string) {
+    text = text.trim();
+    if (!text || text.length > 1024) throw new Error("Use /steer MESSAGE (up to 1024 characters).");
+    if (!this.codingTurn || !this.turn || this.turn.signal.aborted) throw new Error("No active coding turn to steer.");
+    if (this.decision) throw new Error("Resolve the pending decision before steering, or interrupt the turn.");
+    if (this.steeringCount >= 8) throw new Error("Steering limit reached for this turn.");
+    const secret = redactDisclosure(text);
+    if (secret && !secret.work) throw new Error(secret.refusal);
+    this.steering.push(secret?.work ?? text);
+    this.steeringCount++;
+    this.unappliedSteering++;
+    this.message(`${secret ? `${secret.refusal} ` : ""}Guidance queued for the next model round.`);
+  }
   interrupt() {
     if (!this.turn) return false;
     this.paused = true;
@@ -198,6 +224,12 @@ export class Conversation {
   }
   private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
     this.operationTurn = event.turnId;
+    if (event.type === "model-round" && event.data && "round" in event.data) {
+      this.activeRound = event.data.round;
+      this.roundSince = performance.now();
+    } else if (["delta", "tool-call", "complete"].includes(event.type)) {
+      this.roundSince = undefined;
+    }
     this.transcript.append(event, performance.now());
     this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
   };
@@ -222,9 +254,12 @@ export class Conversation {
   }
   private hooks = {
     onEvent: this.onEvent,
+    takeSteering: () => this.steering.splice(0),
+    onSteeringApplied: (count: number) => { this.unappliedSteering -= count; },
     approve: (request: Approval, signal: AbortSignal) => this.ask(signal, request.preview
       ? `Send context to ${request.target.destination}` : `Approve ${request.capabilityType ?? "operation"}`,
-    JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const),
+    (this.steering.length ? "Queued guidance has not been applied to this request. Deny or interrupt if it changes your decision.\n\n" : "") +
+      JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const),
     recoverCommand: (request: RecoveryRequest, signal: AbortSignal) => this.ask(signal, "Previous command outcome unknown",
       JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
   };
@@ -232,6 +267,9 @@ export class Conversation {
     if (this.turn || this.exiting) return;
     this.providerRequested = true;
     const controller = this.turn = new AbortController();
+    this.codingTurn = true;
+    this.activeSince = performance.now();
+    this.steeringCount = 0;
     this.state = "routing";
     this.operationTurn = undefined;
     this.showFailedOperation = false;
@@ -259,6 +297,14 @@ export class Conversation {
          this.feedback = controller.signal.aborted ? "Response interrupted." : this.notice;
          this.feedbackTone = controller.signal.aborted ? "warning" : "error";
       } finally {
+        if (this.unappliedSteering) {
+          this.transcript.rows.push({ id: randomUUID(), kind: "vain", text: "Some queued guidance was not confirmed by a model response." });
+        }
+        this.steering = [];
+        this.unappliedSteering = 0;
+        this.codingTurn = false;
+        this.activeSince = this.roundSince = undefined;
+        this.activeRound = 0;
         this.turn = undefined;
         this.state = "idle";
          this.activeModel = undefined;
@@ -549,7 +595,7 @@ export class Conversation {
     this.dismiss();
     const rows = this.transcript.rows.filter((row) => row.kind === "tool" && (!changes || (row.tool === "patch" || row.tool === "write") && row.text === "changed"));
     this.sheet = { title: changes ? "Changes · loaded transcript" : "Tools · loaded transcript", choices: rows.toReversed()
-      .map((row) => ({ label: `${row.tool} ${row.target ?? ""} · ${row.text}`, choose: () => void this.expand(row).catch((e: unknown) => this.report(e)) })) };
+      .map((row) => ({ label: rowTitle(row), choose: () => void this.expand(row).catch((e: unknown) => this.report(e)) })) };
     this.changed();
   }
   async expand(row: Row) {

@@ -67,7 +67,17 @@ if (process.argv[2] === "seed") {
       const write = (value) => res.write(JSON.stringify(value) + "\n");
       const finish = () => res.end(JSON.stringify({ done: true, load_duration: 0 }) + "\n");
       const call = (calls) => { write({ message: { tool_calls: calls }, done: false }); finish(); };
-      if (continuationFixture) {
+       if (last === "Inspect the steering fixture.") {
+         assert.equal(round, 0, "Expected steering in the second request");
+         await new Promise((resolve) => setTimeout(resolve, 750));
+         return call([tool("read", { path: "README.md" })]);
+       } else if (last === "User guidance for this turn:\nUse the README evidence only.") {
+         assert(messages.some(({ role, content }) => role === "user" && content === "Inspect the steering fixture."));
+         assert(messages.some(({ role, content }) => role === "tool" && content.includes("Steering fixture evidence")));
+         write({ message: { content: "Steering evidence verified." } });
+       } else if (last === "Inspect the separate follow-up.") {
+         write({ message: { content: "Separate follow-up verified." } });
+       } else if (continuationFixture) {
         if (round === 0) return call([tool("read", { path: "README.md" })]);
         assert.equal(tools?.length ?? 0, 0);
         write({ message: { content: "Partial investigation captured." } });

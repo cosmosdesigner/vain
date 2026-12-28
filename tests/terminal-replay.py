@@ -239,6 +239,26 @@ def continue_partial(binary, root, port):
     print(json.dumps({"continue": "partial turn routed with original capabilities"}), flush=True)
 
 
+def steer(binary, root, port):
+    workspace, state = root / "steer-workspace", root / "steer-state"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("Steering fixture evidence\n")
+    config(state, port)
+    t = Terminal(binary, workspace, state, root / "steer-network",
+                 ("--profile", "personal", "--model", "fixture-auto"), details=False)
+    try:
+        t.ready()
+        t.command("Inspect the steering fixture.")
+        t.wait("Round 1")
+        t.command("/steer Use the README evidence only.")
+        t.command("Inspect the separate follow-up.")
+        t.wait("Separate follow-up verified.")
+        t.close()
+    finally:
+        t.dispose()
+    print(json.dumps({"steering": "next round, separate follow-up"}), flush=True)
+
+
 def approval(t, command):
     t.wait("Approve run")
     t.wait(f'"{command}"')
@@ -336,7 +356,7 @@ def stress(binary, root, port):
         t.wait("Queued reply verified.")
         t.command("Implement replay marker and run noisy tests")
         approval(t, "node")
-        t.wait("@ stress · running")
+        t.wait(lambda screen: "run · running" in screen and "@ stress" in screen)
         # Measure a fixed, accented character sequence interleaved with live noisy output.
         text = "àéíóúçãõ Justiça, ação e revisão."
         seen = ""
@@ -575,7 +595,7 @@ def answer_view(binary, root, port):
     trusted = json.loads(path.read_text())
     trusted["models"][0]["key"] = "display-alias"
     path.write_text(json.dumps(trusted))
-    activity = r"^Waiting for fixture-auto…$"
+    activity = r"^Round \d+ · [0-9.]+s waiting"
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"), size=(42, 18), details=False)
     try:
         t.ready()
@@ -832,11 +852,15 @@ def main():
                 recover(binary, root, port)
                 recover(binary, root, port, unknown=True)
                 continue_partial(binary, root, port)
+                steer(binary, root, port)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/observations", timeout=2) as response:
                     observed = json.load(response)
                 for key in ("fixture-auto", "fixture-pin"):
                     assert len([r for r in observed if r.get("model") == key and r["last"] == INSTRUCTION]) == 4
                 assert len([r for r in observed if r.get("last") == "Read the queued follow-up"]) == 1
+                steering = ["Inspect the steering fixture.", "User guidance for this turn:\nUse the README evidence only.",
+                            "Inspect the separate follow-up."]
+                assert [r["last"] for r in observed if r.get("last") in steering] == steering
                 assert [r["model"] for r in observed if r.get("last") == "Run unfinished recovery fixture"] == ["fixture-auto"] * 2
                 assert startup["warm_start_ms_p95"] <= 300, startup
                 assert echo < 50, echo

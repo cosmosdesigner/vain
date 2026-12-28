@@ -43,6 +43,7 @@ const help = `# Conversation
 - Ctrl+N — deny or skip a retry.
 
 # Tools and diagnostics
+ - /steer MESSAGE — guide the active turn at its next model round.
  - Live operations: Tab, arrows, Enter to inspect; click or tap when supported.
  - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
  - /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
@@ -187,10 +188,9 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const composer = composed.slice(firstComposer, firstComposer + composerHeight);
   const recentOperations = details || (c.state === "idle" && !c.showFailedOperation) ? []
     : c.transcript.operations(c.operationTurn, 4, c.state === "idle");
-  const activity = c.state === "routing" || c.state === "working" ? c.activity :
-    c.state === "interrupting" ? "Interrupting…" : "";
+  const activity = c.state === "interrupting" ? "Interrupting…" : c.timing ? c.activity : "";
   const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "",
-    recentOperations.length && c.state !== "interrupting" ? "" : activity, c.feedback]
+    activity ? cut(activity, width) : "", c.feedback]
     .filter(Boolean).flatMap((text) => safe(text).split("\n").flatMap((line) => wrapProse(line, width)))
     .slice(0, Math.min(3, Math.max(1, contentHeight - composer.length - 4)));
   const operationCapacity = Math.max(0, contentHeight - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
@@ -211,7 +211,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   useEffect(() => {
     if (focusedOperation === -1 && operationFocus && operationFocusRef.current === operationFocus) focusOperation(undefined);
   }, [focusedOperation, operationFocus]);
-  const ticking = operations.some(({ phase, runningSince }) => phase === "running" && runningSince !== undefined);
+  const ticking = (!details && c.timing) || operations.some(({ phase, runningSince }) => phase === "running" && runningSince !== undefined);
   const [, tick] = useState(0);
   useEffect(() => {
     if (!ticking) return;
@@ -306,7 +306,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   };
   const command = (text: string) => {
     const [name, arg, ...extra] = text.trim().split(/\s+/);
-    if (extra.length && name !== "/show") throw new Error("Too many slash-command arguments. See /help.");
+     if (extra.length && name !== "/show" && name !== "/steer") throw new Error("Too many slash-command arguments. See /help.");
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/actions": return openActions();
@@ -329,7 +329,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
       case "/resume": return c.resume();
-      case "/continue": return c.continuePartial();
+       case "/continue": return c.continuePartial();
+       case "/steer": return c.steer(text.trim().slice(name.length));
       case "/tools": return c.tools(false);
       case "/changes": return c.tools(true);
       case "/show": return c.showFile(text.trim().slice(name.length).trim()).then(() => {});
@@ -514,7 +515,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        .filter(cmd => cmd.startsWith(draft.text)).join("  ")
      : "";
    const label = hint.length > width - 6 ? `${hint.slice(0, width - 8).trimEnd()} …` :
-     hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue" :
+     hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue · /steer to guide" :
        width >= 54 ? "Enter send  ·  Ctrl+J newline" : "Enter send");
    const header = `vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
    return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>

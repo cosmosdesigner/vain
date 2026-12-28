@@ -274,6 +274,8 @@ test("turn summary reports recorded changes, exits and failures without inferrin
   tool("3", "patch", { path: "failed.md" }, { ok: false, code: "stale_file" });
   tool("4", "run", { command: "node", args: ["--test"] }, { ok: false, exitCode: 1 });
   tool("5", "run", { command: "other" }, { ok: false, code: "denied", exitCode: null });
+  append("guide", "steering", { message: "Do not make more edits." });
+  assert.equal(transcript.operations("t", 10, true).at(-1)?.resultLabel, "denied");
   const completion = { status: "blocked", reason: "unresolved_tool_failures", rounds: 2, calls: 5 };
   append("done", "complete", completion);
   assert.equal(transcript.latestTurn().partial, true);
@@ -287,6 +289,18 @@ test("turn summary reports recorded changes, exits and failures without inferrin
   const cancelled = { status: "cancelled", reason: "cancelled", rounds: 0, calls: 0 };
   transcript.append({ id: "stop", type: "complete", sessionId: "s", turnId: "next", data: cancelled });
   assert.deepEqual(transcript.latestTurn(), { ...cancelled, files: [], commands: [], exits: 0, failures: 0, partial: false });
+});
+
+test("the Tools picker shows run outcomes before long command arguments", () => {
+  const ui = new Conversation(".", ".");
+  const longTarget = `node ${"long-argument ".repeat(30)}`;
+  ui.transcript.rows.push(
+    { id: "exit", kind: "tool", tool: "run", target: longTarget, text: "failed", resultLabel: "exit 1" },
+    { id: "launch", kind: "tool", tool: "run", target: longTarget, text: "failed", resultLabel: "failed", resultCode: "launch_error" },
+  );
+  ui.tools(false);
+  assert.match(ui.sheet.choices[0].label, /^run · failed · launch_error · node/);
+  assert.match(ui.sheet.choices[1].label, /^run · exit 1 · node/);
 });
 
 test("session picker groups recent sessions and shows bounded metadata instead of instructions", async (t) => {

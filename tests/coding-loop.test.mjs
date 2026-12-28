@@ -39,6 +39,30 @@ async function turn(workspace, scripts, options = {}, profile = { kind: "persona
   return { outcome, events, results: toolResults(events), provider };
 }
 
+test("steering is journaled in order and enters only the next request as user input", async (t) => {
+  const pending = [];
+  const applied = [];
+  const notes = ["Focus on account.ts.", "Do not edit files."];
+  const { outcome, events, provider } = await turn(await fixture(t), [
+    batch(call("read", { path: "src/account.ts" })), final,
+  ], {
+    onEvent(event) { if (event.type === "model-round" && event.data.round === 1) pending.push(...notes); },
+    takeSteering: () => pending.splice(0),
+    onSteeringApplied: (count) => applied.push(count),
+  });
+  assert.equal(outcome.status, "completed");
+  assert.equal(provider.requests.length, 2);
+  assert.deepEqual(applied, [2]);
+  const guidance = (request) => request.messages.filter(({ content }) => content.startsWith("User guidance for this turn:"));
+  assert.deepEqual(guidance(provider.requests[0]), []);
+  assert.deepEqual(guidance(provider.requests[1]), notes.map((message) => ({
+    role: "user", content: `User guidance for this turn:\n${message}`,
+  })));
+  const recorded = events.filter(({ type }) => type === "steering");
+  assert.deepEqual(recorded.map(({ data }) => data.message), notes);
+  assert.ok(recorded.every((event) => validateRunEvent(event)));
+});
+
 test("scripted DTO turn succeeds with exactly four built-ins and no add-ons", async (t) => {
   const directory = await fixture(t);
   const starting = await snapshot(directory);
