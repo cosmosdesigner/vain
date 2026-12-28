@@ -1,4 +1,5 @@
 import type { InternalRequest, StreamEvent } from "./internal-types.js";
+import { isContextOverflow, providerHttpError } from "../core/provider-retry.js";
 import { chatHistory } from "./chat-history.js";
 import { streamLines } from "./stream-lines.js";
 
@@ -43,7 +44,8 @@ export class OllamaProvider {
       }]);
   }
 
-  async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport): AsyncIterable<StreamEvent> {
+  async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport,
+    onActivity?: () => void): AsyncIterable<StreamEvent> {
     const response = await fetcher(new URL("/api/chat", this.baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -53,21 +55,25 @@ export class OllamaProvider {
         ...(this.contextTokens ? { options: { num_ctx: this.contextTokens } } : {}) }),
     });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined);
+      const failure = await providerHttpError(response, "Ollama");
+      if (failure.contextExceeded) throw failure;
       if (response.status === 400 || response.status === 422) {
         yield { type: "error", code: "ollama_request_rejected",
           message: `Ollama rejected the coding request (HTTP ${response.status}). This model may not support tools.` };
       } else {
-        yield { type: "error", code: "ollama_http_error", message: `Ollama request failed (HTTP ${response.status}).` };
+        throw failure;
       }
       return;
     }
     if (!response.body) throw new Error("Ollama returned no stream");
+    onActivity?.();
     for await (const line of streamLines(response.body)) {
       if (!line.trim()) continue;
       const item = JSON.parse(line) as any;
+      if (item.message?.thinking || item.message?.content || item.message?.tool_calls?.length || item.done) onActivity?.();
       if (item.error || item.done_reason === "length") {
-        yield { type: "error", message: item.done_reason === "length" ? "Ollama output limit reached" : "Ollama stream failed", code: "incomplete" };
+        yield { type: "error", message: item.done_reason === "length" ? "Ollama output limit reached" : "Ollama stream failed",
+          code: isContextOverflow(item.error?.code ?? item.error?.type) ? "context_length_exceeded" : "incomplete" };
         return;
       }
       if (item.message?.content) yield { type: "delta", content: item.message.content };

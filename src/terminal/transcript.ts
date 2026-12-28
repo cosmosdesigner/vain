@@ -1,4 +1,4 @@
-import type { RunEvent } from "../sdk/index.js";
+import type { RunEvent, TurnDiagnostics } from "../sdk/index.js";
 import { printable } from "./editor.js";
 
 export type FilePreview = { path: string; startLine: number; endLine: number; totalLines: number; truncated: boolean };
@@ -11,6 +11,7 @@ export type Row = {
   argumentsRaw?: string; operationTarget?: string; runningSince?: number; resultLabel?: string;
   filePreview?: FilePreview;
   completion?: Completion;
+  diagnostics?: TurnDiagnostics;
 };
 export function filePreviewTitle({ path, startLine, endLine, totalLines, truncated }: FilePreview) {
   const range = totalLines ? `lines ${startLine}–${endLine} of ${totalLines}${truncated ? " (partial)" : ""}` : "empty file";
@@ -124,7 +125,7 @@ export class Transcript {
     }
     if (type === "error" && "message" in data) this.rows.push({ id, kind: "mark", text: data.message });
     if (type === "complete" && "status" in data) this.rows.push({
-      id, kind: "mark", turnId: event.turnId, completion: data, text: `${data.status} · ${data.reason}`,
+      id, kind: "mark", turnId: event.turnId, completion: data, diagnostics: event.diagnostics, text: `${data.status} · ${data.reason}`,
     });
   }
   /** Show the active operation even when later calls in the same batch are queued. */
@@ -179,7 +180,8 @@ export class Transcript {
         commands.push(`${operation.operationTarget || "run"} · ${operation.resultLabel ?? operation.text} (no exit recorded)`);
       }
     }
-    return { ...row.completion, files: [...files].reverse().map(short), commands: commands.reverse(), failures, exits, partial };
+    return { ...row.completion, ...(row.diagnostics && { diagnostics: row.diagnostics }), files: [...files].reverse().map(short),
+      commands: commands.reverse(), failures, exits, partial };
   }
 
   prepend(events: readonly RunEvent[]) {
@@ -212,12 +214,28 @@ export class Transcript {
 
 export function rowTitle(row: Row) {
   if (row.filePreview) return filePreviewTitle(row.filePreview);
+  if (row.completion && row.diagnostics) return `${row.text}\n${diagnosticLines(row.diagnostics, row.completion)[1]}`;
   return row.kind === "tool" ? `${short(row.tool ?? "tool")} ${short(row.target ?? "")} · ${short(row.text)}${row.elapsed === undefined ? "" : ` · ${row.elapsed} ms`}`
     : row.kind === "mark" ? row.text : `${row.text}${row.route ? `\n${row.route}` : ""}`;
 }
 
+export function diagnosticLines(d: TurnDiagnostics, { rounds, calls }: Pick<Completion, "rounds" | "calls">) {
+  const seconds = (ms: number) => `${(ms / 1000).toFixed(2)}s`;
+  return [
+    `Elapsed ${seconds(d.durationMs)} · active ${seconds(d.activeMs)}`,
+    `Model ${seconds(d.inferenceMs)} · tools ${seconds(d.toolMs)} · approval ${seconds(d.approvalMs)}`,
+    `Rounds ${rounds}/${d.roundLimit} · calls ${calls}/${d.callLimit}`,
+    ...(d.lastOperation ? [`Last operation: ${d.lastOperation}`] : []),
+    ...(d.firstOutputMs === undefined ? [] : [`First model output: ${seconds(d.firstOutputMs)}`]),
+    `Repeated inspections: ${d.repeatedInspections} · compacted: ${d.compactions}`,
+    `Recorded failures: ${d.failures} · recovered: ${d.recoveries}`,
+    ...(d.usage ? [`Tokens: ${d.usage.input} in · ${d.usage.output} out (${d.usage.reportedRounds} reported rounds)`] : []),
+  ];
+}
+
 export function rowDetail(row: Row, full?: string) {
   if (row.filePreview) return [filePreviewTitle(row.filePreview), row.text, nextFilePage(row.filePreview)].filter(Boolean).join("\n");
+  if (row.completion && row.diagnostics) return [row.text, ...diagnosticLines(row.diagnostics, row.completion)].join("\n");
   const result = full ?? row.result;
   const value = json(result ?? "");
   const header = rowTitle(row);

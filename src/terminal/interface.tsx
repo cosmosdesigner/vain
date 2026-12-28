@@ -5,7 +5,7 @@ import { answerLines, filePreviewLines, wrapProse, type AnswerLine } from "./ans
 import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
 import type { Conversation, Sheet } from "./conversation.js";
-import { rowTitle, type Row } from "./transcript.js";
+import { diagnosticLines, rowTitle, type Row } from "./transcript.js";
 import { operationLine } from "./activity.js";
 import { glyph, theme } from "./theme.js";
 import { actions, matchesChoice, statusLine } from "./actions.js";
@@ -34,7 +34,8 @@ const help = `# Conversation
 - /models or Ctrl+T — choose a model.
 - /pin KEY — pin a model. /auto — select automatically.
 - /sessions or Ctrl+R — open a saved conversation.
-- /resume — continue an unfinished turn.
+ - /resume — continue an unfinished turn.
+ - /continue — start a new turn from a partial result.
 
 # Approvals
 - Ctrl+O — show approval details.
@@ -60,6 +61,42 @@ const resetView = (previous: SheetView, sheet?: Sheet): SheetView => ({
 type PrintedAnswer = Pick<Row, "id" | "text" | "filePreview">;
 const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
 const safe = (text: string) => printable(text);
+
+const wordmark = [
+  "█     █   ▄███▄   █████  █▄   █",
+  "█     █  █     █    █    ██▄  █",
+  "▀█   █▀  █▄▄▄▄▄█    █    █ ▀█ █",
+  " ▀█ █▀   █     █    █    █  ▀██",
+  "  ▀█▀    █     █  █████  █   ▀█",
+];
+const branches = [
+  ["╭──", "/models", "Ctrl+T"],
+  ["┼──", "/sessions", "Ctrl+R"],
+  ["╰──", "/actions", "Ctrl+P"],
+] as const;
+
+const WelcomePanel = memo(function WelcomePanel({ width, height }: { width: number; height: number }) {
+  const wide = width >= 72 && height >= 7;
+  const logo = width >= 34 && height >= (wide ? 7 : 11);
+  return <Box width={width} height={height} flexDirection="column" alignItems="center" justifyContent="center">
+    <Box flexDirection={wide ? "row" : "column"} alignItems="center">
+      <Box flexDirection="column">
+        {logo ? wordmark.map((line, i) =>
+          <Text key={i} bold color={i < 3 ? theme.accent : theme.signal}>{line}</Text>)
+          : <Text bold color={theme.accent}>V A I N</Text>}
+      </Box>
+      {height >= 6 && width >= 26 && <Box flexDirection="column" marginTop={wide ? 0 : 1}>
+        {branches.map(([edge, command, shortcut], i) =>
+          <Text key={command}>
+            <Text color={theme.signal}>{wide ? i === 1 ? " ──●──" : "      " : ""}{edge} </Text>
+            <Text bold>{command.padEnd(12)}</Text><Text color={theme.muted}>{shortcut}</Text>
+          </Text>)}
+      </Box>}
+    </Box>
+    {height >= (wide ? 9 : 13) && width >= 40 &&
+      <Box marginTop={1}><Text color={theme.muted}>/addons  extensions    /help  shortcuts</Text></Box>}
+  </Box>;
+});
 
 const History = memo(function History({ rows, position, width, count }: {
   rows: Row[]; version: number; position: Position; width: number; count: number;
@@ -140,9 +177,12 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   }
 
   const width = Math.max(8, columns - 1);
+  const showWelcome = !c.transcript.rows.length && !c.sheet && !details && !scrollback && c.state === "idle";
+  const divider = !scrollback && !details && !c.sheet && height >= 20 && width >= 36;
+  const contentHeight = height - Number(divider);
   const composed = useMemo(() => wrap(draft.text, Math.max(2, width - 3), draft.cursor), [draft, width]);
   const caretLine = composed.findIndex((line) => line.caret !== "");
-  const composerHeight = Math.min(4, Math.max(1, height - 7));
+  const composerHeight = Math.min(4, Math.max(1, contentHeight - 7));
   const firstComposer = Math.max(0, caretLine - composerHeight + 1);
   const composer = composed.slice(firstComposer, firstComposer + composerHeight);
   const recentOperations = details || (c.state === "idle" && !c.showFailedOperation) ? []
@@ -152,8 +192,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "",
     recentOperations.length && c.state !== "interrupting" ? "" : activity, c.feedback]
     .filter(Boolean).flatMap((text) => safe(text).split("\n").flatMap((line) => wrapProse(line, width)))
-    .slice(0, Math.min(3, Math.max(1, height - composer.length - 4)));
-  const operationCapacity = Math.max(0, height - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
+    .slice(0, Math.min(3, Math.max(1, contentHeight - composer.length - 4)));
+  const operationCapacity = Math.max(0, contentHeight - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
   const operations = operationCapacity ? recentOperations.slice(-operationCapacity) : [];
   const operationHeight = operations.length ? operations.length + 1 : 0;
   const summary = c.state === "idle" ? c.transcript.latestTurn() : undefined;
@@ -161,7 +201,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     `${summary.files.length} changed`, summary.exits ? `${summary.exits} command exit${summary.exits === 1 ? "" : "s"} recorded` : "no command exit recorded",
     summary.failures ? `${summary.failures} tool failure${summary.failures === 1 ? "" : "s"}` : "",
   ].filter(Boolean).join(" · ");
-  const cardSpace = height - composer.length - feedbackLines.length - operationHeight - 5;
+  const cardSpace = contentHeight - composer.length - feedbackLines.length - operationHeight - 5;
   const cardDetails = summary ? [
     ...(summary.files.length ? [`Files: ${summary.files.slice(0, 3).join(", ")}${summary.files.length > 3 ? " …" : ""}`] : []),
     ...(summary.commands.length ? [`Command: ${summary.commands.at(-1)}${summary.commands.length > 1 ? ` (+${summary.commands.length - 1} more)` : ""}`] : []),
@@ -178,7 +218,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     const timer = setInterval(() => tick((value) => value + 1), 250);
     return () => clearInterval(timer);
   }, [ticking]);
-  const bodyHeight = Math.max(1, height - composer.length -
+  const bodyHeight = Math.max(1, contentHeight - composer.length -
     (details ? 4 : 2 + feedbackLines.length + operationHeight + cardHeight) - Number(Boolean(c.decision)));
   const historyCount = Math.max(1, Math.floor(bodyHeight / 2));
   const rows = c.transcript.rows;
@@ -273,7 +313,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/summary": {
         const latest = c.transcript.latestTurn();
         return c.showDetail("Turn summary", () => latest ? [
-          `${latest.status} · ${latest.reason}`,
+           `${latest.status} · ${latest.reason}`,
+           ...(latest.diagnostics ? diagnosticLines(latest.diagnostics, latest) : []),
           latest.partial ? "Partial history · load older messages for the full turn." : "",
           "", "Changed files:", ...latest.files.map((path) => `  ${path}`),
           ...(latest.files.length ? [] : ["  None recorded"]),
@@ -288,6 +329,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
       case "/resume": return c.resume();
+      case "/continue": return c.continuePartial();
       case "/tools": return c.tools(false);
       case "/changes": return c.tools(true);
       case "/show": return c.showFile(text.trim().slice(name.length).trim()).then(() => {});
@@ -463,26 +505,36 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   useInput(receive);
   const now = performance.now();
 
-    const mode = c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto";
+   const mode = c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto";
    const route = [c.model, c.provider].filter(Boolean).join(" ");
    const routeStatus = `${mode}${route ? `  ·  ${route}` : ""}${details && c.remaining !== undefined ? `  ·  ~${c.remaining} context at route` : ""}`;
    const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip" : "Ctrl+Y allow once · Ctrl+N deny";
-   return <Box flexDirection="column" height={scrollback ? undefined : Math.max(1, height)} width={width}>
-     {scrollback && <Static items={printed}>{({ id, text, filePreview }) =>
+   const hint = divider && !c.decision && /^\/[a-z]*$/.test(draft.text)
+     ? [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"]
+       .filter(cmd => cmd.startsWith(draft.text)).join("  ")
+     : "";
+   const label = hint.length > width - 6 ? `${hint.slice(0, width - 8).trimEnd()} …` :
+     hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue" :
+       width >= 54 ? "Enter send  ·  Ctrl+J newline" : "Enter send");
+   const header = `vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
+   return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>
+      {scrollback && <Static items={printed}>{({ id, text, filePreview }) =>
        <Box key={id} flexDirection="column" width={width}>
          {(filePreview ? filePreviewLines(filePreview, text, width) : answerLines(text, width))
            .map((line, i) => <MarkdownLine key={i} line={line} />)}
         <Text>{" "}</Text>
        </Box>}
     </Static>}
-      <Text bold color={theme.accent}>{cut(`vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`, width)}</Text>
+    <Text bold color={theme.accent}><Text color={theme.signal}>●─ </Text>{cut(header, width - 3)}</Text>
     {(sheet || details || !scrollback) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
-      {sheet ? <>
+      {showWelcome ? <WelcomePanel width={width} height={bodyHeight} /> : sheet ? <>
          <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>
          {choices ? <>
            <Text color={theme.muted}>{cut(`${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>
            {choices.slice(choiceTop, choiceTop + selectHeight).map(({ label }, i) =>
-             <Text key={choiceTop + i} inverse={choiceTop + i === choiceIndex}>{cut(`${choiceTop + i === choiceIndex ? glyph.selected : " "} ${label}`, width)}</Text>)}
+             <Text key={choiceTop + i} bold={choiceTop + i === choiceIndex}
+               color={choiceTop + i === choiceIndex ? theme.signal : undefined}
+               inverse={choiceTop + i === choiceIndex}>{cut(`${choiceTop + i === choiceIndex ? glyph.selected : " "} ${label}`, width)}</Text>)}
            {!choices.length && <Text color={theme.muted}>No matches.</Text>}
          </> : prompt ? <>
            <Text color={theme.muted}>Enter submit  ·  Esc back</Text>
@@ -506,7 +558,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         </Text>)}
        </>}
        {cardHeight > 0 && summary && <>
-         <Text bold color={summary.status === "completed" ? theme.accent : theme.warning}>
+         <Text bold color={summary.status === "completed" ? theme.active : theme.warning}>
            {cut(`Turn ${summary.status}${summary.partial ? " (partial)" : ""} · ${summary.reason.replaceAll("_", " ")}`, width)}
          </Text>
          <Text color={theme.muted}>{cut(`${summaryCounts}  ·  /summary`, width)}</Text>
@@ -515,8 +567,12 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
        : feedbackLines.map((line, i) => <Text key={i} color={theme.muted}>{line || " "}</Text>)}
      {c.decision && <Text bold color={theme.warning}>{cut(`${glyph.warning} ${approval}  ·  Ctrl+O details  ·  ${c.decision.title}`, width)}</Text>}
-     {composer.map((line, index) => <Text key={firstComposer + index}><Text color={theme.accent}>{index === 0 ? `${glyph.prompt}  ` : "   "}</Text>
+     {divider && <Text color={theme.muted}>╭─ <Text color={hint ? theme.signal : undefined}>{label}</Text> {"─".repeat(width - label.length - 4)}</Text>}
+     {composer.map((line, index) => <Text key={firstComposer + index}><Text bold color={theme.accent}>{index === 0 ? `${glyph.prompt}  ` : "│  "}</Text>
         {line.before}<Text inverse={!choices && !prompt && !position.selected && focusedOperation < 0}>{line.caret}</Text>{line.after}</Text>)}
-      <Text color={c.paused && c.queued.length ? theme.warning : theme.muted}>{cut(statusLine(c.state, c.queued.length, c.paused, routeStatus), width)}</Text>
+      <Text color={c.paused && c.queued.length ? theme.warning : theme.muted}>
+        {divider && <Text color={c.state === "idle" ? theme.signal : theme.warning}>╰─ </Text>}
+        {cut(statusLine(c.state, c.queued.length, c.paused, routeStatus), width - (divider ? 3 : 0))}
+      </Text>
   </Box>;
 }

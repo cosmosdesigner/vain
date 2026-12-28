@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { continuationParent } from "../core/continuation.js";
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { runCodingTurn, type ResumeInput, type TurnInput } from "../core/coding-turn.js";
@@ -121,24 +122,27 @@ export async function createCodingApplication(options: {
   };
   const durable = (sessionId: string) => ({
     history: () => requireStore().readHistory(sessionId),
+    output: (ref: string) => requireStore().readOutput(sessionId, ref),
     reconcilePatch: workspace.reconcilePatch.bind(workspace),
   });
-  const begin = (input: TurnInput, handoff: boolean | "auto", selection?: Selection) => exclusive(async () => {
+  const begin = (input: TurnInput, handoff: boolean | "auto", selection?: Selection, parent?: string) => exclusive(async () => {
     const configured = services(input.model, selection, input.instruction);
     if (!sqlite) {
       if (handoff) requireStore();
       return runCodingTurn(input, configured);
     }
-    return sqlite.withWriter(input.sessionId, handoff !== true, async () => {
+    return sqlite.withWriter(input.sessionId, handoff !== true && !parent, async () => {
       const history = await sqlite.readHistory(input.sessionId);
       const latest = history.at(-1);
       if (latest && latest.type !== "complete") throw new Error("Resume the active turn before starting another");
+      if (parent && continuationParent(history) !== parent) throw new Error("The partial turn changed before continuation.");
       const previous = sourceOf(history);
       const changing = previous && (previous.provider !== configured.provider.id || previous.model !== input.model ||
         (previous.destination !== undefined && previous.destination !== configured.providerTarget.destination));
       if (changing && !handoff) throw new Error("Use handoff to transfer context to a different provider or model");
       if (handoff === true && !previous) throw new Error("No source model conversation to hand off");
       return runCodingTurn(input, { ...configured, durable: { ...durable(input.sessionId),
+        continuedFrom: parent,
         handoffFrom: (handoff === true || changing) && previous ? { provider: previous.provider, model: previous.model } : undefined,
       } });
     });
@@ -148,6 +152,7 @@ export async function createCodingApplication(options: {
     runTurn: (input: TurnInput) => begin(input, false),
     handoff: (input: TurnInput) => begin(input, true),
     runRoutedTurn: (input: TurnInput, selection: Selection) => begin(input, "auto", selection),
+    continueTurn: (input: TurnInput, selection: Selection, parent: string) => begin(input, "auto", selection, parent),
     routingHistory: async (id: string) => {
       const events = await requireStore().readHistory(id);
       return { events, previous: sourceOf(events), active: !!events.length && events.at(-1)?.type !== "complete" };

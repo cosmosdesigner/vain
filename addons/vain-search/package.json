@@ -1,0 +1,8 @@
+{
+  "name": "vain-search",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "devDependencies": { "@vain/sdk": "^1.1.0" }
+}

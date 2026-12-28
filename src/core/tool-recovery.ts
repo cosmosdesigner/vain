@@ -36,24 +36,53 @@ function operation(call: Call, fallback: string) {
 
 export class ToolProgress {
   private pending = new Map<string, string>();
+  private exploratory = new Map<string, { tool: string; path: string; query?: unknown }>();
   private uncertain = new Set<string>();
 
-  get blocked() { return this.pending.size > 0; }
+  constructor(private readonly instruction = "") {}
+
+  get pendingCount() { return this.pending.size + this.exploratory.size; }
+  get blocked() { return this.pendingCount > 0; }
   uncertainWrite(path: unknown) { return typeof path === "string" && this.uncertain.has(path); }
 
   record(call: Call, result: ToolResult, target: Record<string, unknown>, fallback: string) {
     const key = operation(call, fallback);
+    let query: unknown;
+    if (call.name === "search") {
+      try { query = JSON.parse(call.argumentsRaw)?.query; } catch { /* malformed input */ }
+    }
     if (!result.ok) {
       if (result.code === "patch_outcome_unknown" && (call.name === "patch" || call.name === "write") && typeof target.path === "string") {
         this.uncertain.add(target.path);
       }
-      this.pending.set(key, result.code ?? "failed");
+      const path = target.path;
+      const namedInRequest = typeof path === "string" && this.instruction.toLowerCase().includes(path.split("/").at(-1)!.toLowerCase());
+      if (result.code === "missing_path" && ["read", "search"].includes(call.name) && typeof path === "string" &&
+          !namedInRequest && !this.pending.has(key)) {
+        this.exploratory.set(key, { tool: call.name, path, query });
+      } else {
+        this.exploratory.delete(key);
+        const prior = this.pending.get(key);
+        if (!["denied", "sandbox_unavailable", "patch_outcome_unknown"].includes(prior ?? "")) {
+          this.pending.set(key, result.code ?? "failed");
+        }
+      }
       return;
     }
-    this.pending.delete(key);
+    if (!["denied", "sandbox_unavailable", "patch_outcome_unknown"].includes(this.pending.get(key) ?? "")) this.pending.delete(key);
+    this.exploratory.delete(key);
+    // Alternate positive evidence can resolve an exploratory lookup, never a
+    // requested path, empty search, denied operation, failed command or write.
+    if (typeof target.path === "string" && (call.name === "read" ||
+        (call.name === "search" && Array.isArray(result.entries) && result.entries.length > 0))) {
+      for (const [candidate, lookup] of this.exploratory) {
+        if (lookup.tool === call.name && lookup.path !== target.path && lookup.query === query) this.exploratory.delete(candidate);
+      }
+    }
     if ((call.name === "patch" || call.name === "write") && result.created && result.verified && typeof target.path === "string") {
       const read = JSON.stringify(["read", target.path]);
       if (this.pending.get(read) === "missing_path") this.pending.delete(read);
+      this.exploratory.delete(read);
     }
   }
 }

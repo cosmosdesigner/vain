@@ -6,8 +6,8 @@ import { runCase, runSuite } from "./evals/run.mjs";
 
 test("offline coding evals pass and produce a repeatable report without timings", async () => {
   const first = await runSuite();
-  const statuses = process.platform === "darwin" ? ["pass", "pass", "pass", "pass"]
-    : ["pass", process.platform === "win32" ? "skip" : "pass", "skip", "skip"];
+  const statuses = process.platform === "darwin" ? ["pass", "pass", "pass", "pass", "pass", "pass"]
+    : ["pass", process.platform === "win32" ? "skip" : "pass", "skip", "skip", "pass", "pass"];
   assert.deepEqual(first.results.map(({ status }) => status), statuses, JSON.stringify(first, null, 2));
   assert.deepEqual(await runSuite(), first);
 });

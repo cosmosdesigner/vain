@@ -3,13 +3,14 @@
  * dark and light terminals and gives every state a consistent meaning.
  */
 export const theme = {
-  accent: "cyan",
+  accent: "magenta",
+  signal: "cyan",
   active: "green",
   warning: "yellow",
   danger: "red",
   muted: "gray",
-  tool: "magenta",
-  code: "cyan",
+  tool: "blue",
+  code: "yellow",
 } as const;
 
 export const glyph = {

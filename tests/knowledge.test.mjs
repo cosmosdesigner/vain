@@ -81,6 +81,8 @@ test("installed sections use validated bilingual IDs, never paths", () => {
   for (const id of topics) assert.equal(section(id)?.id, id);
   assert.equal(lookup("Como altero o modelo?"), "models");
   assert.equal(lookup("How do I switch models?"), "models");
+  assert.equal(lookup("Que addons existem?"), "addons");
+  assert.match(section("addons").pt, /vain-git.*vain-search.*vain-test.*vain-docs/);
   assert.equal(section("../../package.json"), undefined);
 });
 
@@ -96,6 +98,7 @@ test("the conversation explains local mode, live operations and distinct limits 
     ["Do I need to choose a profile?", /local mode.*without editing JSON.*\/profile is optional/, "Installed manual"],
     ["Como vejo as chamadas de ferramentas?", /painel de operações.*aprovação pendente.*Tab, setas e Enter/, "Manual instalado"],
     ["How do I see live tool calls?", /operations panel.*pending approval.*last observed tool failure/, "Installed manual"],
+    ["Que addons existem?", /extensões opcionais.*vain-git.*vain-search.*vain-test.*vain-docs/, "Manual instalado"],
     ["Como vejo o conteúdo de um ficheiro?", /Mostra-me o ficheiro index\.html.*sem chamar o modelo.*a partir da linha 201/, "Manual instalado"],
     ["O que bloqueia a sandbox?", /bloqueia a rede.*abrir portas em loopback.*não altera a sandbox/, "Manual instalado"],
     ["Why can't I start a local server?", /Restricted commands have no network access.*listening on loopback.*no unrestricted fallback/, "Installed manual"],

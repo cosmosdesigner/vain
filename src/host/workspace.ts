@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { Worker } from "node:worker_threads";
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, opendirSync, readSync, realpathSync,
   linkSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { ToolError, type CodingTool } from "../core/coding-turn.js";
+import type { CodingTool, ToolResult } from "../core/coding-turn.js";
+import { ToolError } from "../core/tool-error.js";
 import { prepareCommand, type CommandMode } from "./workspace-command.js";
 import { sensitivePathName } from "./workspace-path-policy.js";
 
@@ -27,6 +29,30 @@ export class Workspace {
   constructor(path: string) {
     this.root = realpathSync(resolve(path));
     if (!lstatSync(this.root).isDirectory()) fail("invalid_workspace", "Workspace must be a directory");
+  }
+
+  private async inspectInWorker(name: "read" | "search", args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+    signal.throwIfAborted();
+    const worker = new Worker(new URL("./workspace-inspection-worker.js", import.meta.url), {
+      execArgv: [], env: {}, workerData: { root: this.root, name, args },
+    });
+    const abort = () => { void worker.terminate().catch(() => undefined); };
+    try {
+      return await new Promise<ToolResult>((resolve, reject) => {
+        worker.once("error", reject);
+        worker.once("exit", () => reject(signal.aborted ? signal.reason : new Error("Workspace inspection worker exited")));
+        worker.once("message", ({ result, code, message }) => {
+          if (signal.aborted) reject(signal.reason);
+          else if (result) resolve(result);
+          else reject(code ? new ToolError(code, message) : new Error("Workspace inspection failed"));
+        });
+        signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) abort();
+      });
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await worker.terminate();
+    }
   }
 
   locate(path: string, allowMissing = false, recoveringCreate = false): string {
@@ -262,21 +288,25 @@ export class Workspace {
       ({ type: "object", properties, required, additionalProperties: false });
     return [
       {
+        parallelInspection: true,
         definition: { name: "read", description: 'Read UTF-8 text and full-file hash instead of cat. Example: {"path":"notes.md"}. Use search to discover unknown paths.',
           capabilityType: "read", inputSchema: schema({ path: pathSchema, startLine: lineSchema, endLine: lineSchema }, ["path"]) },
         prepare: (input) => {
           const { path, startLine, endLine } = input as { path: string; startLine?: number; endLine?: number };
           return { request: { capabilityType: "read", pathPattern: this.locate(path) }, target: { path },
-            execute: async () => this.read(path, startLine, endLine) };
+             execute: async () => this.read(path, startLine, endLine),
+             executeParallel: (signal) => this.inspectInWorker("read", { path, startLine, endLine }, signal) };
         },
       },
       {
+        parallelInspection: true,
         definition: { name: "search", description: 'List files with {} instead of ls, or find literal text with {"query":"example"}. Path defaults to workspace root.',
           capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 } }, []) },
         prepare: (input) => {
           const { path = ".", query } = input as { path?: string; query?: string };
           return { request: { capabilityType: "search", pathPattern: this.locate(path) }, target: { path },
-            execute: async () => this.search(path, query) };
+             execute: async () => this.search(path, query),
+             executeParallel: (signal) => this.inspectInWorker("search", { path, query }, signal) };
         },
       },
       {

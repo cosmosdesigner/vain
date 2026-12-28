@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { ToolError, type PreparedTool, type ToolResult } from "../core/coding-turn.js";
+import type { PreparedTool, ToolResult } from "../core/coding-turn.js";
+import { ToolError } from "../core/tool-error.js";
 import type { Workspace } from "./workspace.js";
 import { sandboxSecrets, sandboxSensitivePath } from "./workspace-path-policy.js";
 
@@ -35,20 +36,28 @@ function macPolicy(root: string) {
 (deny network*)`;
 }
 
-// A distinct, opt-in sandbox for a single approved executable. No fork, shell,
-// inherited environment, writable files, network or unrestricted fallback.
-function addonPolicy(root: string, executable: string, metadata?: string) {
+// A distinct, opt-in sandbox for one approved executable. The env-based Node
+// test runner may fork and exec only the host's exact Node binary; other
+// add-on processes cannot fork. No shell, inherited environment, workspace
+// writes, network or unrestricted fallback.
+function addonPolicy(root: string, executable: string, args: readonly string[], metadata?: string) {
+  const nodeRunner = executable === "/usr/bin/env" && args.length === 2 && args[0] === "node" && args[1] === "--test";
+  const node = nodeRunner ? realpathSync(process.execPath) : undefined;
+  const nodeProcessRules = node ? `(allow process-fork)\n(allow process-exec (literal ${JSON.stringify(node)}))` : "";
+  const nodeFileRules = node ? `(literal ${JSON.stringify(node)})` : "";
   const allowed = metadata ? `(require-not (subpath ${JSON.stringify(join(root, metadata))}))` : "";
   const excluded = `(regex #"${sandboxSensitivePath}")`;
   return `(version 1)
 (deny default)
+${nodeProcessRules}
 (allow process-exec (literal ${JSON.stringify(executable)}))
 (allow sysctl-read)
 (allow file-read-metadata)
 (allow file-read* (subpath ${JSON.stringify(root)}) (literal "/") (literal "/dev/null") (literal "/dev/urandom")
   (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System/Library")
-  (subpath "/Library/Developer/CommandLineTools/usr") (literal ${JSON.stringify(executable)}))
-(allow file-map-executable (literal ${JSON.stringify(executable)}) (subpath "/usr/lib")
+  (subpath "/Library/Developer/CommandLineTools/usr") ${nodeFileRules} (literal ${JSON.stringify(executable)}))
+(allow file-map-executable (literal ${JSON.stringify(executable)}) ${node ? `(literal ${JSON.stringify(node)})` : ""}
+  (subpath "/usr/lib")
   (subpath "/System/Library") (subpath "/Library/Developer/CommandLineTools/usr/lib"))
 (allow file-write-data (literal "/dev/null"))
 (deny file-read-data (regex #"${sandboxSecrets}") ${allowed ? `(require-all ${excluded} ${allowed})` : excluded})
@@ -86,11 +95,13 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
         if (mode !== "restricted" || realpathSync(command) !== command || lstatSync(command).uid !== 0) {
           return failed("command_unavailable", "Expected a system executable");
         }
-        env.PATH = "/usr/bin:/bin";
+        env.PATH = command === "/usr/bin/env" && args.length === 2 && args[0] === "node" && args[1] === "--test"
+          ? [...new Set([dirname(realpathSync(process.execPath)), "/usr/bin", "/bin"])].join(delimiter)
+          : "/usr/bin:/bin";
       }
       return new Promise<ToolResult>((complete) => {
         const child = spawn(mode === "restricted" ? sandbox : command,
-          mode === "restricted" ? ["-p", addon ? addonPolicy(workspace.root, command, addon.metadata) :
+          mode === "restricted" ? ["-p", addon ? addonPolicy(workspace.root, command, args, addon.metadata) :
             macPolicy(workspace.root), command, ...args] : args,
           { cwd: directory, env, shell: false, detached: true, stdio: ["ignore", "pipe", "pipe"] });
         const buffers = {

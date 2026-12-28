@@ -1,4 +1,5 @@
 import { selectRoute, taskCapabilities, type Candidate, type CatalogModel } from "../core/routing.js";
+import { continuationObjective, continuationParent } from "../core/continuation.js";
 import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
@@ -199,7 +200,8 @@ export async function openDailyApplication(workspace: string, directory: string,
         input.onEvent?.(event);
       } };
       return { hooks, record(outcome: TurnOutcome) {
-        const codes = ["cancelled", "time_budget", "provider_denied", "context_budget", "tool_catalog_changed",
+        const codes = ["cancelled", "time_budget", "active_time_budget", "provider_idle_timeout", "stagnant_inspection",
+          "provider_denied", "context_budget", "tool_catalog_changed",
           "model_output_budget", "tool_call_budget", "tool_argument_budget", "unresolved_tool_failures",
           "repeated_tool_failure", "model_round_budget", "empty_response", "truncated", "incomplete",
            "invalid_stream", "provider_error", "ollama_request_rejected", "ollama_http_error", "journal_error", "turn_error"];
@@ -289,15 +291,17 @@ export async function openDailyApplication(workspace: string, directory: string,
       },
       async logout() { await openai?.logout(); discoveredOpenAI = []; populated = undefined; },
        async run(input: Omit<TurnInput, "model" | "sessionId">, id: string | undefined, pin: string | undefined,
-         signal: AbortSignal, routed: (info: RouteInfo) => void) {
+         signal: AbortSignal, routed: (info: RouteInfo) => void, continuing = false) {
          await assertBinding();
         const application = await getApp();
-        const history = id ? await application.routingHistory(id) : { events: [], active: false, previous: undefined };
+         const history = id ? await application.routingHistory(id) : { events: [], active: false, previous: undefined };
+         const parent = continuing ? continuationParent(history.events) : undefined;
         if (history.active) throw new Error("Resume the active turn with /resume before sending a follow-up.");
         const previous = history.previous;
         const { byKey, unavailable } = catalog();
         if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
-        const required = taskCapabilities(input.instruction, previous ? taskCapabilities(previous.instruction) : []);
+         const required = parent ? taskCapabilities(continuationObjective(history.events, parent)) :
+           taskCapabilities(input.instruction, previous ? taskCapabilities(previous.instruction) : []);
         const availability = checkAvailability(signal);
         const { item, remaining, reason, rejected } = await selectRoute({ candidates: [...byKey.values()], pin, previous, required,
           signal, availability,
@@ -310,7 +314,9 @@ export async function openDailyApplication(workspace: string, directory: string,
         routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining });
         const turn = measured({ budget: state.config.turnBudget, ...input, model: item.model.model, sessionId: session, signal },
           item, reason, remaining, rejected.length);
-        return turn.record(await application.runRoutedTurn(turn.hooks, selection(item, session, pin, reason)));
+         const selected = selection(item, session, pin, reason);
+         return turn.record(parent ? await application.continueTurn(turn.hooks, selected, parent)
+           : await application.runRoutedTurn(turn.hooks, selected));
       },
        async resume(input: ResumeInput, routed: (info: RouteInfo) => void) {
          await assertBinding();

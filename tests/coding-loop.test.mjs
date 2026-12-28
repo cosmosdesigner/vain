@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { readFile, writeFile, mkdir, mkdtemp, rm, symlink, link, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -10,6 +11,8 @@ import { createCodingApplication } from "../build/host/coding-application.js";
 import { InMemorySessionStore } from "../build/host/composition.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
+import { SplashProvider } from "../build/providers/splash-provider.js";
+import { runCodingTurn } from "../build/core/coding-turn.js";
 import { validateRunEvent } from "../build/sdk/index.js";
 import { acceptDto, changedFiles, makeDtoFixture, snapshot } from "./dto-acceptance.mjs";
 
@@ -178,13 +181,216 @@ test("malformed and incomplete calls, duplicate IDs, repeated failures and budge
   ]);
   assert.deepEqual(invalid.results.map(({ code }) => code), ["malformed_arguments", "invalid_arguments", "unknown_tool", "malformed_arguments"]);
   assert.equal(invalid.outcome.reason, "repeated_tool_failure");
-  const limited = await turn(directory, [batch(create, create)], { budget: { toolCalls: 1 } });
+  const limited = await turn(directory, [batch(create, create), final], { budget: { toolCalls: 1 } });
   assert.equal(limited.outcome.reason, "tool_call_budget");
   assert.equal(limited.results.length, 0);
   const rounds = await turn(directory, [batch(call("read", { path: "src/account.ts" })), final], { budget: { modelRounds: 1 } });
   assert.equal(rounds.outcome.reason, "model_round_budget");
   assert.equal(rounds.provider.requests.length, 1);
+  assert.deepEqual(rounds.provider.requests[0].tools, []);
+  assert.equal(rounds.results.length, 0);
   await assert.rejects(() => readFile(join(directory, "untouched.txt")), { code: "ENOENT" });
+});
+
+test("unchanged inspections trigger a tool-free partial conclusion", async (t) => {
+  const directory = await fixture(t);
+  const read = batch(call("read", { path: "src/account.ts" }));
+  const { outcome, results, provider } = await turn(directory, [read, read, read, read, read, final]);
+  assert.equal(outcome.status, "blocked");
+  assert.equal(outcome.reason, "stagnant_inspection");
+  assert.equal(results.length, 5);
+  assert.deepEqual(provider.requests.at(-1).tools, []);
+  assert.match(provider.requests[3].messages[0].content, /repeated unchanged/);
+});
+
+test("provider idle timeout is distinct from the active turn deadline", async (t) => {
+  const directory = await fixture(t);
+  const provider = new ScriptedProvider([]);
+  provider.stream = async function* () { await new Promise(() => {}); };
+  const app = await createCodingApplication({ workspace: directory, profile: { kind: "personal" }, provider });
+  const outcome = await app.runTurn({ instruction: "wait", model: "scripted", sessionId: "idle",
+    budget: { providerIdleMs: 25, maxActiveMs: 1000 } });
+  assert.equal(outcome.reason, "provider_idle_timeout");
+  assert.match(outcome.answer, /Turn incomplete/);
+});
+
+test("active budget survives synthetic productive work beyond 180 seconds", async (t) => {
+  const directory = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const provider = new ScriptedProvider([]);
+  provider.stream = async function* () {
+    for (let i = 0; i < 7; i++) {
+      now += 30_000;
+      t.mock.timers.tick(30_000);
+      yield { type: "delta", content: "." };
+    }
+    yield { type: "complete", usage: { input: 5, output: 7 } };
+  };
+  const app = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider });
+  const outcome = await app.runTurn({ instruction: "Investigate patiently", sessionId: "long", model: "scripted" });
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.diagnostics.activeMs, 210_000);
+  assert.equal(outcome.diagnostics.inferenceMs, 210_000);
+  assert.equal(outcome.diagnostics.firstOutputMs, 30_000);
+  assert.deepEqual(outcome.usage, { input: 5, output: 7, reportedRounds: 1 });
+});
+
+test("continuous output is capped by active time; waiting for human approval is not", async (t) => {
+  const directory = await fixture(t);
+  const approved = await turn(directory, [batch(call("write", { path: "approved.txt", content: "authorized" })), final], {
+    budget: { maxActiveMs: 200 }, approve: async () => { await delay(240); return "allow"; },
+  }, { kind: "personal", approveWrites: true });
+  assert.equal(approved.outcome.status, "completed");
+  assert.ok(approved.outcome.diagnostics.approvalMs >= 230);
+  assert.ok(approved.outcome.diagnostics.activeMs < 200);
+  assert.ok(approved.outcome.diagnostics.durationMs > 200);
+  assert.equal(await readFile(join(directory, "approved.txt"), "utf8"), "authorized");
+
+  const provider = new ScriptedProvider([]);
+  provider.stream = async function* (_, signal) {
+    while (!signal.aborted) {
+      await delay(15, undefined, { signal });
+      yield { type: "delta", content: "." };
+    }
+  };
+  const app = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider });
+  const outcome = await app.runTurn({ instruction: "Bound the loop", sessionId: "infinite", model: "scripted",
+    budget: { providerIdleMs: 100, maxActiveMs: 220 } });
+  assert.equal(outcome.reason, "active_time_budget");
+  assert.match(outcome.answer, /^\.+\n\nTurn incomplete/);
+});
+
+test("hidden thinking frames and buffered tool fragments keep real adapters active without leaking reasoning", async (t) => {
+  const directory = await fixture(t);
+  const wire = (frames) => async () => new Response(new ReadableStream({
+    async pull(controller) {
+      await delay(30);
+      const frame = frames.shift();
+      if (frame) controller.enqueue(new TextEncoder().encode(frame));
+      else controller.close();
+    },
+  }));
+  const thinking = Array.from({ length: 5 }, () => JSON.stringify({ message: { thinking: "hidden-fixture" } }) + "\n");
+  const ollama = new OllamaProvider();
+  const ollamaStream = ollama.stream.bind(ollama);
+  ollama.stream = (request, signal, _fetcher, activity) => ollamaStream(request, signal,
+    wire([...thinking, '{"message":{"content":"Done"},"done":true}\n']), activity);
+  const first = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider: ollama });
+  const outcome = await first.runTurn({ instruction: "Inspect", sessionId: "thinking", model: "fixture",
+    budget: { maxActiveMs: 2000, providerIdleMs: 120 } });
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.answer, "Done");
+  assert.ok(outcome.diagnostics.firstOutputMs > 120);
+  assert.doesNotMatch(JSON.stringify(await first.store.readSession("thinking", outcome.turnId)), /hidden-fixture/);
+
+  const splash = new SplashProvider();
+  const splashStream = splash.stream.bind(splash);
+  const frame = (delta) => `data: ${JSON.stringify({ choices: [{ delta }] })}\n`;
+  const callFrames = [
+    frame({ tool_calls: [{ index: 0, id: "fixture", function: { name: "read", arguments: '{"path":' } }] }),
+    ...['"', "src/", "account.ts", '"}'].map((fragment) =>
+      frame({ tool_calls: [{ index: 0, function: { arguments: fragment } }] })),
+    "data: [DONE]\n",
+  ];
+  let requests = 0;
+  splash.stream = (request, signal, _fetcher, activity) => splashStream(request, signal,
+    wire(requests++ === 0 ? callFrames : [frame({ content: "Read it" }), "data: [DONE]\n"]), activity);
+  const second = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider: splash });
+  const read = await second.runTurn({ instruction: "Inspect", sessionId: "fragments", model: "fixture",
+    budget: { maxActiveMs: 2000, providerIdleMs: 120 } });
+  assert.equal(read.status, "completed");
+  assert.equal(read.calls, 1);
+  assert.equal(toolResults(await second.store.readSession("fragments", read.turnId))[0].path, "src/account.ts");
+});
+
+test("late provider activity after cancellation cannot rearm a timer or enter the journal", async (t) => {
+  const directory = await fixture(t);
+  const provider = new ScriptedProvider([]);
+  const started = Promise.withResolvers(), late = Promise.withResolvers(), drained = Promise.withResolvers();
+  provider.stream = async function* (_request, _signal, _fetcher, onActivity) {
+    try {
+      started.resolve();
+      await late.promise; // deliberately ignores the transport signal
+      onActivity();
+      yield { type: "delta", content: "late output" };
+    } finally { drained.resolve(); }
+  };
+  const app = await createCodingApplication({ workspace: directory, profile: { kind: "local" }, provider });
+  const controller = new AbortController();
+  const result = app.runTurn({ instruction: "Cancel safely", sessionId: "late", model: "scripted",
+    budget: { providerIdleMs: 917 }, signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  const outcome = await result;
+  assert.equal(outcome.status, "cancelled");
+  const timer = t.mock.method(globalThis, "setTimeout");
+  late.resolve();
+  await drained.promise;
+  assert.ok(timer.mock.calls.every(({ arguments: args }) => args[1] !== 917));
+  const events = await app.store.readSession("late", outcome.turnId);
+  assert.equal(events.at(-1).type, "complete");
+  assert.ok(!events.some(({ type }) => type === "delta"));
+});
+
+test("a command deadline waits for process-group cleanup and records the actual exit", { skip: process.platform === "win32" }, async (t) => {
+  const directory = await fixture(t);
+  const { outcome, results } = await turn(directory, [
+    batch(run("node", ["-e", "console.log('started'); setInterval(() => {}, 1000)"])), final,
+  ], { budget: { commandTimeoutMs: 250 }, approve: allow });
+  assert.equal(results[0].code, "command_timeout");
+  assert.match(results[0].stdout, /started/);
+  assert.equal(results[0].signal, "SIGTERM");
+  assert.equal(outcome.reason, "unresolved_tool_failures");
+});
+
+test("cooperative tool deadline produces a failed result before another model request", async () => {
+  const provider = new ScriptedProvider([batch(call("slow", {})), final]);
+  const store = new InMemorySessionStore();
+  const outcome = await runCodingTurn({ instruction: "Run the fixture", sessionId: "timeout", model: "scripted",
+    budget: { toolTimeoutMs: 30 } }, {
+    store, provider, providerDecision: "allow", providerTarget: {}, decide: allow, workspace: ".", profile: "local",
+    modelBudget: { contextTokens: 16000, reserveTokens: 1000 },
+    tools: () => [{ definition: { name: "slow", description: "fixture", inputSchema: { type: "object" } },
+      prepare: () => ({ request: {}, target: {}, execute: async (signal) => { await delay(1000, undefined, { signal }); } }) }],
+  });
+  assert.equal(outcome.reason, "unresolved_tool_failures");
+  const [result] = toolResults(await store.readSession("timeout", outcome.turnId));
+  assert.equal(result.code, "tool_timeout");
+  assert.ok(provider.requests.at(-1).messages.some(({ role, content }) => role === "tool" && content.includes("tool_timeout")));
+});
+
+test("an alternative positive read resolves an exploratory miss, not a path stated in the request", async (t) => {
+  const directory = await fixture(t);
+  const scripts = [batch(call("read", { path: "src/guessed.ts" })), batch(call("read", { path: "src/account.ts" })), final];
+  const exploratory = await turn(directory, scripts);
+  assert.equal(exploratory.outcome.status, "completed");
+  assert.equal(exploratory.results[0].code, "missing_path");
+  assert.equal(exploratory.outcome.diagnostics.recoveries, 1);
+  assert.equal(exploratory.outcome.diagnostics.failures, 1);
+  const required = await turn(directory, scripts, { instruction: "Read the required src/guessed.ts file" });
+  assert.equal(required.outcome.reason, "unresolved_tool_failures");
+});
+
+test("alternating repeated inspections stop, but new ranges and changed bytes are progress", async (t) => {
+  const directory = await fixture(t);
+  const reads = (startLine, endLine) => batch(call("read", { path: "src/account.ts", startLine, endLine }));
+  const search = batch(call("search", { path: "src", query: "AccountDto" }));
+  const repeated = await turn(directory, [reads(1, 1), search, reads(1, 1), search, reads(1, 1), search, final]);
+  assert.equal(repeated.outcome.reason, "stagnant_inspection");
+  assert.equal(repeated.outcome.diagnostics.repeatedInspections, 4);
+  const ranges = await turn(directory, [reads(1, 1), reads(2, 2), reads(3, 3), final], { budget: { maxStagnantRounds: 1 } });
+  assert.equal(ranges.outcome.status, "completed");
+  assert.equal(ranges.outcome.diagnostics.repeatedInspections, 0);
+
+  const path = join(directory, "src/account.ts");
+  const old = await readFile(path, "utf8");
+  const updated = await turn(directory, [reads(1, 1), reads(1, 1), final], {
+    budget: { maxStagnantRounds: 1 },
+    onEvent({ type, data }) { if (type === "model-round" && data.round === 2) writeFileSync(path, old + "// changed externally\n"); },
+  });
+  assert.equal(updated.outcome.status, "completed");
 });
 
 test("an empty model round is blocked with a diagnostic and never advances a queued turn", async (t) => {

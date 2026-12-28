@@ -215,10 +215,64 @@ def config(state, port, live=None):
     (state / "config.json").write_text(json.dumps(trusted))
 
 
+def continue_partial(binary, root, port):
+    workspace, state = root / "continue-workspace", root / "continue-state"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("Continuation fixture evidence\n")
+    config(state, port)
+    path = state / "config.json"
+    settings = json.loads(path.read_text())
+    settings["models"][0]["tested"] = ["read", "edit"]
+    settings["turnBudget"] = {"modelRounds": 2}
+    path.write_text(json.dumps(settings))
+    t = Terminal(binary, workspace, state, root / "continue-network",
+                 ("--profile", "personal", "--model", "fixture-auto"))
+    try:
+        t.ready()
+        t.send("Edit the partial continuation fixture.\r")
+        t.wait("model_round_budget")
+        t.send("/continue\r")
+        t.wait("Linked continuation verified.")
+        t.close()
+    finally:
+        t.dispose()
+    print(json.dumps({"continue": "partial turn routed with original capabilities"}), flush=True)
+
+
 def approval(t, command):
     t.wait("Approve run")
     t.wait(f'"{command}"')
     t.send(CTRL_Y)
+
+
+def welcome_view(binary, root):
+    workspace, state, log = root / "signal", root / "signal-state", root / "signal-network"
+    workspace.mkdir()
+    state.mkdir(mode=0o700)
+    t = Terminal(binary, workspace, state, log, details=False)
+    try:
+        t.ready()
+        t.wait("vain / signal")
+        t.wait("──●──┼── /sessions")
+        t.wait("Ctrl+J newline")
+        t.send("/mo")
+        t.wait("╭─ /models ")
+        t.send(CTRL_P)
+        t.wait("› Actions")
+        assert "──●──" not in t.screen.text()
+        t.send(ESC)
+        t.wait("›  /mo")
+        t.resize(32, 14)
+        t.wait(lambda screen: "V A I N" in screen and "›  /mo" in screen and "Ctrl+J" not in screen)
+        t.resize(100, 26)
+        t.wait(lambda screen: "──●──┼── /sessions" in screen and "›  /mo" in screen)
+        t.send(b"\x7f" * 3)
+        t.wait("Ctrl+J newline")
+        assert t.close()["startupRequests"] == 0
+    finally:
+        t.dispose()
+    assert not log.exists()
+    print(json.dumps({"welcome_view": "pass"}), flush=True)
 
 
 def launches(binary, root, samples):
@@ -396,8 +450,16 @@ def dto(binary, root, port, live=None, modes=("auto", "pin"), wire_summary=False
                 approval_count += 1
                 t.wait(lambda current: "Approve run" not in current, max(.1, deadline - time.perf_counter()))
             t.send(CTRL_D)
+            t.wait("Tools · loaded transcript")
             t.wait("exit 0")
             verified_ms = (time.perf_counter() - started) * 1000
+            if not live:
+                t.send(ESC)
+                t.wait(lambda screen: "Tools · loaded transcript" not in screen)
+                t.command("/summary")
+                t.wait("Turn summary")
+                t.wait(re.compile(r"Model .*tools .*approval ").search)
+                t.wait(re.compile(r"Rounds \d+/\d+ · calls \d+/\d+").search)
             result = t.close()
         except AssertionError:
             observed = diff()
@@ -754,7 +816,9 @@ def main():
             work_read(binary, root, 11434, args.live)
             return
         if not args.live_only:
-            if not args.work_read_only: startup = launches(binary, root, args.launches)
+            if not args.work_read_only:
+                startup = launches(binary, root, args.launches)
+                welcome_view(binary, root)
             server = subprocess.Popen([NODE, str(FIXTURE / "terminal-provider.mjs")], stdout=subprocess.PIPE, text=True)
             try:
                 port = int(server.stdout.readline())
@@ -767,6 +831,7 @@ def main():
                 dto(binary, root, port)
                 recover(binary, root, port)
                 recover(binary, root, port, unknown=True)
+                continue_partial(binary, root, port)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/observations", timeout=2) as response:
                     observed = json.load(response)
                 for key in ("fixture-auto", "fixture-pin"):

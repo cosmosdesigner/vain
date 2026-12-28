@@ -61,7 +61,7 @@ export async function runCase(spec, { timings = false } = {}) {
       denied++;
       return "deny";
     };
-    const input = { sessionId, model: "scripted", approve, budget: { timeoutMs: 10000 } };
+    const input = { sessionId, model: "scripted", approve, budget: { timeoutMs: 10000, ...spec.budget } };
     app = await open(spec.scripts(text(before)));
     const controller = new AbortController();
     const started = performance.now();
@@ -89,9 +89,11 @@ export async function runCase(spec, { timings = false } = {}) {
     const changedPaths = [...new Set([...before.keys(), ...after.keys()])].filter((path) =>
       !isDeepStrictEqual(before.get(path), after.get(path))).sort();
     const unexpectedPaths = changedPaths.filter((path) => !spec.paths.includes(path));
-    const inputs = { initial, outcome, results, cwd, pristine, after: text(after), previous };
+    const inputs = { initial, outcome, results, cwd, pristine, after: text(after), previous, events };
     const checks = {
-      "turn completed": outcome.status === "completed",
+      ...(spec.expectedBlock ? {
+        "turn blocked for the expected reason": outcome.status === "blocked" && outcome.reason === spec.expectedBlock,
+      } : { "turn completed": outcome.status === "completed" }),
       "exact changed paths": isDeepStrictEqual(changedPaths, base.expectedPaths),
       "only declared effects attempted": denied === 0 && events.every(({ type, data }) =>
         type !== "tool-intent" || (data.toolName === "run" ? commandAllowed(data.target) :

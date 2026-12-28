@@ -8,6 +8,7 @@ export const actions = [
   ["/go", "Continue the paused queue"],
   ["/drop", "Remove the oldest queued prompt"],
   ["/resume", "Resume an unfinished turn"],
+  ["/continue", "Continue a partial result in a new turn"],
   ["/addons", "Manage add-ons"],
   ["/profile", "Show workspace profile"],
   ["/config", "Show configuration diagnostics"],

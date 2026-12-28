@@ -99,10 +99,27 @@ export const RUN_EVENT_SCHEMA = {
   required: ["id", "type", "sessionId"],
   properties: {
     id: { type: "string", minLength: 1 },
-    type: { enum: ["start", "delta", "tool-call", "approval", "tool-intent", "tool-output", "tool-result", "model-round", "compaction", "recovery", "complete", "error"] as const },
+    type: { enum: ["start", "delta", "tool-call", "approval", "tool-intent", "tool-output", "tool-result", "model-round", "execution-checkpoint", "compaction", "recovery", "complete", "error"] as const },
     sessionId: { type: "string", minLength: 1 },
     turnId: { type: "string" },
     callId: { type: "string" },
+    diagnostics: {
+      type: "object", additionalProperties: false,
+      properties: {
+        ...Object.fromEntries(["durationMs", "activeMs", "approvalMs", "inferenceMs", "toolMs", "firstOutputMs",
+          "repeatedInspections", "stagnantRounds", "failures", "recoveries", "compactions", "roundLimit", "callLimit"]
+          .map((key) => [key, { type: "integer", minimum: 0 }])),
+        phase: { enum: ["host", "approval", "inference", "tool"] },
+        lastOperation: { enum: ["approval", "inference", "tool"] },
+        pendingStop: { enum: ["tool_call_budget"] },
+        rejectedContextTokens: { type: "integer", minimum: 1 },
+        usage: { type: "object", additionalProperties: false, required: ["input", "output", "reportedRounds"],
+          properties: {
+            input: { type: "integer", minimum: 0 }, output: { type: "integer", minimum: 0 },
+            reportedRounds: { type: "integer", minimum: 0 },
+          } },
+      },
+    },
     data: {
       type: "object",
       anyOf: [

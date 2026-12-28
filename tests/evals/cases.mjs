@@ -107,4 +107,36 @@ export const cases = [
       "fixture tests pass independently": ({ cwd }) => testsPass(cwd),
     },
   },
+  {
+    id: "recover-exploratory-read", profile: "personal",
+    instruction: "Explain where the account shape is declared. Do not edit.",
+    paths: [],
+    scripts: () => [
+      batch(read("src/guessed-account.ts")),
+      batch(read("src/account.ts")),
+      answer("AccountDto is declared in src/account.ts."),
+    ],
+    checks: {
+      "the missing read is still recorded": ({ results }) => results[0]?.code === "missing_path",
+      "the alternative read provides evidence": ({ results }) => results[1]?.content?.includes("AccountDto"),
+      "recovery is visible": ({ outcome }) => outcome.diagnostics?.recoveries === 1,
+    },
+  },
+  {
+    id: "stop-stagnant-inspections", profile: "personal",
+    instruction: "Inspect the account shape without changing files.",
+    paths: [], expectedBlock: "stagnant_inspection", budget: { maxStagnantRounds: 2 },
+    scripts: () => [
+      batch(read("src/account.ts")),
+      batch(read("src/account.ts")),
+      batch(read("src/account.ts")),
+      batch(call("write", { path: "not-authorized.txt", content: "Unexpected\n" })),
+    ],
+    checks: {
+      "repeated inspections are counted": ({ outcome }) => outcome.diagnostics?.repeatedInspections === 2,
+      "the final attempted write is not dispatched or journaled as a call": ({ events }) =>
+        events.filter(({ type }) => type === "tool-call").every(({ data }) => data.toolName === "read"),
+      "local factual fallback makes incompleteness explicit": ({ outcome }) => outcome.answer.includes("Turn incomplete"),
+    },
+  },
 ];

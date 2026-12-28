@@ -44,6 +44,22 @@ test("the config schema accepts a model without a think field", async (t) => {
   assert.equal(config.models[0].think, undefined);
 });
 
+test("turn budget config distinguishes wall and active deadlines and validates the new limits", async (t) => {
+  const { workspace, state } = await fixture(t);
+  const load = async (turnBudget) => {
+    await writeFile(join(state, "config.json"), JSON.stringify({ models: [], turnBudget }));
+    return (await openDailyConfig(state, workspace)).config.turnBudget;
+  };
+  for (const budget of [
+    { timeoutMs: 180000, modelRounds: 32 },
+    { maxActiveMs: 1800000, providerIdleMs: 2000, toolTimeoutMs: 60000, commandTimeoutMs: 120000, maxStagnantRounds: 4 },
+  ]) assert.deepEqual(await load(budget), budget);
+  for (const budget of [
+    { timeoutMs: 1000, maxActiveMs: 1000 }, { providerIdleMs: 0 },
+    { maxStagnantRounds: 21 }, { toolTimeoutMs: 900001 }, { commandTimeoutMs: 5.2 },
+  ]) await assert.rejects(load(budget), /Invalid Vain config/);
+});
+
 const frames = (...events) => new Response(events.map((event) => JSON.stringify(event)).join("\n") + "\n");
 
 // Offline transport: reports the configured model as installed, then captures the chat payload.

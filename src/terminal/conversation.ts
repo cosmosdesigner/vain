@@ -274,6 +274,15 @@ export class Conversation {
     if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
     this.run((signal, hooks) => client.resume({ sessionId: id, signal, ...hooks }, this.routed.bind(this)));
   }
+  continuePartial() {
+    const client = this.clientRequired();
+    const id = this.session;
+    if (!id) throw new Error("Choose a session with /sessions first.");
+    if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
+    this.run((signal, hooks) => client.run({ ...hooks,
+      instruction: "Continue the original objective from the previous partial turn. Verify current files before editing. Do not replay previous external effects." },
+    id, this.pin, signal, this.routed.bind(this), true));
+  }
   setPin(key?: string, label?: string) {
     this.pin = key;
     this.pinLabel = label;

@@ -11,7 +11,7 @@
 
 export interface StreamProvider {
   readonly id: string;
-  stream(request: InternalRequest, signal?: AbortSignal): AsyncIterable<StreamEvent>;
+  stream(request: InternalRequest, signal?: AbortSignal, fetcher?: typeof fetch, onActivity?: () => void): AsyncIterable<StreamEvent>;
 }
 
 // =============================================================================

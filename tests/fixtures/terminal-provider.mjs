@@ -49,9 +49,12 @@ if (process.argv[2] === "seed") {
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const { model, messages, tools, options } = JSON.parse(raw);
-      assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "run"]);
       assert.equal(options.num_ctx, 131072);
       const last = messages.findLast(({ role }) => role === "user").content;
+      const continuationFixture = last === "Edit the partial continuation fixture.";
+      if (!continuationFixture || tools?.length) {
+        assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "run"]);
+      }
       const allCalls = messages.flatMap(({ tool_calls }) => tool_calls ?? []);
       assert.equal(allCalls.length, messages.filter(({ role }) => role === "tool").length);
       for (let i = 0; i < allCalls.length; i++) {
@@ -64,7 +67,16 @@ if (process.argv[2] === "seed") {
       const write = (value) => res.write(JSON.stringify(value) + "\n");
       const finish = () => res.end(JSON.stringify({ done: true, load_duration: 0 }) + "\n");
       const call = (calls) => { write({ message: { tool_calls: calls }, done: false }); finish(); };
-      if (last.startsWith("Add optional locale")) {
+      if (continuationFixture) {
+        if (round === 0) return call([tool("read", { path: "README.md" })]);
+        assert.equal(tools?.length ?? 0, 0);
+        write({ message: { content: "Partial investigation captured." } });
+      } else if (last.startsWith("Continue the original objective from the previous partial turn.")) {
+        assert.equal(model, "fixture-auto");
+        assert(messages.some(({ content }) => content === "Edit the partial continuation fixture."));
+        assert(messages.some(({ content }) => content.includes("Continuation fixture evidence")));
+        write({ message: { content: "Linked continuation verified." } });
+      } else if (last.startsWith("Add optional locale")) {
         if (dto[round]) return call(dto[round]);
         const passed = JSON.parse(messages.at(-1).content);
         assert.equal(passed.exitCode, 0);

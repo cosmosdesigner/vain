@@ -1,4 +1,5 @@
 import { lstat, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { providerHttpError } from "../core/provider-retry.js";
 import { chmod } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -246,7 +247,8 @@ export class OpenAILogin {
     return models.map(({ id, name }) => ({ id, name: name ?? id, runtime: "openai" as const, template: "responses", supportsTools: true, supportsStreaming: true }));
   }
 
-  async *stream(config: InternalRequest, signal?: AbortSignal, fetcher: typeof fetch = this.transport): AsyncIterable<StreamEvent> {
+  async *stream(config: InternalRequest, signal?: AbortSignal, fetcher: typeof fetch = this.transport,
+    onActivity?: () => void): AsyncIterable<StreamEvent> {
     signal?.throwIfAborted();
     if (!config.model?.trim()) throw new Error("Select an eligible OpenAI model first");
     const credentials = await this.activeSession();
@@ -272,8 +274,9 @@ export class OpenAILogin {
       }),
     });
     
-    if (!response.ok) throw new Error(`OpenAI Responses request failed (${response.status})`);
+    if (!response.ok) throw await providerHttpError(response, "OpenAI Responses");
     if (!response.body) throw new Error("OpenAI returned no stream");
+    onActivity?.();
     
     const calls = new Map<string, { name: string; argumentsRaw: string; callId: string }>();
     for await (const line of streamLines(response.body)) {
@@ -282,6 +285,7 @@ export class OpenAILogin {
       const value = line.slice(5).trim();
       if (value === "[DONE]") break;
       const event = JSON.parse(value);
+      if (typeof event.type === "string" && event.type.startsWith("response.")) onActivity?.();
       if (event.type === "response.output_text.delta") {
         if (typeof event.delta !== "string") throw new Error("Invalid OpenAI text delta");
         yield { type: "delta", content: event.delta };

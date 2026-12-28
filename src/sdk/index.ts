@@ -104,6 +104,29 @@ export interface RunEvent {
   readonly turnId?: string;
   readonly callId?: string;
   readonly data?: RunEventData;
+  /** Local counters only; never included in provider context. */
+  readonly diagnostics?: TurnDiagnostics;
+}
+
+export interface TurnDiagnostics {
+  durationMs: number;
+  activeMs: number;
+  approvalMs: number;
+  inferenceMs: number;
+  toolMs: number;
+  firstOutputMs?: number;
+  repeatedInspections: number;
+  stagnantRounds: number;
+  failures: number;
+  recoveries: number;
+  compactions: number;
+  roundLimit: number;
+  callLimit: number;
+  phase: "host" | "approval" | "inference" | "tool";
+  lastOperation?: "approval" | "inference" | "tool";
+  pendingStop?: "tool_call_budget";
+  rejectedContextTokens?: number;
+  usage?: { input: number; output: number; reportedRounds: number };
 }
 
 export type RunEventType =
@@ -115,6 +138,7 @@ export type RunEventType =
   | "tool-output"
   | "tool-result"
   | "model-round"
+  | "execution-checkpoint"
   | "compaction"
   | "recovery"
   | "complete"
@@ -128,7 +152,7 @@ export type RunEventData =
   | { toolName: string; target: Record<string, unknown>; intent?: Record<string, unknown> }
   | { channel: "stdout" | "stderr"; text: string; outputRef?: { id: string; bytes: number } }
   | { instruction: string; workspace: string; profile: string; provider: string; model: string;
-      destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string }
+      destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string; continuedFrom?: string }
   | { round: number }
   | { through: string; summary: string }
   | { target: Record<string, unknown>; resolution: "outcome_unknown" | "skip" | "retry"; retryCallId?: string }

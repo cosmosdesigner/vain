@@ -1,4 +1,5 @@
 import type { InternalRequest, StreamEvent } from "./internal-types.js";
+import { isContextOverflow, providerHttpError } from "../core/provider-retry.js";
 import { chatHistory } from "./chat-history.js";
 import { streamLines } from "./stream-lines.js";
 
@@ -33,7 +34,8 @@ export class LlamaServerProvider {
     }));
   }
 
-  async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport): AsyncIterable<StreamEvent> {
+  async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport,
+    onActivity?: () => void): AsyncIterable<StreamEvent> {
     signal?.throwIfAborted();
     const model = request.model || this.model;
     if (!model?.trim()) throw new Error("Select a served llama-server model first");
@@ -47,8 +49,9 @@ export class LlamaServerProvider {
       signal, redirect: "error",
       body: JSON.stringify({ model, messages, tools: tool(request), stream: true }),
     });
-    if (!response.ok) throw new Error(`llama-server request failed (${response.status})`);
+    if (!response.ok) throw await providerHttpError(response, "llama-server");
     if (!response.body) throw new Error("llama-server returned no stream");
+    onActivity?.();
     const calls = new Map<number, { name: string; argumentsRaw: string; callId?: string }>();
     let finished = false;
     let usage: { input: number; output: number } | undefined;
@@ -69,10 +72,13 @@ export class LlamaServerProvider {
       if (item.usage) usage = { input: item.usage.prompt_tokens, output: item.usage.completion_tokens };
       const choice = item.choices?.[0];
       if (item.error || (finished && choice) || (choice?.finish_reason && !["stop", "tool_calls"].includes(choice.finish_reason))) {
-        yield { type: "error", message: "llama-server did not finish normally", code: "incomplete" };
+        yield { type: "error", message: "llama-server did not finish normally",
+          code: !calls.size && isContextOverflow(item.error?.code ?? item.error?.type) ? "context_length_exceeded" : "incomplete" };
         return;
       }
       const delta = choice?.delta;
+      if (delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.tool_calls?.length ||
+          choice?.finish_reason || item.usage) onActivity?.();
       if ((delta?.content != null && typeof delta.content !== "string") ||
           (delta?.tool_calls != null && !Array.isArray(delta.tool_calls))) {
         yield { type: "error", message: "Invalid llama-server delta", code: "invalid_stream" };

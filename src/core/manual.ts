@@ -18,7 +18,7 @@ export function commands(): string[] {
   return [];
 }
 export const topics = ["identity", "start", "models", "auto", "login", "commands", "tools",
-  "permissions", "diagnostics", "limits", "architecture", "sdk"] as const;
+  "permissions", "diagnostics", "limits", "architecture", "sdk", "addons"] as const;
 export type Topic = typeof topics[number];
 export type Language = "pt" | "en";
 type Section = { id: Topic; aliases: string[]; title: string; pt: string; en: string };

@@ -57,6 +57,9 @@ to silently change it.
 - The turn card shows the recorded outcome, changed files, command exits and
   tool failures. `/summary` opens the full card for the loaded turn. A command
   exit is not a claim that tests ran or passed; partial history is marked.
+  New turns record elapsed and active time, model/tool/approval time, first
+  model output, repeat inspections, recoveries and reported token counts.
+  Open the completion row in `/details` to inspect these counters there as well.
 - Ask “Show me the contents of `index.html`” or “Mostra-me o ficheiro `index.html`”
   to preview a text file directly in the conversation. Quote paths with spaces.
   For the next page, say “Show `index.html` from line 201”. `/show PATH` remains
@@ -92,8 +95,33 @@ Ollama receives the configured `num_ctx`; for llama-server, record the actual
 server context and chat template in your evidence. Vain does not run inference
 to discover capabilities or classify requests.
 
-The optional `turnBudget` object can override `timeoutMs`, `modelRounds`,
-`toolCalls` and `repeatFailures` for new turns. Resume uses the journaled budget.
+The optional `turnBudget` object applies to new turns:
+
+| Key | Default | Scope |
+|---|---:|---|
+| `maxActiveMs` | `1800000` | Active time; excludes human decisions and time between launches |
+| `providerIdleMs` | `300000` | Wait for provider output or meaningful stream activity |
+| `toolTimeoutMs` | `60000` | Cooperative cancellation deadline for a non-`run` tool |
+| `commandTimeoutMs` | `120000` | `run` deadline; cleanup and exit reporting still happen |
+| `modelRounds` | `16` | Includes a last round reserved for a text-only summary |
+| `toolCalls` | `32` | A batch that would exceed this is not executed, even in part |
+| `maxStagnantRounds` | `4` | Consecutive rounds of unchanged inspections before a text-only conclusion |
+| `repeatFailures` | `2` | Identical failed calls before stopping |
+
+An explicit `timeoutMs` retains the legacy wall-clock deadline, including
+approval waits, and cannot be combined with `maxActiveMs`. `/resume` uses the
+recorded budget; active time is persisted at operation boundaries and
+approximately every second while running. After abrupt termination only the
+unrecorded tail can be lost. An explicit wall-clock budget keeps its original
+per-invocation semantics on resume; operation-specific timeouts only shorten
+it if explicitly set.
+
+An exhausted budget or repeated inspections can produce a partial response
+without tools. The turn is still blocked, and Vain can summarize recorded
+outcomes locally even if the model stalls. A missing read during exploration
+can be recovered by a different successful read when the missing filename
+was not named in the request. Failed commands, denied access and unknown
+write outcomes are not cleared by unrelated successful tools.
 
 Remote destinations are blocked by default and always blocked under work.
 Personal `allowRemoteInference: true` allows HTTPS candidates, but each request
@@ -208,3 +236,22 @@ queries remain. A trusted host passes a session-bound `Inspector` to
 `vain_inspect(reader, { scope: "model" })` or
 `vain_inspect(reader, { topic: "models" }, "pt")` from `@vain/sdk`. This does
 not add a guest capability. No query accepts a session ID or filesystem path.
+### Continuing partial work
+
+Use `/continue` after an execution budget, provider idle timeout, or stagnant
+investigation stops a turn. It starts a linked turn in the same session with a
+fresh budget and keeps the original turn unchanged. `/resume` still recovers
+an active turn. Continuation refuses unconfirmed side effects; use `/models`
+to select a backend for the new turn. Normal provider and tool approvals apply.
+
+Identical successful inspection groups in a read-only stretch can be omitted
+from the model request. The complete journal remains available locally.
+Inference to an already allowed destination can retry a transient failure
+before any model output, within the turn's deadline. A destination requiring
+per-request disclosure approval is not retried automatically.
+An explicit context-limit rejection can trigger one more tightly compacted
+round, subject to the same budget and its own disclosure check.
+
+Consecutive built-in `read` and `search` calls can execute together (up to
+four), with ordered results. Writes, commands and add-ons remain barriers.
+Set `turnBudget.parallelReads` to `1` for sequential execution.

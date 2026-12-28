@@ -226,7 +226,9 @@ export class Addons {
       const processResult = plan && await plan.execute(AbortSignal.any([signal, AbortSignal.timeout(5000)]), () => {});
       active();
       if (processResult && !processResult.ok) {
-        return { ok: false, code: processResult.code, exitCode: processResult.exitCode, stderr: processResult.stderr ?? "" };
+        return { ok: false, code: processResult.code, exitCode: processResult.exitCode,
+          stdout: processResult.stdout ?? "", stderr: processResult.stderr ?? "",
+          truncated: processResult.truncated };
       }
       const result = await runAddon({ source: item.package.source, name, args, signal, started: () => { this.runnerStarts++; },
         broker: (request) => {

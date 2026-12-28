@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { contextCost } from "../build/core/session-context.js";
+import { ProviderHttpError } from "../build/core/provider-retry.js";
+import { continuationObjective } from "../build/core/continuation.js";
 import { createCodingApplication } from "../build/host/coding-application.js";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
@@ -26,6 +28,158 @@ const batch = (...calls) => [...calls, complete];
 const commandArgs = { command: "node", args: ["-e", "require('node:fs').appendFileSync('effects.txt', 'once\\n')"] };
 const resultOf = (events) => events.filter(({ type }) => type === "tool-result").map(({ data }) => JSON.parse(data.result));
 const allow = () => "allow";
+
+test("context overflow compacts once before retrying and does not replay inspections", async (t) => {
+  const paths = await fixture(t);
+  await writeFile(join(paths.workspace, "long.txt"), "synthetic repeated content\n".repeat(150));
+  const provider = new ScriptedProvider([
+    batch(call("read", { path: "long.txt" })),
+    [{ type: "error", code: "context_length_exceeded", message: "Fixture overflow" }],
+    final,
+  ]);
+  const app = await open(paths, provider);
+  t.after(() => app.close());
+  const result = await app.runTurn({ sessionId: "overflow", model: "fixture", instruction });
+  assert.equal(result.status, "completed");
+  assert.ok(contextCost(provider.requests[2]) < contextCost(provider.requests[1]));
+  assert.ok(provider.requests[2].messages.some(({ content }) => content === instruction));
+  const history = await app.readHistory("overflow");
+  assert.equal(history.filter(({ type }) => type === "tool-intent").length, 1);
+  assert.equal(history.filter(({ type }) => type === "compaction").length, 1);
+});
+
+for (const smallerContext of [false, true]) test(
+  `context overflow recovery respects ${smallerContext ? "a smaller configured budget" : "the consumed retry"} after reopening`, async (t) => {
+  const paths = await fixture(t);
+  await writeFile(join(paths.workspace, "long.txt"), "synthetic repeated content\n".repeat(150));
+  const overflow = { type: "error", code: "context_length_exceeded", message: "Fixture overflow" };
+  const mock = new ScriptedProvider([batch(call("read", { path: "long.txt" })), [overflow], [overflow]]);
+  const cloud = new OllamaProvider({ baseUrl: "https://example.invalid" });
+  cloud.stream = mock.stream.bind(mock);
+  const profile = { kind: "personal", allowRemoteInference: true };
+  const first = await open(paths, cloud, profile);
+  const input = { sessionId: "paused-overflow", model: "fixture", instruction };
+  let approvals = 0;
+  const paused = await first.runTurn({ ...input, approve: () => ++approvals < 3 ? "allow" : "pending" });
+  assert.equal(paused.reason, "approval_required");
+  assert.equal(mock.requests.length, 2);
+  first.close();
+  const second = await open(paths, cloud, profile, smallerContext
+    ? { fixture: { contextTokens: 1500, reserveTokens: 1000 } } : undefined);
+  t.after(() => second.close());
+  const resumed = await second.resumeTurn({ sessionId: input.sessionId,
+    approve: smallerContext ? () => assert.fail("oversized request must not reach approval") : allow });
+  assert.equal(resumed.reason, "context_budget");
+  assert.equal(mock.requests.length, smallerContext ? 2 : 3);
+  assert.equal(resumed.turnId, paused.turnId);
+});
+
+test("compaction preserves distinct inspection failures through reopen and continuation", async (t) => {
+  const paths = await fixture(t);
+  await writeFile(join(paths.workspace, "first.bin"), Buffer.from([0]));
+  await writeFile(join(paths.workspace, "second.bin"), Buffer.from([0]));
+  await writeFile(join(paths.workspace, "long.txt"), "synthetic repeated content with extra padding here\n".repeat(190));
+  const provider = new ScriptedProvider([
+    batch(call("read", { path: "first.bin" }), call("read", { path: "second.bin" }), call("read", { path: "long.txt" })),
+    [{ type: "error", code: "context_length_exceeded", message: "Fixture overflow" }],
+    batch(call("read", { path: "note.txt" })),
+    final,
+  ]);
+  const input = { sessionId: "compact-failures", model: "fixture", instruction };
+  const first = await open(paths, provider);
+  const parent = await first.runTurn({ ...input, budget: { modelRounds: 4 } });
+  assert.equal(parent.reason, "model_round_budget");
+  assert.ok((await first.readHistory(input.sessionId)).some(({ type }) => type === "compaction"));
+  first.close();
+  const nextProvider = new ScriptedProvider([final]);
+  const second = await open(paths, nextProvider);
+  t.after(() => second.close());
+  await second.continueTurn({ ...input, instruction: "Continue the original objective." }, { provider: nextProvider }, parent.turnId);
+  const recorded = nextProvider.requests[0].messages.find(({ content }) => content.startsWith("Recorded tool outcomes"));
+  const payload = JSON.parse(recorded.content.slice(recorded.content.indexOf("{")));
+  assert.deepEqual(payload.failures.map(({ path, code }) => [path, code]),
+    [["first.bin", "binary_file"], ["second.bin", "binary_file"]]);
+});
+
+test("worker inspections publish in order before an edit and read its updated contents", async (t) => {
+  const paths = await fixture(t);
+  const provider = new ScriptedProvider([batch(
+    call("search", { query: "agent-before" }), call("read", { path: "note.txt" }),
+    call("patch", { path: "note.txt", expectedHash: sha(original), oldText: "agent-before", newText: "agent-after" }),
+    call("read", { path: "note.txt" }),
+  ), final]);
+  const app = await open(paths, provider);
+  t.after(() => app.close());
+  const result = await app.runTurn({ sessionId: "workers", model: "fixture", instruction });
+  assert.equal(result.status, "completed");
+  const history = await app.readHistory("workers");
+  const calls = history.filter(({ type }) => type === "tool-call");
+  assert.deepEqual(history.filter(({ type }) => type === "tool-result").map(({ callId }) => callId),
+    calls.map(({ callId }) => callId));
+  const results = resultOf(history);
+  assert.match(results[1].content, /agent-before/);
+  assert.match(results[3].content, /agent-after/);
+});
+
+test("isolated, sequential and trailing inspections can be cancelled", async (t) => {
+  const paths = await fixture(t);
+  for (const [parallelReads, size] of [[4, 1], [1, 2], [4, 5]]) {
+    const calls = Array.from({ length: size }, () => call("read", { path: "note.txt" }));
+    const provider = new ScriptedProvider([batch(...calls), final]);
+    const app = await open(paths, provider);
+    try {
+      const controller = new AbortController();
+      let dispatched = 0;
+      const result = await app.runTurn({ sessionId: `cancel-${parallelReads}-${size}`, model: "fixture", instruction,
+        budget: { parallelReads }, signal: controller.signal,
+        onEvent(event) {
+          if (event.type === "tool-intent" && ++dispatched === size) setImmediate(() => controller.abort());
+        },
+      });
+      assert.equal(result.status, "cancelled");
+      assert.equal(dispatched, size);
+      assert.equal(provider.requests.length, 1);
+    } finally { app.close(); }
+  }
+});
+
+test("a transient provider failure retries the same round without replaying a tool", async (t) => {
+  const paths = await fixture(t);
+  const requests = [];
+  const provider = new class extends ScriptedProvider {
+    async *stream(request, signal) {
+      requests.push(structuredClone(request));
+      if (requests.length === 2) throw new ProviderHttpError("fixture", 503, null);
+      yield* super.stream(request, signal);
+    }
+  }([batch(call("read", { path: "note.txt" })), final]);
+  const app = await open(paths, provider);
+  t.after(() => app.close());
+  const result = await app.runTurn({ sessionId: "retry", model: "fixture", instruction });
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds, 2);
+  assert.deepEqual(requests[1], requests[2]);
+  assert.equal((await app.readHistory("retry")).filter(({ type }) => type === "tool-intent").length, 1);
+});
+
+test("continuation creates a linked turn and leaves the parent journal immutable", async (t) => {
+  const paths = await fixture(t);
+  const provider = new ScriptedProvider([batch(call("read", { path: "note.txt" })), final, final]);
+  const app = await open(paths, provider);
+  t.after(() => app.close());
+  const input = { sessionId: "continuation", model: "fixture", instruction };
+  const parent = await app.runTurn({ ...input, budget: { modelRounds: 2 } });
+  assert.equal(parent.reason, "model_round_budget");
+  const before = await app.readHistory(input.sessionId);
+  const next = await app.continueTurn({ ...input, instruction: "Continue the original objective." }, { provider }, parent.turnId);
+  assert.equal(next.status, "completed");
+  assert.notEqual(next.turnId, parent.turnId);
+  const after = await app.readHistory(input.sessionId);
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(after[before.length].data.continuedFrom, parent.turnId);
+  assert.equal(continuationObjective(after, next.turnId), instruction);
+  assert.equal(after.slice(before.length).some(({ type }) => type === "tool-intent"), false);
+});
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "vain-durable-")));
@@ -100,6 +254,145 @@ test("restart after approval, before intent, consumes the persisted decision at 
   assert.ok(!before.some(({ type }) => type === "tool-intent"));
   assert.equal((await app.resumeTurn({ sessionId: "session", approve: () => assert.fail("unchanged approval is durable") })).status, "completed");
   assert.equal(await readFile(join(paths.workspace, "effects.txt"), "utf8"), "once\n");
+});
+
+test("resume spends the remaining active budget, not the original budget or time away", async (t) => {
+  const paths = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const advance = (ms) => { now += ms; t.mock.timers.tick(ms); };
+  const provider = new ScriptedProvider([]);
+  provider.stream = async function* () {
+    advance(70);
+    yield call("write", { path: "approved.txt", content: "documented edit\n" });
+    yield complete;
+  };
+  const profile = { kind: "personal", approveWrites: true };
+  const first = await open(paths, provider, profile);
+  const paused = await first.runTurn({ sessionId: "budget", model: "fixture", instruction,
+    budget: { maxActiveMs: 100 } });
+  assert.equal(paused.reason, "approval_required");
+  assert.equal((await first.readHistory("budget")).at(-1).diagnostics.activeMs, 70);
+  first.close();
+  advance(900);
+  const next = new ScriptedProvider([]);
+  next.stream = async function* () {
+    advance(31);
+    yield { type: "delta", content: "Too late" };
+    yield complete;
+  };
+  const second = await open(paths, next, profile);
+  t.after(() => second.close());
+  const finished = await second.resumeTurn({ sessionId: "budget", approve: allow });
+  assert.equal(finished.turnId, paused.turnId);
+  assert.equal(finished.reason, "active_time_budget");
+  assert.equal(finished.diagnostics.activeMs, 101);
+  assert.equal(finished.diagnostics.durationMs, 101);
+  assert.doesNotMatch(finished.answer, /Too late/);
+  assert.match(finished.answer, /Verified file edits: 1/);
+  assert.equal(await readFile(join(paths.workspace, "approved.txt"), "utf8"), "documented edit\n");
+});
+
+async function seedExhaustedCheckpoint(app, sessionId) {
+  const events = await app.readHistory(sessionId);
+  const { turnId, data } = events.find(({ type }) => type === "start");
+  const saved = events.findLast(({ diagnostics }) => diagnostics).diagnostics;
+  await app.store.withWriter(sessionId, false, () => app.store.appendEvents(sessionId, turnId, [{
+    id: randomUUID(), sessionId, turnId, type: "execution-checkpoint",
+    diagnostics: { ...saved, durationMs: data.budget.maxActiveMs, activeMs: data.budget.maxActiveMs },
+  }]));
+}
+
+test("an exhausted resume neither starts unexecuted tools nor contacts the provider", async (t) => {
+  const paths = await fixture(t);
+  const provider = new ScriptedProvider([batch(call("write", { path: "not-executed.txt", content: "no" }))]);
+  const app = await open(paths, provider, { kind: "personal", approveWrites: true });
+  t.after(() => app.close());
+  const paused = await app.runTurn({ sessionId: "exhausted", model: "fixture", instruction });
+  assert.equal(paused.reason, "approval_required");
+  await seedExhaustedCheckpoint(app, "exhausted");
+  const finished = await app.resumeTurn({ sessionId: "exhausted", approve: () => assert.fail("must not request a new approval") });
+  assert.equal(finished.reason, "active_time_budget");
+  assert.equal(provider.requests.length, 1);
+  assert.ok(!(await app.readHistory("exhausted")).some(({ type }) => type === "tool-intent"));
+  await assert.rejects(() => readFile(join(paths.workspace, "not-executed.txt")), { code: "ENOENT" });
+});
+
+test("failed result journaling preserves an unknown command even on an exhausted resume", async (t) => {
+  const paths = await fixture(t);
+  const app = await open(paths, new ScriptedProvider([batch(call("run", commandArgs))]));
+  t.after(() => app.close());
+  const append = app.store.appendEvents.bind(app.store);
+  const fault = t.mock.method(app.store, "appendEvents", (session, turn, events) => {
+    if (events.some(({ type }) => type === "tool-result")) throw new Error("fixture post-execution store failure");
+    return append(session, turn, events);
+  });
+  await assert.rejects(() => app.runTurn({ sessionId: "result-fault", model: "fixture", instruction, approve: allow }),
+    /Could not append turn event/);
+  fault.mock.restore();
+  assert.equal(await readFile(join(paths.workspace, "effects.txt"), "utf8"), "once\n");
+  assert.equal((await app.listResumable())[0].sessionId, "result-fault");
+  assert.ok(!(await app.readHistory("result-fault")).some(({ type }) => type === "complete"));
+  await seedExhaustedCheckpoint(app, "result-fault");
+  const retry = await app.resumeTurn({ sessionId: "result-fault", recoverCommand: () => "retry" });
+  assert.equal(retry.reason, "recovery_retry_budget");
+  const skip = await app.resumeTurn({ sessionId: "result-fault", recoverCommand: () => "skip" });
+  assert.equal(skip.reason, "active_time_budget");
+  assert.deepEqual(resultOf(await app.readHistory("result-fault")).map(({ code }) => code), ["outcome_unknown"]);
+  assert.equal(await readFile(join(paths.workspace, "effects.txt"), "utf8"), "once\n");
+});
+
+test("a failed in-flight checkpoint aborts inference without falsely completing the journal", async (t) => {
+  const paths = await fixture(t);
+  const provider = new ScriptedProvider([]);
+  let transportSignal;
+  provider.stream = async function* (_, signal) {
+    transportSignal = signal;
+    await new Promise(() => {}); // test both interruptibility and persisted state
+  };
+  const app = await open(paths, provider);
+  t.after(() => app.close());
+  const append = app.store.appendEvents.bind(app.store);
+  t.mock.method(app.store, "appendEvents", (session, turn, events) => {
+    if (events.some(({ type }) => type === "execution-checkpoint")) throw new Error("fixture checkpoint store failure");
+    return append(session, turn, events);
+  });
+  await assert.rejects(() => app.runTurn({ sessionId: "checkpoint-fault", model: "fixture", instruction,
+    budget: { providerIdleMs: 4000 } }), /Could not append turn event/);
+  assert.equal(transportSignal.aborted, true);
+  assert.equal((await app.listResumable())[0].sessionId, "checkpoint-fault");
+  const history = await app.readHistory("checkpoint-fault");
+  assert.equal(history.at(-1).type, "model-round");
+  assert.ok(!history.some(({ type }) => type === "complete"));
+});
+
+test("a resumed turn keeps its inspection history and puts partial conclusions in follow-up context", async (t) => {
+  const paths = await fixture(t);
+  const read = batch(call("read", { path: "note.txt" }));
+  const approvedProvider = new OllamaProvider({ baseUrl: "https://fixture.invalid" });
+  const scripts = new ScriptedProvider([read, read, read]);
+  approvedProvider.stream = scripts.stream.bind(scripts);
+  const profile = { kind: "personal", allowRemoteInference: true };
+  const app = await open(paths, approvedProvider, profile);
+  const paused = await app.runTurn({ sessionId: "repeat", model: "fixture", instruction,
+    budget: { maxStagnantRounds: 3 }, approve: () => scripts.requests.length < 3 ? "allow" : "pending" });
+  assert.equal(paused.reason, "approval_required");
+  assert.equal(paused.diagnostics.stagnantRounds, 2);
+  app.close();
+
+  const followup = new ScriptedProvider([read, [{ type: "delta", content: "Partial: inspected note.txt." }, complete], final]);
+  const next = new OllamaProvider({ baseUrl: "https://fixture.invalid" });
+  next.stream = followup.stream.bind(followup);
+  const reopened = await open(paths, next, profile);
+  t.after(() => reopened.close());
+  const partial = await reopened.resumeTurn({ sessionId: "repeat", approve: allow });
+  assert.equal(partial.reason, "stagnant_inspection");
+  assert.equal(partial.diagnostics.repeatedInspections, 3);
+  assert.deepEqual(followup.requests[1].tools, []);
+  await reopened.runTurn({ sessionId: "repeat", model: "fixture", instruction: "Explain the prior work", approve: allow });
+  assert.ok(followup.requests[2].messages.some(({ role, content }) =>
+    role === "assistant" && content.includes("Partial: inspected note.txt.") && content.includes("Turn incomplete")));
 });
 
 for (const [scenario, expected, actual] of [
@@ -183,7 +476,7 @@ test("a retry stays before later dependent calls even after pausing and reopenin
   const prior = await first.readHistory("session");
   first.close();
   const retryId = prior.find(({ type, data }) => type === "recovery" && data.resolution === "retry").data.retryCallId;
-  assert.equal(prior.at(-1).callId, retryId);
+  assert.equal(prior.findLast(({ type }) => type !== "execution-checkpoint").callId, retryId);
   await assert.rejects(() => readFile(join(paths.workspace, "dependent.txt")), { code: "ENOENT" });
   const provider = new ScriptedProvider([final]);
   const app = await open(paths, provider);
