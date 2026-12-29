@@ -14,6 +14,8 @@ import { argumentHint, ToolProgress } from "./tool-recovery.js";
 import { executionClock } from "./execution-budget.js";
 import { turnDiagnostics } from "./turn-diagnostics.js";
 import { summarizeWork, WorkEvidence, workPlan } from "./work-verification.js";
+import { commandKey, observedExit, parseToolResult } from "./tool-effects.js";
+import { ProgressTracker, stable } from "./progress-tracker.js";
 
 type Call = Extract<StreamEvent, { type: "tool-call" }>;
 export type ToolResult = { ok: boolean; code?: string; [key: string]: unknown };
@@ -111,20 +113,10 @@ interface TurnServices {
 const defaults = { modelRounds: 16, toolCalls: 32, repeatFailures: 2, providerIdleMs: 300_000,
   toolTimeoutMs: 60_000, commandTimeoutMs: 120_000, maxStagnantRounds: 4, parallelReads: 4 };
 const maxArguments = 64 * 1024;
-const inspectionWindow = 12;
-const inspectionRepeatLimit = 5;
 const maxText = 64 * 1024;
 const Ajv = AjvNamespace.default;
 const ajv = new Ajv({ ownProperties: true });
 const validators = new WeakMap<ToolDefinition, ValidateFunction>();
-
-function stable(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stable);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, stable(v)]));
-  }
-  return value;
-}
 
 /** Allows cancellation even when a client callback or provider does not settle on abort. */
 async function interruptible<T>(signal: AbortSignal, operation: () => T | PromiseLike<T>): Promise<T> {
@@ -282,75 +274,36 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   const toolMap = (tools: readonly CodingTool[]) => new Map(tools.map((tool) => [tool.definition.name, tool]));
   const definitions = (tools: readonly CodingTool[]) =>
     tools.map(({ definition: { name, description, inputSchema } }) => ({ name, description, inputSchema }));
-  const failures = new Map<string, number>();
-  const inspections = new Set<string>();
-  const recentInspections: boolean[] = [];
-  let repeatedRootListing = false;
+  const tracker = new ProgressTracker();
   let recoveringListing = false;
-  let listingRecoveryProgress = false;
-  let novelOperation = false;
-  let stagnantRounds = counts.stagnantRounds;
   const progress = new ToolProgress(input.instruction);
   const seenCallIds = new Set(journal.flatMap(({ type, callId }) => type === "tool-call" && callId ? [callId] : []));
-  const runKey = ({ command, args, cwd }: Record<string, unknown>) => JSON.stringify([command, args, cwd]);
   const isSkipped = (target: Record<string, unknown>) => journal.some(({ type, data }) =>
-    type === "recovery" && data && "resolution" in data && data.resolution === "skip" && runKey(data.target) === runKey(target));
+    type === "recovery" && data && "resolution" in data && data.resolution === "skip" && commandKey(data.target) === commandKey(target));
   const asCall = (event: RunEvent): Call => {
     const data = event.data;
     if (!data || !("argumentsRaw" in data) || !event.callId) throw new JournalError("Invalid recorded tool call");
     return { type: "tool-call", name: data.toolName, callId: event.callId, argumentsRaw: data.argumentsRaw, index: data.index };
   };
-  const track = (call: Call, result: ToolResult, target: Record<string, unknown>, replay = false) => {
-    const targetKey = Object.keys(target).length ? call.name === "run" ? runKey(target) : JSON.stringify(stable(target)) : "";
+  const track = (call: Call, result: ToolResult, target: Record<string, unknown>, checkEvidence?: CheckEvidence, replay = false) => {
+    const targetKey = Object.keys(target).length ? call.name === "run" ? commandKey(target) : JSON.stringify(stable(target)) : "";
     const outstanding = progress.pendingCount;
+    const check = evidence.check(call.name, call.argumentsRaw);
     // An observed nonzero exit from a different command cannot satisfy an
     // explicit requirement, but it need not block an independently passing check.
-    if (!(plan?.checks.length && call.name === "run" && !evidence.check(call.name, call.argumentsRaw) &&
-          result.code === "nonzero_exit" && Number.isInteger(result.exitCode) && result.signal == null)) {
+    if (!(plan?.checks.length && call.name === "run" && !check && !result.ok && observedExit(result))) {
       progress.record(call, result, target, JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
     }
+    if (progress.pendingCount < outstanding) tracker.recovered();
     if (!replay) {
       if (!result.ok) counts.failures++;
       counts.recoveries += Math.max(0, outstanding - progress.pendingCount);
     }
-    if (result.ok && (call.name === "read" || call.name === "search")) {
-      const observed = call.name === "read" && typeof result.hash === "string"
-        ? [result.path, result.startLine, result.endLine, result.hash]
-        : [stable(JSON.parse(call.argumentsRaw)), stable(result)];
-      const key = createHash("sha256").update(JSON.stringify([call.name, observed])).digest("hex");
-      const repeated = inspections.has(key);
-      if (!repeated) {
-        novelOperation = true;
-        if (call.name === "read" && recoveringListing) {
-          listingRecoveryProgress = true;
-          recentInspections.length = 0;
-          repeatedRootListing = false;
-        }
-      }
-      else if (!replay) counts.repeatedInspections++;
-      if (repeated && call.name === "search") {
-        const args = JSON.parse(call.argumentsRaw);
-        if (args.query === undefined && (args.path ?? ".") === ".") repeatedRootListing = true;
-      }
-      recentInspections.push(repeated);
-      if (recentInspections.length > inspectionWindow) recentInspections.shift();
-      if (inspections.size < 512) inspections.add(key);
-    } else {
-      // Other operations are not safely comparable; do not infer stagnation.
-      novelOperation = true;
-      if ((result.verified === true && result.changed === true) || call.name === "run") {
-        inspections.clear();
-        recentInspections.length = 0;
-        repeatedRootListing = false;
-      }
-    }
-    if (result.ok) return false;
-    let identity: unknown = call.argumentsRaw;
-    try { identity = stable(JSON.parse(call.argumentsRaw)); } catch { /* malformed input */ }
-    const fingerprint = JSON.stringify([call.name, identity, result.code]);
-    const count = (failures.get(fingerprint) ?? 0) + 1;
-    failures.set(fingerprint, count);
-    return count >= budget.repeatFailures;
+    const verification = check && checkEvidence?.stable ? [check, checkEvidence.inputs] : undefined;
+    const { repeatedInspection, failureCount } = tracker.record(call.name, call.argumentsRaw, result, target, verification);
+    if (!replay && repeatedInspection) counts.repeatedInspections++;
+    if (recoveringListing && tracker.freshRead) tracker.clearInspectionWindow();
+    return failureCount >= budget.repeatFailures;
   };
   const resultData = (result: ToolResult, target: Record<string, unknown>) => ({ result: JSON.stringify(result), target });
   let activeTools = 0;
@@ -439,8 +392,8 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     ready?.();
     if (publish) await publish;
     const outputError: unknown = await outputWrites.then(() => undefined, (error: unknown) => error);
-    const repeated = track(call, result, target);
-    if (lastInRound) counts.stagnantRounds = stagnantRounds = novelOperation ? 0 : stagnantRounds + 1;
+    const repeated = track(call, result, target, checkEvidence);
+    if (lastInRound) counts.stagnantRounds = tracker.endRound(counts.stagnantRounds);
     await emit("tool-result", { ...resultData(result, target), elapsedMs, ...(checkEvidence && { checkEvidence }) }, callId);
     if (outputError) throw outputError;
     return repeated;
@@ -457,7 +410,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
      let recordedListingRecovery = false;
      for (const { type, data, callId, diagnostics } of journal) {
        if (type === "model-round") {
-         novelOperation = false;
+          tracker.beginRound();
          recoveringListing = !recordedListingRecovery && !!diagnostics?.rootListingRecoveryAttempted;
          recordedListingRecovery ||= recoveringListing;
        }
@@ -471,11 +424,16 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         const call = recorded.get(callId);
         if (call) {
           const full = call.name === "search" && data.outputRef ? await durable!.output(data.outputRef.id) : null;
-          repeated = track(call, JSON.parse(full ?? data.result) as ToolResult, data.target ?? {}, true) || repeated;
+          const result = parseToolResult(full ?? data.result);
+          if (result) repeated = track(call, result, data.target ?? {}, data.checkEvidence, true) || repeated;
         }
       }
     }
     // Reconcile any recorded execution before dispatching unstarted calls or contacting a provider.
+    let remainingResults = [...recorded.keys()].filter(callId => !results.has(callId)).length;
+    const settleReconciled = (addsRetry = false) => {
+      if (!addsRetry && --remainingResults === 0) counts.stagnantRounds = tracker.endRound(counts.stagnantRounds);
+    };
     for (const [callId, data] of intents) {
       if (!callId || results.has(callId) || !data || !("toolName" in data) || !("target" in data)) continue;
       const call = recorded.get(callId);
@@ -498,8 +456,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         result = { ...target, ok: false, code: "outcome_unknown", exitCode: null, signal: null,
           message: response === "retry" ? "Previous outcome unknown; the user requested a separately approved retry."
             : "Previous outcome unknown; the user chose not to repeat this command." };
-        const retry = response === "retry" ? { ...call, callId: randomUUID() } : undefined;
-        repeated = track(call, result, target) || repeated;
+         const retry = response === "retry" ? { ...call, callId: randomUUID() } : undefined;
+         repeated = track(call, result, target) || repeated;
+         settleReconciled(!!retry);
         await append([make("recovery", { target, resolution: response, retryCallId: retry?.callId }, callId),
           make("tool-result", resultData(result, target), callId), ...(retry ? [recordCall(retry)] : [])]);
         if (retry) {
@@ -511,7 +470,8 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       } else {
         result = call.name === "patch" || call.name === "write" ? durable!.reconcilePatch(target, data.intent)
           : { ...target, ok: false, code: "interrupted_tool", message: "Tool result not recorded before interruption." };
-        repeated = track(call, result, target) || repeated;
+         repeated = track(call, result, target) || repeated;
+         settleReconciled();
         await emit("tool-result", resultData(result, target), callId);
       }
       results.add(callId);
@@ -535,7 +495,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     input.signal?.throwIfAborted();
      if (durable?.resume) {
        if (await restore(services.providerDecision !== "deny")) return await finish("blocked", "repeated_tool_failure");
-       if (recoveringListing && !listingRecoveryProgress) counts.pendingStop ??= "stagnant_inspection";
+       if (recoveringListing && !tracker.freshRead) counts.pendingStop ??= "stagnant_inspection";
     }
     requireActive();
 
@@ -553,22 +513,24 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       const history = durable ? await durable.history() : journal;
       const available = services.tools();
       const preview = definitions(available);
-       const mixedInspectionLoop = recentInspections.length === inspectionWindow &&
-         recentInspections.filter(Boolean).length >= inspectionRepeatLimit;
-       const stagnant = mixedInspectionLoop || stagnantRounds >= budget.maxStagnantRounds;
+        const stagnantRounds = counts.stagnantRounds;
+        const stagnant = tracker.mixedInspectionLoop || stagnantRounds >= budget.maxStagnantRounds;
        const otherStop = counts.pendingStop ?? (calls >= budget.toolCalls ? "tool_call_budget" : rounds + 1 === budget.modelRounds ? "model_round_budget" :
            budget.maxActiveMs && rounds > 0 && clock.remainingMs <= Math.min(20_000, budget.maxActiveMs / 10)
              ? "active_time_budget" : undefined);
-       const recoverListing = !otherStop && stagnant && repeatedRootListing && !counts.rootListingRecoveryAttempted &&
+        const recoverListing = !otherStop && stagnant && tracker.repeatedRootListing && !counts.rootListingRecoveryAttempted &&
          preview.some(({ name }) => name === "read");
        const finalReason = otherStop ?? (stagnant && !recoverListing ? "stagnant_inspection" : undefined);
        const guidance = finalReason
          ? "\nExecution must stop. Summarize recorded findings, changes, verification and unfinished work. Do not call tools or claim unverified success."
          : recoverListing ? "\nRecovery from repeated workspace listings. Use paths from the existing search results and read a source file directly relevant to the user's task. Do not list the workspace again. Only read is available in this round."
-         : stagnantRounds >= Math.min(2, budget.maxStagnantRounds - 1) && stagnantRounds > 0 ||
-           counts.repeatedInspections >= 2 && counts.repeatedInspections * 3 >= calls
-           ? `\nInspections repeated unchanged results (${counts.repeatedInspections}; ${budget.toolCalls - calls} tool calls left). Use the existing evidence instead of repeating reads or searches. Make progress on the requested task, use a genuinely different inspection if needed, or explain what is missing.`
-           : "";
+          : stagnantRounds >= 3
+            ? "\nThe current strategy still produces no new evidence. Choose a different strategy now, or explain what is missing."
+            : counts.repeatedInspections >= 2 && (stagnantRounds >= 2 || counts.repeatedInspections * 3 >= calls)
+              ? `\nInspections repeated unchanged results (${counts.repeatedInspections}; ${budget.toolCalls - calls} tool calls left). Reuse existing evidence rather than repeating reads or searches.`
+              : stagnantRounds >= 2
+                ? "\nRecent tool rounds produced no new evidence. Reuse earlier results or try a different operation."
+                : "";
         const checks = plan?.checks.length ? evidence.facts().checks : [];
         const checkGuidance = checks.some(({ status }) => status !== "not_run")
           ? `\nDeclared checks (in request order): ${checks.map(({ status }) => status).join(", ")}. Reuse passing checks only for the recorded file state.` : "";
@@ -593,7 +555,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       requireActive();
        if (recoverListing) counts.rootListingRecoveryAttempted = true;
        recoveringListing = recoverListing;
-       if (recoverListing) listingRecoveryProgress = false;
+        tracker.beginRound();
        await emit("model-round", { round: ++rounds });
       requireActive();
       // Approval and journaling can yield to another client. Do not send a stale
@@ -746,7 +708,6 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       }
       await append(pending.map(recordCall));
       calls += pending.length;
-       novelOperation = false;
       for (let index = 0; index < pending.length;) {
         let end = index + 1;
         if (tools.get(pending[index].name)?.parallelInspection) {
@@ -762,7 +723,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         if (signal.aborted) return await stopped();
          if (repeated) return await finish("blocked", "repeated_tool_failure");
        }
-       if (recoverListing && !listingRecoveryProgress) {
+        if (recoverListing && !tracker.freshRead) {
          counts.pendingStop = "stagnant_inspection";
          await emit("execution-checkpoint");
        }

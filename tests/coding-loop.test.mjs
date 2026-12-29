@@ -495,6 +495,34 @@ test("alternating repeated inspections stop, but new ranges and changed bytes ar
   assert.equal(updated.outcome.status, "completed");
 });
 
+test("changing search arguments without finding new evidence does not evade anti-loop", async (t) => {
+  const directory = await fixture(t);
+  const empty = Array.from({ length: 5 }, (_, i) =>
+    batch(call("search", { path: "src", query: `not-in-fixture-${i}` })));
+  const { outcome, results, provider } = await turn(directory, [...empty, empty[0]]);
+  assert.equal(outcome.reason, "stagnant_inspection");
+  assert.equal(outcome.diagnostics.stagnantRounds, 4);
+  assert.equal(outcome.diagnostics.repeatedInspections, 4);
+  assert.ok(results.every(({ entries }) => entries.length === 0));
+  assert.equal(results.length, 5);
+  assert.match(provider.requests[4].messages[0].content, /Choose a different strategy/);
+  assert.deepEqual(provider.requests[5].tools, []);
+});
+
+test("command-only loops stop, but rerunning the same check after an edit is progress", async (t) => {
+  const directory = await fixture(t);
+  const check = run("npm", ["test"]);
+  const edit = call("write", { path: "new-note.txt", content: "fixture\n" });
+  const { outcome, results, provider } = await turn(directory, [
+    batch(check), batch(edit), batch(check), batch(check), batch(check), batch(check),
+  ], { budget: { maxStagnantRounds: 2 }, approve: allow });
+  assert.deepEqual(results.map(({ ok }) => ok), [true, true, true, true, true]);
+  assert.equal(outcome.reason, "stagnant_inspection");
+  assert.equal(outcome.diagnostics.stagnantRounds, 2);
+  assert.equal(outcome.diagnostics.repeatedInspections, 0);
+  assert.deepEqual(provider.requests.at(-1).tools, []);
+});
+
 test("an empty model round is blocked with a diagnostic and never advances a queued turn", async (t) => {
   const directory = await fixture(t);
   const provider = new ScriptedProvider([[{ type: "delta", content: "" }, { type: "complete" }]]);

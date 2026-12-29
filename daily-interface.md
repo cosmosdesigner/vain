@@ -126,7 +126,7 @@ The optional `turnBudget` object applies to new turns:
 | `commandTimeoutMs` | `120000` | `run` deadline; cleanup and exit reporting still happen |
 | `modelRounds` | `16` | Includes a last round reserved for a text-only summary |
 | `toolCalls` | `32` | A batch that would exceed this is not executed, even in part |
-| `maxStagnantRounds` | `4` | Consecutive rounds of unchanged inspections before a text-only conclusion |
+| `maxStagnantRounds` | `4` | Consecutive evaluated tool rounds without new evidence before a text-only conclusion |
 | `repeatFailures` | `2` | Identical failed calls before stopping |
 
 An explicit `timeoutMs` retains the legacy wall-clock deadline, including
@@ -137,8 +137,13 @@ unrecorded tail can be lost. An explicit wall-clock budget keeps its original
 per-invocation semantics on resume; operation-specific timeouts only shorten
 it if explicitly set.
 
-An exhausted budget or repeated inspections can produce a partial response
-without tools. The turn is still blocked, and Vain can summarize recorded
+An exhausted budget or a stagnant loop can produce a partial response
+without tools. Vain compares returned evidence across rounds, so alternating
+reads and searches or changing a query without changing the results does not
+hide a loop. New read ranges, confirmed edits and rerunning a check after an
+edit can count as progress. The tracker keeps bounded, turn-local comparison
+history; it does not add file contents to diagnostics. The turn is still
+blocked, and Vain can summarize recorded
 outcomes locally even if the model stalls. A missing read during exploration
 can be recovered by a different successful read when the missing filename
 was not named in the request. Failed commands, denied access and unknown

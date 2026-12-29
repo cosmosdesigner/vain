@@ -427,6 +427,8 @@ for (const [scenario, expected, actual] of [
     if (!expected) assert.ok(result.reconciled && result.diff.after);
     assert.equal(await readFile(path, "utf8"), actual);
     assert.equal(outcome.status, expected ? "blocked" : "completed");
+    assert.equal(outcome.diagnostics.stagnantRounds, expected ? 1 : 0);
+    assert.equal(history.find(({ type }) => type === "tool-result").diagnostics.stagnantRounds, expected ? 1 : 0);
   });
 }
 
