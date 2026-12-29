@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="VAIN">
+  <rect width="512" height="512" fill="#09090B"/>
+  <!-- V-Cursor: two parallel strokes forming a V -->
+  <path d="M 160 128 L 272 384 L 232 384 L 120 128 Z" fill="#C6FF00"/>
+  <path d="M 344 128 L 232 384 L 272 384 L 384 128 Z" fill="#F4F4F5"/>
+  <!-- terminal underscore cursor -->
+  <rect x="184" y="408" width="144" height="24" fill="#C6FF00"/>
+  <text x="256" y="472" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="40" font-weight="700" letter-spacing="12" fill="#F4F4F5">VAIN</text>
+</svg>

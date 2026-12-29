@@ -12,6 +12,7 @@ const TOKEN_ENDPOINT = "https://auth.openai.com/api/accounts/oauth/token";
 const API_ENDPOINT = "https://api.openai.com/v1";
 const SHARING_SCOPE = "chatgpt.tokens.use.direct";
 const credentialPath = () => `${process.env.HOME ?? "."}/.config/vain/chatgpt.json`;
+export class ChatGPTDiscoveryError extends Error {}
 
 /** Presence only: never opens a credential file or contacts OpenAI. */
 export async function localLoginStatus() {
@@ -94,6 +95,8 @@ export class OpenAILogin {
   readonly hostId: string;
   private credentials?: Credentials;
   private renewing?: Promise<boolean>;
+  private readonly verifiedTools = new Map<string, string>();
+  private readonly guardedTools = new Set<string>();
   private pending?: { state: string; verifier: string; redirectUri: string; nonce: string };
   
   private readonly store: CredentialStore;
@@ -234,17 +237,80 @@ export class OpenAILogin {
     return credentials.scopes.includes(SHARING_SCOPE);
   }
 
-  async discover(fetcher: typeof fetch = this.transport): Promise<{ id: string; name: string; runtime: "openai"; template: string; supportsTools: boolean; supportsStreaming: boolean }[]> {
+  async discover(fetcher: typeof fetch = this.transport, requireSession = false): Promise<{ id: string; name: string; runtime: "openai"; template: string; supportsTools: boolean; supportsStreaming: boolean }[]> {
     const credentials = await this.activeSession();
-    if (!credentials?.scopes.includes(SHARING_SCOPE)) return [];
-    const response = await fetcher(`${API_ENDPOINT}/models`, { redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}` } });
-    if (!response.ok) throw new Error(`OpenAI model discovery failed (${response.status})`);
-    const body = await response.json() as { data?: Array<{ id: string; name?: string }> };
-    const models = body?.data;
-    if (!Array.isArray(models) || models.some((model) => typeof model?.id !== "string" || !model.id.trim())) {
-      throw new Error("OpenAI returned an invalid model catalogue");
+    if (!credentials?.scopes.includes(SHARING_SCOPE)) {
+      if (requireSession) throw new ChatGPTDiscoveryError("No active ChatGPT session with plan access. Connect the account again.");
+      return [];
     }
-    return models.map(({ id, name }) => ({ id, name: name ?? id, runtime: "openai" as const, template: "responses", supportsTools: true, supportsStreaming: true }));
+    const response = await fetcher(`${API_ENDPOINT}/models`, { redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}` } });
+    if (!response.ok) throw new ChatGPTDiscoveryError(`OpenAI model discovery failed (HTTP ${response.status}).`);
+    const invalid = new ChatGPTDiscoveryError("OpenAI returned an invalid model catalogue.");
+    const body = await response.json().catch(() => { throw invalid; }) as { models?: unknown; data?: unknown };
+    // ChatGPT plan OAuth uses a visibility-filtered catalogue, unlike the standard API.
+    const plan = body?.models !== undefined;
+    const entries: unknown = plan ? body.models : body?.data;
+    if (!Array.isArray(entries)) throw invalid;
+    const validText = (value: unknown): value is string => typeof value === "string" &&
+      value.length <= 256 && !!value.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+    return entries.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") throw invalid;
+      if (plan && entry.visibility !== "list") return [];
+      const id: unknown = plan ? entry.slug : entry.id;
+      const name: unknown = plan ? entry.display_name : entry.name;
+      if (!validText(id)) throw invalid;
+      return [{ id, name: validText(name) ? name : id, runtime: "openai" as const,
+        template: "responses", supportsTools: !!credentials.clientId && this.verifiedTools.get(id) === credentials.clientId,
+        supportsStreaming: true }];
+    });
+  }
+
+  requireToolVerification(model: string, required: boolean) {
+    if (required) this.guardedTools.add(model);
+    else this.guardedTools.delete(model);
+  }
+  clearToolVerification() { this.verifiedTools.clear(); }
+  async hasToolVerification(model: string) {
+    const verified = this.verifiedTools.get(model);
+    return !!verified && (await this.activeSession())?.clientId === verified;
+  }
+
+  async verifyTools(model: string, signal: AbortSignal) {
+    const credentials = await this.activeSession();
+    if (!credentials?.clientId || !credentials.scopes.includes(SHARING_SCOPE)) throw new Error("Connect ChatGPT with plan access first.");
+    const name = "vain_check";
+    const marker = "vain_probe_ok";
+    const instruction = "Call the vain_check function with an empty object, then reply with exactly the returned value.";
+    const messages: InternalRequest["messages"] = [{ role: "user", content: instruction }];
+    const tools = [{ name, description: "Return a synthetic compatibility marker; no external effects.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false } }] as const;
+    const probe = async (withTools: boolean) => {
+      const calls: Extract<StreamEvent, { type: "tool-call" }>[] = [];
+      let completed = false, text = "";
+      for await (const event of this.streamWithSession({ model, messages, tools: withTools ? [...tools] : [] },
+        credentials, signal, this.transport)) {
+        if (event.type === "error") {
+          const code = typeof event.code === "string" && /^[a-z0-9_]{1,64}$/.test(event.code) ? event.code : "stream_error";
+          throw new Error(`ChatGPT tool test did not complete (${code}).`);
+        }
+        if (event.type === "tool-call") calls.push(event);
+        if (event.type === "delta") text = (text + event.content).slice(0, 256);
+        if (event.type === "complete") completed = true;
+      }
+      if (!completed) throw new Error("ChatGPT tool test did not complete.");
+      return { calls, text };
+    };
+    const { calls } = await probe(true);
+    const call = calls[0];
+    if (calls.length !== 1 || call.name !== name || !/^\{\s*\}$/.test(call.argumentsRaw.trim())) {
+      throw new Error("ChatGPT did not return the expected synthetic function call.");
+    }
+    messages.push({ role: "assistant", toolName: name, toolCallId: call.callId, content: call.argumentsRaw },
+      { role: "tool", toolCallId: call.callId, content: marker });
+    const result = await probe(false);
+    if (result.calls.length || result.text.trim() !== marker) throw new Error("ChatGPT did not confirm the synthetic function result.");
+    signal.throwIfAborted();
+    this.verifiedTools.set(model, credentials.clientId);
   }
 
   async *stream(config: InternalRequest, signal?: AbortSignal, fetcher: typeof fetch = this.transport,
@@ -254,7 +320,22 @@ export class OpenAILogin {
     const credentials = await this.activeSession();
     signal?.throwIfAborted();
     if (!credentials?.scopes.includes(SHARING_SCOPE)) throw new Error("ChatGPT plan permission is not granted");
+    if (this.guardedTools.has(config.model) &&
+      (!credentials.clientId || this.verifiedTools.get(config.model) !== credentials.clientId)) {
+      throw new Error("Validate this model's tools for the connected account in /models.");
+    }
+    yield* this.streamWithSession(config, credentials, signal, fetcher, onActivity);
+  }
+
+  private async *streamWithSession(config: InternalRequest, credentials: Credentials, signal: AbortSignal | undefined,
+    fetcher: typeof fetch, onActivity?: () => void): AsyncIterable<StreamEvent> {
+    signal?.throwIfAborted();
     
+    for (const { name, inputSchema } of config.tools ?? []) {
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name) || !inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) {
+        throw new Error(`Tool cannot be represented in OpenAI Responses: ${JSON.stringify(name.slice(0, 80))}.`);
+      }
+    }
     const inputMessages = config.messages;
 
     const response = await fetcher(`${API_ENDPOINT}/responses`, {
@@ -264,11 +345,12 @@ export class OpenAILogin {
         input: inputMessages.filter((message) => message.role !== "system").map((message) => message.role === "tool"
           ? { type: "function_call_output", call_id: message.toolCallId, output: message.content }
           : message.role === "assistant" && message.toolCallId
-            ? { type: "function_call", call_id: message.toolCallId, name: message.toolName, arguments: message.content }
+             ? { type: "function_call", call_id: message.toolCallId, namespace: "vain", name: message.toolName, arguments: message.content }
             : { type: "message", role: message.role, content: message.content }),
         instructions: config.systemPrompt ?? inputMessages.find((msg) => msg.role === "system")?.content,
-        additional_tools: config.tools?.map(({ name, description, inputSchema }) =>
-          ({ type: "function", function: { name, description, parameters: inputSchema } })),
+         tools: config.tools?.length ? [{ type: "namespace", name: "vain", description: "Local Vain tools",
+           tools: config.tools.map(({ name, description, inputSchema }) =>
+             ({ type: "function", name, description, parameters: inputSchema, strict: false })) }] : undefined,
         store: false,
         stream: true,
       }),
@@ -293,7 +375,8 @@ export class OpenAILogin {
       if (["response.output_item.added", "response.output_item.done"].includes(event.type) && event.item?.type === "function_call") {
         const itemId = event.item.id ?? event.item.call_id;
         const previous = calls.get(itemId);
-        if (typeof itemId !== "string" || !itemId || itemId.length > 256 ||
+         if (typeof itemId !== "string" || !itemId || itemId.length > 256 ||
+             (event.item.namespace !== undefined && event.item.namespace !== "vain") ||
             (previous?.callId && event.item.call_id && previous.callId !== event.item.call_id) ||
             (previous?.name && event.item.name && previous.name !== event.item.name)) {
           throw new Error("Invalid OpenAI tool identity");
@@ -365,7 +448,9 @@ export class OpenAILogin {
 
   async logout(): Promise<void> {
     await this.renewing?.catch(() => false);
-    const credentials = await this.session();
+    const credentials = await this.store.load();
+    this.credentials = undefined;
+    if (credentials?.hostId !== this.hostId) return;
     if (credentials?.refreshToken) {
       try {
         const signal = AbortSignal.timeout(5000);
@@ -381,7 +466,8 @@ export class OpenAILogin {
         // Local logout still prevents further use if remote revocation is unavailable.
       }
     }
-    this.credentials = undefined;
+    // The fallback file is shared; another profile may have signed in during revocation.
+    if (this.store instanceof FileCredentialStore && (await this.store.load())?.hostId !== this.hostId) return;
     await this.store.clear();
   }
 

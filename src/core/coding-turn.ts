@@ -7,12 +7,13 @@ import { scheduler } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
 import type { ValidateFunction } from "ajv";
 import type { InternalRequest, StreamEvent, StreamProvider } from "../providers/internal-types.js";
-import type { Decision, PolicyDecisionRequest, RunEvent, SessionStore, ToolDefinition, TurnDiagnostics } from "../sdk/index.js";
+import type { CheckEvidence, Decision, PolicyDecisionRequest, RunEvent, SessionStore, ToolDefinition, TurnDiagnostics, WorkSummary } from "../sdk/index.js";
 import { buildContext, checkModelBudget, contextCost, type ModelBudget } from "./session-context.js";
 import { orderCalls } from "./call-order.js";
 import { argumentHint, ToolProgress } from "./tool-recovery.js";
 import { executionClock } from "./execution-budget.js";
 import { turnDiagnostics } from "./turn-diagnostics.js";
+import { summarizeWork, WorkEvidence, workPlan } from "./work-verification.js";
 
 type Call = Extract<StreamEvent, { type: "tool-call" }>;
 export type ToolResult = { ok: boolean; code?: string; [key: string]: unknown };
@@ -80,14 +81,17 @@ export interface TurnOutcome {
   calls: number;
   recovery?: RecoveryRequest;
   diagnostics?: TurnDiagnostics;
+  work?: WorkSummary;
 }
 interface TurnServices {
   inspector?: import("../sdk/inspection.js").Inspector;
+  chatOnly?: true;
   store: SessionStore;
   provider: StreamProvider;
   providerTarget: Record<string, unknown>;
   providerDecision: Decision;
   workspace: string;
+  fingerprint?(path: string, sessionId: string, turnId: string): string | undefined;
   profile: string;
   tools(): readonly CodingTool[];
   decide(request: PolicyDecisionRequest): Decision;
@@ -100,12 +104,15 @@ interface TurnServices {
     resume?: { turnId: string; events: readonly RunEvent[]; recoverCommand?: ResumeInput["recoverCommand"] };
     handoffFrom?: { provider: string; model: string };
     continuedFrom?: string;
+    previousWork?: readonly RunEvent[];
   };
 }
 
 const defaults = { modelRounds: 16, toolCalls: 32, repeatFailures: 2, providerIdleMs: 300_000,
   toolTimeoutMs: 60_000, commandTimeoutMs: 120_000, maxStagnantRounds: 4, parallelReads: 4 };
 const maxArguments = 64 * 1024;
+const inspectionWindow = 12;
+const inspectionRepeatLimit = 5;
 const maxText = 64 * 1024;
 const Ajv = AjvNamespace.default;
 const ajv = new Ajv({ ownProperties: true });
@@ -163,6 +170,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   const turnId = durable?.resume?.turnId ?? randomUUID();
   const { sessionId } = input;
   const journal = [...(durable?.resume?.events ?? [])];
+  const priorWork = durable?.previousWork ?? [];
+  const originalStart = (priorWork.length ? priorWork : journal).find(({ type }) => type === "start")?.data;
+  const plan = services.chatOnly ? undefined : originalStart && "instruction" in originalStart
+    ? originalStart.plan ?? workPlan(originalStart.instruction) : workPlan(input.instruction);
+  const evidence = new WorkEvidence(plan, (path) => services.fingerprint?.(path, sessionId, turnId));
+  for (const event of [...priorWork, ...journal]) evidence.record(event);
   let rounds = journal.filter(({ type }) => type === "model-round").length;
   let calls = journal.filter(({ type }) => type === "tool-call").length;
   let answer = "";
@@ -185,6 +198,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         throw error;
       }
       journal.push(...events);
+      for (const event of events) evidence.record(event);
       // Observers have no authority over the turn or journal.
       for (const event of events) try { input.onEvent?.(structuredClone(event)); } catch { /* observer failure */ }
     });
@@ -208,10 +222,16 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (result?.ok === true && result.verified === true && result.changed === true) changes++;
       if (typeof result?.exitCode === "number") exits++;
     }
-    return `Turn incomplete (${reason}). Recorded tool results: ${successful} successful, ${failed} failed. Verified file edits: ${changes}. Command exits recorded: ${exits}. See /summary for details.`;
+    return `Turn incomplete (${reason}). Recorded tool results: ${successful} successful, ${failed} failed. Verified file edits: ${changes} (published bytes only). Command exits recorded: ${exits}. See /summary for details.`;
   };
   const finish = async (status: TurnOutcome["status"], reason: string) => {
     clearInterval(heartbeat);
+    const facts = evidence.facts();
+    if ((status === "completed" || reason === "unresolved_tool_failures") && facts.checks.some(({ status }) => status !== "passed")) {
+      status = "blocked";
+      reason = "required_check_incomplete";
+    }
+    const work = summarizeWork(facts, status, reason);
     const events: RunEvent[] = [];
     if ((status === "failed" && !answer) || (status === "blocked" &&
         (reason.endsWith("_budget") || reason === "provider_idle_timeout" || reason === "stagnant_inspection"))) {
@@ -221,8 +241,8 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       events.push(make("delta", { delta }));
     }
     const snapshot = diagnostics.snapshot();
-    await append([...events, { ...make("complete", { status, reason, rounds, calls }), diagnostics: snapshot }]);
-    return { turnId, status, reason, answer, rounds, calls, diagnostics: snapshot, ...(snapshot.usage && { usage: snapshot.usage }) };
+    await append([...events, { ...make("complete", { status, reason, rounds, calls, work }), diagnostics: snapshot }]);
+    return { turnId, status, reason, answer, rounds, calls, work, diagnostics: snapshot, ...(snapshot.usage && { usage: snapshot.usage }) };
   };
   const stopped = () => input.signal?.aborted
     ? finish("cancelled", "cancelled")
@@ -258,12 +278,16 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   checkModelBudget(services.modelBudget);
   if (!durable?.resume) await emit("start", { instruction: input.instruction, workspace: services.workspace, profile: services.profile,
     provider: services.provider.id, model: input.model, destination: String(services.providerTarget.destination), budget: { ...budget },
-    handoffFrom: durable?.handoffFrom, continuedFrom: durable?.continuedFrom, route: services.route });
+    handoffFrom: durable?.handoffFrom, continuedFrom: durable?.continuedFrom, route: services.route, ...(plan && { plan }) });
   const toolMap = (tools: readonly CodingTool[]) => new Map(tools.map((tool) => [tool.definition.name, tool]));
   const definitions = (tools: readonly CodingTool[]) =>
     tools.map(({ definition: { name, description, inputSchema } }) => ({ name, description, inputSchema }));
   const failures = new Map<string, number>();
   const inspections = new Set<string>();
+  const recentInspections: boolean[] = [];
+  let repeatedRootListing = false;
+  let recoveringListing = false;
+  let listingRecoveryProgress = false;
   let novelOperation = false;
   let stagnantRounds = counts.stagnantRounds;
   const progress = new ToolProgress(input.instruction);
@@ -279,7 +303,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   const track = (call: Call, result: ToolResult, target: Record<string, unknown>, replay = false) => {
     const targetKey = Object.keys(target).length ? call.name === "run" ? runKey(target) : JSON.stringify(stable(target)) : "";
     const outstanding = progress.pendingCount;
-    progress.record(call, result, target, JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
+    // An observed nonzero exit from a different command cannot satisfy an
+    // explicit requirement, but it need not block an independently passing check.
+    if (!(plan?.checks.length && call.name === "run" && !evidence.check(call.name, call.argumentsRaw) &&
+          result.code === "nonzero_exit" && Number.isInteger(result.exitCode) && result.signal == null)) {
+      progress.record(call, result, target, JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
+    }
     if (!replay) {
       if (!result.ok) counts.failures++;
       counts.recoveries += Math.max(0, outstanding - progress.pendingCount);
@@ -289,13 +318,31 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         ? [result.path, result.startLine, result.endLine, result.hash]
         : [stable(JSON.parse(call.argumentsRaw)), stable(result)];
       const key = createHash("sha256").update(JSON.stringify([call.name, observed])).digest("hex");
-      if (!inspections.has(key)) novelOperation = true;
+      const repeated = inspections.has(key);
+      if (!repeated) {
+        novelOperation = true;
+        if (call.name === "read" && recoveringListing) {
+          listingRecoveryProgress = true;
+          recentInspections.length = 0;
+          repeatedRootListing = false;
+        }
+      }
       else if (!replay) counts.repeatedInspections++;
+      if (repeated && call.name === "search") {
+        const args = JSON.parse(call.argumentsRaw);
+        if (args.query === undefined && (args.path ?? ".") === ".") repeatedRootListing = true;
+      }
+      recentInspections.push(repeated);
+      if (recentInspections.length > inspectionWindow) recentInspections.shift();
       if (inspections.size < 512) inspections.add(key);
     } else {
       // Other operations are not safely comparable; do not infer stagnation.
       novelOperation = true;
-      if ((result.verified === true && result.changed === true) || call.name === "run") inspections.clear();
+      if ((result.verified === true && result.changed === true) || call.name === "run") {
+        inspections.clear();
+        recentInspections.length = 0;
+        repeatedRootListing = false;
+      }
     }
     if (result.ok) return false;
     let identity: unknown = call.argumentsRaw;
@@ -315,6 +362,8 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     let executionStarted: number | undefined;
     let outputWrites = Promise.resolve();
     let target: Record<string, unknown> = {};
+    let checkEvidence: CheckEvidence | undefined;
+    const check = evidence.check(call.name, call.argumentsRaw);
     try {
       const tool = tools.get(call.name);
       if (!tool) throw new ToolError("unknown_tool", `Unknown tool: ${call.name}`);
@@ -341,6 +390,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       } else if (call.name === "run" && isSkipped(target)) {
         result = { ...target, ok: false, code: "recovery_skip", exitCode: null, signal: null,
           message: "The user chose not to repeat this command with an unknown outcome." };
+      } else if (evidence.uncertainTarget(call.name, target) && !journal.some(({ type, data }) =>
+        type === "recovery" && data && "retryCallId" in data && data.retryCallId === callId)) {
+        result = { ...target, ok: false, code: "outcome_unknown", message: "Inspect the prior effects before attempting this operation again." };
       } else if (!await authorize(services.decide(request), { ...request, callId, target })) {
         result = { ...target, ...(call.name === "run" ? { exitCode: null, signal: null } : {}),
           ok: false, code: "denied", message: "Host policy denied this operation" };
@@ -349,6 +401,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         const intent = prepared.plan?.();
         await emit("tool-intent", { toolName: call.name, target, intent }, callId);
         requireActive();
+        const inputs = check && evidence.snapshot(check);
         executionStarted = performance.now();
         const run = call.name === "run";
         const timeout = executionClock(run ? budget.commandTimeoutMs : budget.toolTimeoutMs, false);
@@ -373,6 +426,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         if (timeout.signal.aborted && !signal.aborted && result.code === "cancelled") {
           result = { ...result, code: run ? "command_timeout" : "tool_timeout" };
         }
+        if (check && inputs) checkEvidence = { inputs, stable: evidence.matches(check, inputs) };
       }
     } catch (error) {
       if (error instanceof JournalError || error instanceof Pause) throw error;
@@ -387,7 +441,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     const outputError: unknown = await outputWrites.then(() => undefined, (error: unknown) => error);
     const repeated = track(call, result, target);
     if (lastInRound) counts.stagnantRounds = stagnantRounds = novelOperation ? 0 : stagnantRounds + 1;
-    await emit("tool-result", { ...resultData(result, target), elapsedMs }, callId);
+    await emit("tool-result", { ...resultData(result, target), elapsedMs, ...(checkEvidence && { checkEvidence }) }, callId);
     if (outputError) throw outputError;
     return repeated;
   };
@@ -400,8 +454,13 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     const intents = new Map<string, RunEvent["data"]>();
     const retries = new Map<string, string>();
     let repeated = false;
-    for (const { type, data, callId } of journal) {
-      if (type === "model-round") novelOperation = false;
+     let recordedListingRecovery = false;
+     for (const { type, data, callId, diagnostics } of journal) {
+       if (type === "model-round") {
+         novelOperation = false;
+         recoveringListing = !recordedListingRecovery && !!diagnostics?.rootListingRecoveryAttempted;
+         recordedListingRecovery ||= recoveringListing;
+       }
       if (!callId) continue;
       if (type === "tool-intent") intents.set(callId, data);
       if (type === "recovery" && data && "resolution" in data && data.resolution === "retry" && data.retryCallId) {
@@ -474,8 +533,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   }, 1000).unref();
   try {
     input.signal?.throwIfAborted();
-    if (durable?.resume) {
-      if (await restore(services.providerDecision !== "deny")) return await finish("blocked", "repeated_tool_failure");
+     if (durable?.resume) {
+       if (await restore(services.providerDecision !== "deny")) return await finish("blocked", "repeated_tool_failure");
+       if (recoveringListing && !listingRecoveryProgress) counts.pendingStop ??= "stagnant_inspection";
     }
     requireActive();
 
@@ -493,16 +553,32 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       const history = durable ? await durable.history() : journal;
       const available = services.tools();
       const preview = definitions(available);
-      const finalReason = counts.pendingStop ?? (stagnantRounds >= budget.maxStagnantRounds ? "stagnant_inspection" :
-        calls >= budget.toolCalls ? "tool_call_budget" : rounds + 1 === budget.modelRounds ? "model_round_budget" :
-          budget.maxActiveMs && rounds > 0 && clock.remainingMs <= Math.min(20_000, budget.maxActiveMs / 10)
-            ? "active_time_budget" : undefined);
-      const guidance = finalReason
-        ? "\nExecution must stop. Summarize recorded findings, changes, verification and unfinished work. Do not call tools or claim unverified success."
-        : stagnantRounds >= Math.min(2, budget.maxStagnantRounds - 1) && stagnantRounds > 0
-          ? "\nRecent inspections repeated unchanged results. Use the existing evidence, change strategy or explain what is missing." : "";
-      const context = buildContext(input.model, finalReason ? [] : preview, history, contextBudget, services.inspector, guidance);
-      if (!context) return await finish("blocked", "context_budget");
+       const mixedInspectionLoop = recentInspections.length === inspectionWindow &&
+         recentInspections.filter(Boolean).length >= inspectionRepeatLimit;
+       const stagnant = mixedInspectionLoop || stagnantRounds >= budget.maxStagnantRounds;
+       const otherStop = counts.pendingStop ?? (calls >= budget.toolCalls ? "tool_call_budget" : rounds + 1 === budget.modelRounds ? "model_round_budget" :
+           budget.maxActiveMs && rounds > 0 && clock.remainingMs <= Math.min(20_000, budget.maxActiveMs / 10)
+             ? "active_time_budget" : undefined);
+       const recoverListing = !otherStop && stagnant && repeatedRootListing && !counts.rootListingRecoveryAttempted &&
+         preview.some(({ name }) => name === "read");
+       const finalReason = otherStop ?? (stagnant && !recoverListing ? "stagnant_inspection" : undefined);
+       const guidance = finalReason
+         ? "\nExecution must stop. Summarize recorded findings, changes, verification and unfinished work. Do not call tools or claim unverified success."
+         : recoverListing ? "\nRecovery from repeated workspace listings. Use paths from the existing search results and read a source file directly relevant to the user's task. Do not list the workspace again. Only read is available in this round."
+         : stagnantRounds >= Math.min(2, budget.maxStagnantRounds - 1) && stagnantRounds > 0 ||
+           counts.repeatedInspections >= 2 && counts.repeatedInspections * 3 >= calls
+           ? `\nInspections repeated unchanged results (${counts.repeatedInspections}; ${budget.toolCalls - calls} tool calls left). Use the existing evidence instead of repeating reads or searches. Make progress on the requested task, use a genuinely different inspection if needed, or explain what is missing.`
+           : "";
+        const checks = plan?.checks.length ? evidence.facts().checks : [];
+        const checkGuidance = checks.some(({ status }) => status !== "not_run")
+          ? `\nDeclared checks (in request order): ${checks.map(({ status }) => status).join(", ")}. Reuse passing checks only for the recorded file state.` : "";
+        const context = buildContext(input.model, finalReason ? [] : recoverListing ? preview.filter(({ name }) => name === "read") : preview,
+          history, contextBudget, services.inspector, guidance + checkGuidance, services.chatOnly);
+       if (!context) {
+         await emit("error", { code: "context_budget",
+           message: `Required instructions and recorded facts do not fit with the tool catalog and response reserve (${contextBudget.contextTokens - contextBudget.reserveTokens} input budget). Choose a model with a larger effective context and try again.` });
+         return await finish("blocked", "context_budget");
+       }
       if (context.checkpoint) {
         counts.compactions++;
         await emit("compaction", context.checkpoint);
@@ -515,13 +591,18 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         return await finish("blocked", "provider_denied");
       }
       requireActive();
-      await emit("model-round", { round: ++rounds });
+       if (recoverListing) counts.rootListingRecoveryAttempted = true;
+       recoveringListing = recoverListing;
+       if (recoverListing) listingRecoveryProgress = false;
+       await emit("model-round", { round: ++rounds });
       requireActive();
       // Approval and journaling can yield to another client. Do not send a stale
       // schema or silently replace a request the user has already approved.
-      if (JSON.stringify(preview) !== JSON.stringify(definitions(services.tools()))) {
-        return await finish("blocked", "tool_catalog_changed");
-      }
+       if (JSON.stringify(preview) !== JSON.stringify(definitions(services.tools()))) {
+         return await finish("blocked", "tool_catalog_changed");
+       }
+       const requestContext = { ...context.estimate, ...context.evidence,
+         budget: contextBudget.contextTokens, reserve: contextBudget.reserveTokens };
       const tools = toolMap(available);
       answer = "";
       const pending: Call[] = [];
@@ -543,9 +624,10 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         clearTimeout(timer);
         timer = setTimeout(() => idle.abort(new ToolError("provider_idle_timeout", "No provider stream activity")), budget.providerIdleMs);
       };
-      let stream: AsyncIterator<StreamEvent> | undefined;
-      let sliceStarted = performance.now();
-      try {
+       let stream: AsyncIterator<StreamEvent> | undefined;
+       let sliceStarted = performance.now();
+       try {
+        counts.context = requestContext;
         stream = services.provider.stream(structuredClone(request), streamSignal, undefined, refreshIdle)[Symbol.asyncIterator]();
         for (;;) {
           // A provider can yield an already-buffered batch without touching the event
@@ -573,8 +655,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
             if (reported && [reported.input, reported.output].every(n => Number.isSafeInteger(n) && n >= 0)) {
               counts.usage ??= { input: 0, output: 0, reportedRounds: 0 };
               counts.usage.input += reported.input;
-              counts.usage.output += reported.output;
-              counts.usage.reportedRounds++;
+               counts.usage.output += reported.output;
+               counts.usage.reportedRounds++;
+               counts.context = { ...requestContext, usage: { input: reported.input, output: reported.output } };
             }
             break;
           }
@@ -637,13 +720,18 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (streamStop) return await finish("blocked", streamStop);
       if (finalError) await emit("error", { code: "partial_summary_unavailable", message: "The model did not finish the final summary." });
       if (finalReason) return await finish("blocked", finalReason);
-      if (counts.pendingStop) {
+       if (counts.pendingStop) {
         await emit("execution-checkpoint");
         continue; // Never dispatch an over-budget batch, even in part.
-      }
+       }
+       if (recoverListing && (!pending.length || pending.some(({ name }) => name !== "read"))) {
+         counts.pendingStop = "stagnant_inspection";
+         await emit("execution-checkpoint");
+         continue;
+       }
       if (pending.length === 0) {
         if (!answer.trim()) {
-          if (progress.blocked) return await finish("blocked", "unresolved_tool_failures");
+          answer = "";
           return await finish("blocked", "empty_response");
         }
         return progress.blocked
@@ -658,7 +746,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       }
       await append(pending.map(recordCall));
       calls += pending.length;
-      novelOperation = false;
+       novelOperation = false;
       for (let index = 0; index < pending.length;) {
         let end = index + 1;
         if (tools.get(pending[index].name)?.parallelInspection) {
@@ -672,15 +760,20 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         index = end;
         clock.check();
         if (signal.aborted) return await stopped();
-        if (repeated) return await finish("blocked", "repeated_tool_failure");
-      }
+         if (repeated) return await finish("blocked", "repeated_tool_failure");
+       }
+       if (recoverListing && !listingRecoveryProgress) {
+         counts.pendingStop = "stagnant_inspection";
+         await emit("execution-checkpoint");
+       }
     }
     return await finish("blocked", "model_round_budget");
   } catch (error) {
     if (error instanceof Pause) {
       clearInterval(heartbeat);
-      await emit("execution-checkpoint");
-      return { turnId, status: "blocked", reason: error.reason, answer, rounds, calls,
+      const work = summarizeWork(evidence.facts(), "blocked", error.reason, true);
+      await emit("execution-checkpoint", { work, pauseReason: error.reason });
+      return { turnId, status: "blocked", reason: error.reason, answer, rounds, calls, work,
         recovery: error.recovery, diagnostics: diagnostics.snapshot() };
     }
     // A durable turn with an unjournaled result must remain resumable.

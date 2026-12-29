@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import {
-  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, opendirSync, readSync, realpathSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, realpathSync,
   linkSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -128,6 +128,15 @@ export class Workspace {
       truncated: end < Math.min(endLine, lines.length) || end < lines.length, content };
   }
 
+  fingerprint(path: string, allowed: (filename: string) => boolean): string | undefined {
+    try {
+      const filename = this.locate(path);
+      if (!allowed(filename)) return;
+      const { hash, mode } = this.text(filename);
+      return `${hash}:${mode}`;
+    } catch { /* Missing, unsafe or unsupported inputs cannot certify a check. */ }
+  }
+
   search(path: string, query?: string) {
     const entries: Array<{ path: string; line?: number; text?: string }> = [];
     let visited = 0, skipped = 0, bytes = 0, truncated = false;
@@ -169,6 +178,21 @@ export class Workspace {
     walk(this.locate(path), 0);
     return { ok: true, entries, skipped, truncated,
       exclusions: "VCS metadata, node_modules, common credential paths, links; text search skips oversized and binary files" };
+  }
+
+  mkdir(path: string) {
+    const target = this.locate(path, true);
+    let existing: ReturnType<typeof lstatSync> | undefined;
+    try { existing = lstatSync(target); }
+    catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+    if (existing && !existing.isDirectory()) fail("invalid_path", "A file already exists at this path");
+    if (existing) return { ok: true, path, created: false, changed: false, verified: true };
+    mkdirSync(target);
+    let verified = false;
+    try { verified = lstatSync(target).isDirectory(); }
+    catch (error) { if (codeOf(error) !== "ENOENT") throw error; }
+    if (!verified) fail("missing_path", "Created directory could not be verified");
+    return { ok: true, path, created: true, changed: true, verified: true };
   }
 
   private planPatch(path: string, expectedHash: string | null, oldText: string, newText: string) {
@@ -289,7 +313,7 @@ export class Workspace {
     return [
       {
         parallelInspection: true,
-        definition: { name: "read", description: 'Read UTF-8 text and full-file hash instead of cat. Example: {"path":"notes.md"}. Use search to discover unknown paths.',
+        definition: { name: "read", description: "Read UTF-8 lines and full-file hash. Use search to find paths.",
           capabilityType: "read", inputSchema: schema({ path: pathSchema, startLine: lineSchema, endLine: lineSchema }, ["path"]) },
         prepare: (input) => {
           const { path, startLine, endLine } = input as { path: string; startLine?: number; endLine?: number };
@@ -300,7 +324,7 @@ export class Workspace {
       },
       {
         parallelInspection: true,
-        definition: { name: "search", description: 'List files with {} instead of ls, or find literal text with {"query":"example"}. Path defaults to workspace root.',
+        definition: { name: "search", description: 'List files with {} or find literal text with {"query":"example"}. Defaults to workspace root.',
           capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 } }, []) },
         prepare: (input) => {
           const { path = ".", query } = input as { path?: string; query?: string };
@@ -310,7 +334,7 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "patch", description: 'Edit an existing file: replace unique oldText with newText using expectedHash from read. Use write for a new file. Verified hash checks bytes, not task completeness.',
+        definition: { name: "patch", description: "Replace unique oldText with newText using expectedHash from read. Use write for a new file. Hash verification checks bytes only.",
           capabilityType: "write", inputSchema: schema({ path: pathSchema, expectedHash: { anyOf: [{ type: "string", pattern: "^[0-9a-f]{64}$" }, { type: "null" }] }, oldText: textSchema, newText: textSchema },
             ["path", "expectedHash", "oldText", "newText"]) },
         prepare: (input) => {
@@ -325,7 +349,7 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "write", description: 'Atomically create a new UTF-8 file from content. Fails if the path already exists; use patch with the hash from read to edit it. Example: {"path":"notes.md","content":"# Notes"}.',
+        definition: { name: "write", description: "Create a new UTF-8 file atomically. Fails if it exists; use patch to edit.",
           capabilityType: "write", inputSchema: schema({ path: pathSchema, content: textSchema }, ["path", "content"]) },
         prepare: (input) => {
           const { path, content } = input as { path: string; content: string };
@@ -339,7 +363,16 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "run", description: 'Executable name only; separate literal arguments, no shell. Example: {"command":"npm","args":["test"],"cwd":"."}. Prefer search/read/patch for files.',
+        definition: { name: "mkdir", description: "Create one directory; parent must exist. An existing directory succeeds unchanged.",
+          capabilityType: "write", inputSchema: schema({ path: pathSchema }, ["path"]) },
+        prepare: (input) => {
+          const { path } = input as { path: string };
+          return { request: { capabilityType: "write", pathPattern: this.locate(path, true) }, target: { path },
+            execute: async () => this.mkdir(path) };
+        },
+      },
+      {
+        definition: { name: "run", description: 'Executable name and literal args, no shell. Example: {"command":"npm","args":["test"],"cwd":"."}. Prefer file tools for files.',
           capabilityType: "run", inputSchema: schema({
             command: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$" },
             args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 1024, pattern: "^[^\\u0000]*$" } },

@@ -18,12 +18,11 @@ export async function doctor(workspace: string, directory: string, requestedProf
     return { runtime, config: "profile-conflict" };
   }
   const profile = requestedProfile ?? state.binding ?? "local";
-  const personal = state.config.profiles?.personal;
-  const login = profile !== "personal" || !personal?.allowRemoteInference ? "disabled-by-profile"
-    : !personal.openAIHostId ? "host-not-configured"
+  const config = profile === "local" ? undefined : state.config.profiles?.[profile];
+  const login = !config?.allowRemoteInference ? "disabled-by-profile"
+    : !config.openAIHostId ? "host-not-configured"
     : (await localLoginStatus()) ?? "no-local-record";
-  const commandMode = profile === "work" ? state.config.profiles?.work?.commands ?? "restricted"
-    : profile === "personal" ? personal?.commands ?? "personal" : "restricted";
+  const commandMode = config?.commands ?? (profile === "personal" ? "personal" : "restricted");
   const detect = async () => {
     if (process.platform !== "darwin") return "unsupported";
     try {

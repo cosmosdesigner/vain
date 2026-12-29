@@ -91,6 +91,24 @@ export const MESSAGE_SCHEMA = {
   ],
 };
 
+const stringList = { type: "array", items: { type: "string" } };
+const expectedCheck = { type: "object", required: ["command", "args", "paths"], properties: {
+  command: { type: "string" }, args: stringList, paths: { ...stringList, minItems: 1 },
+} };
+const workSummary = {
+  type: "object", required: ["state", "verification", "files", "checks", "unknownEffects", "untrackedCommands"],
+  properties: {
+    state: { enum: ["unchanged", "changed_verified", "changed_unverified", "blocked_or_interrupted"] },
+    verification: { enum: ["not_applicable", "verified", "unverified"] },
+    files: stringList,
+    checks: { type: "array", items: { type: "object", required: ["check", "status"], properties: {
+      check: expectedCheck, status: { enum: ["not_run", "passed", "failed", "cancelled", "stale", "unknown", "unavailable"] },
+      callId: { type: "string" }, code: { type: "string" },
+    } } },
+    unknownEffects: { type: "boolean" }, untrackedCommands: { type: "boolean" }, nextStep: { type: "string" },
+  },
+};
+
 /** Run event schema. */
 export const RUN_EVENT_SCHEMA = {
   $id: "vain-run-event-1.0",
@@ -111,33 +129,57 @@ export const RUN_EVENT_SCHEMA = {
           .map((key) => [key, { type: "integer", minimum: 0 }])),
         phase: { enum: ["host", "approval", "inference", "tool"] },
         lastOperation: { enum: ["approval", "inference", "tool"] },
-        pendingStop: { enum: ["tool_call_budget"] },
-        rejectedContextTokens: { type: "integer", minimum: 1 },
-        usage: { type: "object", additionalProperties: false, required: ["input", "output", "reportedRounds"],
+         pendingStop: { enum: ["tool_call_budget", "stagnant_inspection"] },
+         rejectedContextTokens: { type: "integer", minimum: 1 },
+         rootListingRecoveryAttempted: { type: "boolean" },
+         usage: { type: "object", additionalProperties: false, required: ["input", "output", "reportedRounds"],
+           properties: {
+             input: { type: "integer", minimum: 0 }, output: { type: "integer", minimum: 0 },
+             reportedRounds: { type: "integer", minimum: 0 },
+           },
+         },
+        context: { type: "object", additionalProperties: false,
+          required: ["total", "tools", "instructions", "history", "budget", "reserve", "checkpointResults", "retainedPairs", "duplicateGroups"],
           properties: {
-            input: { type: "integer", minimum: 0 }, output: { type: "integer", minimum: 0 },
-            reportedRounds: { type: "integer", minimum: 0 },
-          } },
+            ...Object.fromEntries(["total", "tools", "instructions", "history", "budget", "reserve", "checkpointResults",
+              "retainedPairs", "duplicateGroups"].map((key) => [key, { type: "integer", minimum: 0 }])),
+            usage: { type: "object", additionalProperties: false, required: ["input", "output"],
+              properties: { input: { type: "integer", minimum: 0 }, output: { type: "integer", minimum: 0 } } },
+           },
+         },
       },
-    },
+     },
     data: {
       type: "object",
       anyOf: [
         { required: ["delta"], properties: { delta: { type: "string" } } },
         { required: ["toolName", "argumentsRaw"], properties: { toolName: { type: "string" }, argumentsRaw: { type: "string" } } },
-        { required: ["result"], properties: { result: { type: "string" } } },
+        { required: ["result"], properties: { result: { type: "string" }, checkEvidence: {
+          type: "object", required: ["inputs", "stable"], properties: {
+            stable: { type: "boolean" }, inputs: { type: "array", items: {
+              type: "object", required: ["path", "fingerprint"], properties: {
+                path: { type: "string" }, fingerprint: { type: "string" }, editId: { type: "string" },
+              },
+            } },
+          },
+        } } },
         { required: ["message"], properties: { message: { type: "string" } } },
         { required: ["request", "decision"], properties: { request: { type: "object" }, decision: { enum: ["allow", "deny", "pending"] } } },
         { required: ["toolName", "target"], properties: { toolName: { type: "string" }, target: { type: "object" } } },
         { required: ["channel", "text"], properties: { channel: { enum: ["stdout", "stderr"] }, text: { type: "string" } } },
-        { required: ["instruction", "workspace", "profile", "provider", "model"] },
+        { required: ["instruction", "workspace", "profile", "provider", "model"], properties: { plan: {
+          type: "object", required: ["objective", "constraints", "checks"], properties: {
+            objective: { type: "string" }, constraints: stringList, checks: { type: "array", items: expectedCheck },
+          },
+        } } },
         { required: ["round"], properties: { round: { type: "integer", minimum: 1 } } },
         { required: ["through", "summary"], properties: { through: { type: "string" }, summary: { type: "string" } } },
         { required: ["target", "resolution"], properties: { target: { type: "object" }, resolution: { enum: ["outcome_unknown", "skip", "retry"] } } },
         { required: ["status", "reason", "rounds", "calls"], properties: {
           status: { enum: ["completed", "blocked", "failed", "cancelled"] }, reason: { type: "string" },
-          rounds: { type: "integer", minimum: 0 }, calls: { type: "integer", minimum: 0 },
+          rounds: { type: "integer", minimum: 0 }, calls: { type: "integer", minimum: 0 }, work: workSummary,
         } },
+        { required: ["work", "pauseReason"], properties: { work: workSummary, pauseReason: { type: "string" } } },
       ],
     },
   },

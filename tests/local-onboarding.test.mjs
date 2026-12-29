@@ -43,7 +43,7 @@ test("a fresh workspace selects an installed Ollama model without a config or pr
     const payload = JSON.parse(init.body);
     assert.equal(payload.model, "local-model:latest");
     assert.equal(payload.options.num_ctx, 8192);
-    assert.deepEqual(payload.tools.map(({ function: tool }) => tool.name), ["read", "search", "patch", "write", "run"]);
+    assert.deepEqual(payload.tools.map(({ function: tool }) => tool.name), ["read", "search", "patch", "write", "mkdir", "run"]);
     return frames({ message: { content: "Local answer." }, done: false }, { done: true, done_reason: "stop" });
   });
 
@@ -51,7 +51,7 @@ test("a fresh workspace selects an installed Ollama model without a config or pr
   assert.equal(ui.client.kind, "local");
   assert.deepEqual(requests, [], "opening the composer does not discover models");
   await assert.rejects(ui.client.addons(), /explicit profile/);
-  await assert.rejects(ui.client.login(), /only for the personal profile/);
+  await assert.rejects(ui.client.login(), /requires allowRemoteInference and openAIHostId/);
   await ui.models();
   assert.deepEqual(requests, ["GET /api/tags"]);
   const choices = ui.sheet.choices;

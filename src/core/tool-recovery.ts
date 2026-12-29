@@ -7,6 +7,7 @@ export function argumentHint(name: string) {
     case "run": return 'Use {"command":"npm","args":["test"]}; never put arguments in command. Prefer search for listing and read for file contents.';
     case "patch": return 'Edit an existing file only. For a new file use write: {"path":"notes.md","content":"# Notes"}. For edits use the hash and exact text from read.';
     case "write": return 'Create a new file: {"path":"notes.md","content":"# Notes"}. It fails if the path exists; then read it and use patch to edit.';
+    case "mkdir": return 'Create a new directory: {"path":"src/features"}. The parent must exist; call again for each nested level.';
     case "read": return 'Use {"path":"notes.md"} with an actual file path. Discover files with search first.';
     case "search": return 'Use {} to list files or {"query":"literal text"} to search.';
     default: return "Use only the declared fields and types in the tool schema.";
@@ -27,7 +28,7 @@ function operation(call: Call, fallback: string) {
       return JSON.stringify(["run", command, words.length ? words : argv, args.cwd ?? "."]);
     }
   }
-  if (["read", "patch", "write"].includes(call.name) && typeof args.path === "string") {
+  if (["read", "patch", "write", "mkdir"].includes(call.name) && typeof args.path === "string") {
     return JSON.stringify([call.name, args.path]);
   }
   if (call.name === "search") return JSON.stringify(["search", args.path ?? ".", args.query]);

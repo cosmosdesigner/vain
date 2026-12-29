@@ -85,7 +85,7 @@ test("scripted DTO turn succeeds with exactly four built-ins and no add-ons", as
   assert.equal(before["USER-NOTE.txt"], after["USER-NOTE.txt"]);
   for (const [path, oldText, newText] of changes) assert.equal(after[path], starting[path].replace(oldText, newText));
   for (const request of provider.requests) {
-    assert.deepEqual(request.tools.map(({ name }) => name), ["read", "search", "patch", "write", "run"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["read", "search", "patch", "write", "mkdir", "run"]);
     assert.equal(request.messages.some(({ content }) => /line.count/i.test(content)), false);
   }
   const history = provider.requests.at(-1).messages;
@@ -224,7 +224,85 @@ test("unchanged inspections trigger a tool-free partial conclusion", async (t) =
   assert.equal(outcome.reason, "stagnant_inspection");
   assert.equal(results.length, 5);
   assert.deepEqual(provider.requests.at(-1).tools, []);
+  assert.match(provider.requests.at(-1).messages[0].content, /Report actual edits, command outcomes/);
+  assert.doesNotMatch(provider.requests.at(-1).messages[0].content, /chat-only mode/);
   assert.match(provider.requests[3].messages[0].content, /repeated unchanged/);
+});
+
+test("mixed rounds with repeated inspections receive guidance before the tool budget runs out", async (t) => {
+  const directory = await fixture(t);
+  const read = (path) => call("read", { path });
+  const { outcome, provider } = await turn(directory, [
+    batch(read("src/account.ts")),
+    batch(read("src/account.ts"), read("src/profile.ts")),
+    batch(read("src/account.ts"), read("src/notification.ts")),
+    final,
+  ]);
+  assert.equal(outcome.status, "completed");
+  assert.match(provider.requests.at(-1).messages[0].content, /2; 27 tool calls left/);
+  assert.ok(provider.requests.at(-1).tools.length > 0);
+});
+
+test("the host stops mixed inspection loops before exhausting tool calls", async (t) => {
+  const directory = await fixture(t);
+  const read = (path) => call("read", { path });
+  const first = read("src/account.ts");
+  const mixed = [];
+  for (let index = 0; index < 6; index++) {
+    const path = `src/fresh-${index}.ts`;
+    await writeFile(join(directory, path), `export const value = ${index};\n`);
+    mixed.push(batch(first, read(path)));
+  }
+  const { outcome, results, provider } = await turn(directory, [batch(first), ...mixed, final]);
+  assert.equal(outcome.status, "blocked");
+  assert.equal(outcome.reason, "stagnant_inspection");
+  assert.equal(results.length, 13);
+  assert.ok(results.length < 32);
+  assert.deepEqual(provider.requests.at(-1).tools, []);
+});
+
+test("repeated root listings give the model one read-only recovery round", async (t) => {
+  const directory = await fixture(t);
+  const listing = batch(call("search", {}));
+  const { outcome, provider, results } = await turn(directory, [
+    listing, listing, listing, listing, listing,
+    batch(call("read", { path: "src/account.ts" })), final,
+  ]);
+  assert.equal(outcome.status, "completed");
+  assert.deepEqual(provider.requests[5].tools.map(({ name }) => name), ["read"]);
+  assert.ok(provider.requests.at(-1).tools.some(({ name }) => name === "search"));
+  assert.equal(results.length, 6);
+});
+
+test("the recovery round cannot dispatch another root listing", async (t) => {
+  const directory = await fixture(t);
+  const listing = batch(call("search", {}));
+  const { outcome, provider, results } = await turn(directory, [
+    listing, listing, listing, listing, listing, listing, final,
+  ]);
+  assert.equal(outcome.reason, "stagnant_inspection");
+  assert.deepEqual(provider.requests[5].tools.map(({ name }) => name), ["read"]);
+  assert.deepEqual(provider.requests.at(-1).tools, []);
+  assert.equal(results.length, 5);
+});
+
+test("recovery requires fresh read evidence before restoring other tools", async (t) => {
+  const directory = await fixture(t);
+  const read = (path) => call("read", { path });
+  const listing = batch(call("search", {}));
+  for (const [label, attempt, executed] of [
+    ["missing file", batch(read("src/does-not-exist.ts")), 1],
+    ["repeated read", batch(read("src/account.ts")), 1],
+    ["mixed batch", batch(read("src/profile.ts"), call("search", {})), 0],
+  ]) {
+    const { outcome, provider, results } = await turn(directory, [
+      batch(read("src/account.ts")), listing, listing, listing, listing, listing, attempt, final,
+    ]);
+    assert.equal(outcome.reason, "stagnant_inspection", label);
+    assert.deepEqual(provider.requests[6].tools.map(({ name }) => name), ["read"], label);
+    assert.deepEqual(provider.requests.at(-1).tools, [], label);
+    assert.equal(results.length, 6 + executed, label);
+  }
 });
 
 test("provider idle timeout is distinct from the active turn deadline", async (t) => {

@@ -1,7 +1,9 @@
 export const actions = [
   ["/models", "Choose a model", "Ctrl+T"],
+  ["/permissions", "Choose permission tier", ""],
   ["/sessions", "Open saved sessions", "Ctrl+R"],
   ["/summary", "Inspect the last turn summary"],
+  ["/context", "Inspect the latest model request context"],
   ["/changes", "Inspect file changes"],
   ["/tools", "Inspect tool results", "Ctrl+D"],
   ["/details", "Toggle technical history"],

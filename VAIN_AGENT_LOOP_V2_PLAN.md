@@ -1229,4 +1229,33 @@ Um dos testes de aceitação mais importantes será conseguir investigar e corri
 
 ---
 
-**Estado:** plano de desenvolvimento. Este documento, por si só, não implementa alterações de código nem modifica configurações.
+## Estado e fecho do plano
+
+As fases 0–9 já têm implementação e cobertura automatizada no repositório. As
+interfaces e valores propostos neste documento não são o contrato atual; consultar
+[a documentação da interface](daily-interface.md#continuing-partial-work).
+Por exemplo, a concorrência é definida em `turnBudget.parallelReads`.
+
+- **Reliability:** [a matriz offline](tests/evals/README.md) mapeia E01–E15 para
+  avaliações e suites determinísticas. O caso de 210 s usa um relógio controlado;
+  não demonstra uma tarefa real longa. A
+  [baseline interativa emparelhada](acceptance-matrix.md) continua por registar.
+- **Efficiency:** compactação, retries, leituras paralelas e continuação já
+  existem. Falta medir contexto a 8K e 16K e comparar tarefas equivalentes
+  antes de ajustar os valores por defeito.
+- **Interactive Agent:** steering, tempos de execução, estado das ferramentas
+  e cartões de conclusão já existem. A regressão visual deve ser verificada
+  por replay PTY, separadamente das avaliações de qualidade.
+- **Validação real:** seguir o [protocolo de calibração local](tests/evals/README.md#milestone-3-live-calibration)
+  com autorização. Repetir uma tarefa longa e a reparação no perfil `work`; o
+  [relatório de cutover](cutover-report.md) não regista uma reparação `work`
+  bem-sucedida com um modelo real. Registar também a compatibilidade dos restantes
+  providers previstos, respeitando as permissões de envio. Não considerar as
+  metas da secção 18 atingidas sem medições comparáveis.
+
+Nesta validação offline, `git diff --check`, `pnpm run typecheck` e
+`pnpm run build` passaram; `pnpm test` registou 152 aprovações, zero falhas
+e um skip dependente da plataforma; `pnpm run eval` passou 6/6. O replay
+PTY com 30 arranques mediu 173,83 ms de arranque p95 e 22,61 ms de eco p95,
+sem caracteres perdidos. A avaliação real não foi executada: o endpoint
+local do Ollama em `127.0.0.1:11434` não estava acessível.

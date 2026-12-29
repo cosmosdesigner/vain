@@ -53,7 +53,7 @@ if (process.argv[2] === "seed") {
       const last = messages.findLast(({ role }) => role === "user").content;
       const continuationFixture = last === "Edit the partial continuation fixture.";
       if (!continuationFixture || tools?.length) {
-        assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "run"]);
+        assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "mkdir", "run"]);
       }
       const allCalls = messages.flatMap(({ tool_calls }) => tool_calls ?? []);
       assert.equal(allCalls.length, messages.filter(({ role }) => role === "tool").length);
@@ -65,7 +65,7 @@ if (process.argv[2] === "seed") {
       requests.push({ operation: "infer", model, round, last });
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       const write = (value) => res.write(JSON.stringify(value) + "\n");
-      const finish = () => res.end(JSON.stringify({ done: true, load_duration: 0 }) + "\n");
+      const finish = (usage = {}) => res.end(JSON.stringify({ done: true, load_duration: 0, ...usage }) + "\n");
       const call = (calls) => { write({ message: { tool_calls: calls }, done: false }); finish(); };
        if (last === "Inspect the steering fixture.") {
          assert.equal(round, 0, "Expected steering in the second request");
@@ -91,6 +91,7 @@ if (process.argv[2] === "seed") {
         const passed = JSON.parse(messages.at(-1).content);
         assert.equal(passed.exitCode, 0);
         write({ message: { content: "DTO fixture verified." } });
+        return finish({ prompt_eval_count: 123, eval_count: 9 });
       } else if (last === "Summarize the README file in one line") {
         if (round === 0) return call([tool("read", { path: "README.md" })]);
         const result = JSON.parse(messages.at(-1).content);

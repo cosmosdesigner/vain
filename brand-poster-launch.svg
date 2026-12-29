@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920" role="img" aria-label="VAIN pôster de lançamento">
+  <!-- Poster 1080x1920 (9:16): story / feed -->
+  <rect width="1080" height="1920" fill="#09090B"/>
+  <!-- oversized V-Cursor mark -->
+  <g transform="translate(240 180) scale(2.3)">
+    <path d="M 60 60 L 172 316 L 132 316 L 20 60 Z" fill="#C6FF00"/>
+    <path d="M 244 60 L 132 316 L 172 316 L 284 60 Z" fill="#F4F4F5"/>
+    <rect x="84" y="340" width="172" height="24" fill="#C6FF00"/>
+  </g>
+  <!-- headline -->
+  <g font-family="'Space Grotesk', 'Inter', sans-serif" font-weight="700">
+    <text x="90" y="1280" font-size="96" fill="#F4F4F5">Your terminal.</text>
+    <text x="90" y="1392" font-size="96" fill="#C6FF00">Amplified.</text>
+  </g>
+  <!-- subline -->
+  <text x="90" y="1480" font-family="'JetBrains Mono', monospace" font-size="32" fill="#71717A">$ vain --ship</text>
+  <!-- rules -->
+  <line x1="90" y1="1540" x2="990" y2="1540" stroke="#71717A" stroke-width="2"/>
+  <text x="90" y="1620" font-family="'JetBrains Mono', monospace" font-size="28" letter-spacing="8" fill="#F4F4F5">VAIN® — NOISE ↓ CODE ↑</text>
+  <text x="90" y="1800" font-family="'JetBrains Mono', monospace" font-size="22" letter-spacing="4" fill="#71717A">GITHUB.COM/VAIN — LESS NOISE. MORE CODE.</text>
+</svg>

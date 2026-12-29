@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { continuationParent } from "../core/continuation.js";
+import { continuationEvidence, continuationParent } from "../core/continuation.js";
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { runCodingTurn, type ResumeInput, type TurnInput } from "../core/coding-turn.js";
@@ -22,7 +22,7 @@ import type { Inspector } from "../sdk/inspection.js";
 
 export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
   | { kind: "local"; commands?: "restricted" | "disabled" }
-  | { kind: "work"; commands?: "restricted" | "disabled" }
+  | { kind: "work"; commands?: "restricted" | "disabled"; allowRemoteInference?: boolean }
   | { kind: "personal"; commands?: CommandMode; allowRemoteInference?: boolean }
 );
 
@@ -35,11 +35,11 @@ export function providerPolicy(provider: StreamProvider, profile: Profile): { de
   }
   const target = { destination: url.origin };
   if (["127.0.0.1", "[::1]"].includes(url.hostname)) return { decision: "allow", target };
-  return { decision: profile.kind === "personal" && profile.allowRemoteInference && url.protocol === "https:"
+  return { decision: profile.kind !== "local" && profile.allowRemoteInference && url.protocol === "https:"
     ? "pending" : "deny", target };
 }
 
-type Selection = { provider: StreamProvider; budget: ModelBudget; reason?: string; inspector?: Inspector };
+type Selection = { provider: StreamProvider; budget: ModelBudget; reason?: string; inspector?: Inspector; chatOnly?: true };
 
 function sourceOf(history: readonly RunEvent[]) {
   const started = new Set(history.filter(({ type }) => type === "model-round").map(({ turnId }) => turnId));
@@ -98,11 +98,14 @@ export async function createCodingApplication(options: {
     const { target, decision } = providerPolicy(provider, profile);
     return {
       workspace: workspace.root, profile: profile.kind,
+      fingerprint: (path: string, sessionId: string, turnId: string) => workspace.fingerprint(path, (filename) => !profile.grants ||
+        validateCapability({ sessionId, turnId, capabilityType: "read", pathPattern: filename }, profile.grants) === "allow"),
       store, provider, providerTarget: target, providerDecision: decision,
       modelBudget: selection?.budget ?? modelBudget(model),
       route: selection?.reason,
       inspector: selection?.inspector,
-      tools: () => [...registry.getTools().map(({ name }) => byName.get(name)!), ...(options.addons?.tools() ?? []),
+      chatOnly: selection?.chatOnly,
+       tools: () => selection?.chatOnly ? [] : [...registry.getTools().map(({ name }) => byName.get(name)!), ...(options.addons?.tools() ?? []),
         ...(inspect ? [inspect] : [])],
       decide(request: Parameters<typeof validateCapability>[0]): Decision {
         if (request.capabilityType === "run" && mode === "disabled") return "deny";
@@ -143,6 +146,7 @@ export async function createCodingApplication(options: {
       if (handoff === true && !previous) throw new Error("No source model conversation to hand off");
       return runCodingTurn(input, { ...configured, durable: { ...durable(input.sessionId),
         continuedFrom: parent,
+        previousWork: continuationEvidence(history, parent),
         handoffFrom: (handoff === true || changing) && previous ? { provider: previous.provider, model: previous.model } : undefined,
       } });
     });
@@ -166,7 +170,7 @@ export async function createCodingApplication(options: {
         ({ name, description, inputSchema })), [...history, { type: "start", id: "route-preview", turnId: "route-preview",
           sessionId: input.sessionId, data: { instruction: input.instruction, workspace: workspace.root, profile: profile.kind,
             provider: s.provider.id, model: input.model, handoffFrom: changing && previous
-              ? { provider: previous.provider, model: previous.model } : undefined } }], s.modelBudget, s.inspector);
+             ? { provider: previous.provider, model: previous.model } : undefined } }], s.modelBudget, s.inspector, "", s.chatOnly);
       return context && s.modelBudget.contextTokens - s.modelBudget.reserveTokens - contextCost(context.request);
     },
     async createSession() {
@@ -199,7 +203,8 @@ export async function createCodingApplication(options: {
         }
         return runCodingTurn({ ...input, instruction: start.instruction, model: start.model, budget: start.budget }, {
           ...configured,
-          durable: { ...durable(input.sessionId), resume: { turnId, events, recoverCommand: input.recoverCommand } },
+          durable: { ...durable(input.sessionId), previousWork: continuationEvidence(history, start.continuedFrom),
+            resume: { turnId, events, recoverCommand: input.recoverCommand } },
         });
       });
     }),

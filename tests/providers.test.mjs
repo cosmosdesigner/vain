@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -155,9 +155,9 @@ test("OpenAI aggregates function calls before completion and preserves call id",
   }, undefined, async (_url, init) => {
     const body = JSON.parse(init.body);
     assert.equal(body.store, false);
-    assert.deepEqual(body.additional_tools, [{ type: "function", function: {
-      name: "read", description: "Read a path", parameters: { type: "object" },
-    } }]);
+    assert.deepEqual(body.tools, [{ type: "namespace", name: "vain", description: "Local Vain tools", tools: [{
+      type: "function", name: "read", description: "Read a path", parameters: { type: "object" }, strict: false,
+    }] }]);
     return response([
       'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"read","arguments":""}}\n',
       'data: {"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"{\\"path\\":"}\n',
@@ -168,6 +168,31 @@ test("OpenAI aggregates function calls before completion and preserves call id",
   assert.deepEqual(events.map((event) => event.type), ["tool-call", "complete"]);
   assert.equal(events[0].callId, "call_1");
   assert.equal(events[0].argumentsRaw, '{"path":"src/account.ts"}');
+});
+
+test("OpenAI stream blocks a changed account before sending even without tool declarations", async (t) => {
+  let account = "account-one";
+  const sent = [];
+  const login = new OpenAILogin({ load: async () => undefined }, "test", async (_input, init) => {
+    const body = JSON.parse(init.body);
+    sent.push(body);
+    const event = body.tools ? { type: "response.output_item.done", item: {
+      type: "function_call", namespace: "vain", name: "vain_check", arguments: "{}", call_id: "probe",
+    } } : { type: "response.output_text.delta", delta: "vain_probe_ok" };
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: {"type":"response.completed"}\n\n`);
+  });
+  t.mock.method(login, "activeSession", async () => ({
+    clientId: account, scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
+  }));
+  const signal = new AbortController().signal;
+  await login.verifyTools("fixture", signal);
+  login.requireToolVerification("fixture", true);
+  assert.equal(sent.length, 2);
+  account = "account-two";
+  await assert.rejects(async () => {
+    for await (const _event of login.stream({ model: "fixture", messages: [] }, signal)) { /* no events */ }
+  }, /Validate this model/);
+  assert.equal(sent.length, 2);
 });
 
 test("credentials from another host are not used", async () => {
@@ -181,6 +206,22 @@ test("credentials from another host are not used", async () => {
     clear: async () => {},
   }, "urn:uuid:current");
   assert.deepEqual(await login.discover(async () => { throw new Error("must not fetch"); }), []);
+});
+
+test("logout preserves the fallback login for another host", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vain-logout-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FileCredentialStore(join(dir, "login.json"));
+  const credentials = {
+    clientId: "fixture", hostId: "urn:uuid:personal", accessToken: "fixture",
+    refreshToken: "fixture", idToken: "fixture", expiresAt: Date.now() + 1000, scopes: [],
+  };
+  await store.save(credentials);
+  const noNetwork = async () => { throw new Error("offline fixture"); };
+  await new OpenAILogin(store, "urn:uuid:work", noNetwork).logout();
+  assert.deepEqual(await store.load(), credentials);
+  await new OpenAILogin(store, credentials.hostId, noNetwork).logout();
+  assert.equal(await store.load(), undefined);
 });
 
 test("Sign in authorization binds callback exchange to state and PKCE", async () => {

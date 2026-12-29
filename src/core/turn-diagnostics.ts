@@ -18,7 +18,9 @@ export function turnDiagnostics(previous: TurnDiagnostics | undefined, roundLimi
     lastOperation: previous?.lastOperation,
     pendingStop: previous?.pendingStop,
     rejectedContextTokens: previous?.rejectedContextTokens,
+    rootListingRecoveryAttempted: previous?.rootListingRecoveryAttempted,
     usage: previous?.usage ? { ...previous.usage } : undefined,
+    context: previous?.context,
   };
   let phase: Phase = "host";
   return {

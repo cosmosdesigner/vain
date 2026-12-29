@@ -1,0 +1,42 @@
+{
+  "name": "VAIN — brand kit",
+  "version": "1.0.0",
+  "signature": "Your terminal. Amplified.",
+  "taglines": [
+    "Your terminal. Amplified.",
+    "Less noise. More code.",
+    "Stay in the terminal.",
+    "Think it. Ship it.",
+    "No tabs. Just flow."
+  ],
+  "palette": {
+    "void-black": "#09090B",
+    "graphite": "#18181B",
+    "ghost-white": "#F4F4F5",
+    "acid-green": "#C6FF00",
+    "muted-steel": "#71717A"
+  },
+  "typography": {
+    "display": "Space Grotesk",
+    "mono": "JetBrains Mono",
+    "body": "Inter"
+  },
+  "assets": {
+    "logo": [
+      "brand-logo.svg",
+      "brand-logo-horizontal.svg",
+      "brand-logo-mono.svg",
+      "brand-logo-negative.svg",
+      "brand-symbol.svg",
+      "brand-favicon.svg"
+    ],
+    "marketing": [
+      "brand-moodboard.svg",
+      "brand-poster-launch.svg",
+      "brand-post-feed.svg",
+      "brand-github-banner.svg",
+      "brand-avatar.svg",
+      "brand-wallpaper.svg"
+    ]
+  }
+}

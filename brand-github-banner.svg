@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 500" width="1500" height="500" role="img" aria-label="VAIN banner GitHub">
+  <!-- GitHub social preview 1500x500 -->
+  <rect width="1500" height="500" fill="#09090B"/>
+  <!-- accent bar -->
+  <rect x="0" y="0" width="12" height="500" fill="#C6FF00"/>
+  <!-- V-Cursor mark -->
+  <g transform="translate(90 110) scale(0.9)">
+    <path d="M 60 60 L 172 316 L 132 316 L 20 60 Z" fill="#C6FF00"/>
+    <path d="M 244 60 L 132 316 L 172 316 L 284 60 Z" fill="#F4F4F5"/>
+    <rect x="84" y="340" width="172" height="24" fill="#C6FF00"/>
+  </g>
+  <!-- wordmark -->
+  <text x="480" y="230" font-family="'Space Grotesk', sans-serif" font-size="120" font-weight="700" letter-spacing="10" fill="#F4F4F5">VAIN</text>
+  <rect x="890" y="130" width="12" height="110" fill="#C6FF00">
+    <animate attributeName="opacity" values="1;0;1" dur="1.2s" repeatCount="indefinite"/>
+  </rect>
+  <text x="480" y="300" font-family="'JetBrains Mono', monospace" font-size="34" letter-spacing="6" fill="#71717A">YOUR TERMINAL. AMPLIFIED.</text>
+  <text x="480" y="380" font-family="'JetBrains Mono', monospace" font-size="22" letter-spacing="4" fill="#71717A">$ less noise — more code_</text>
+</svg>

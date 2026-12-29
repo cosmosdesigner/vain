@@ -8,14 +8,16 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { contextCost } from "../build/core/session-context.js";
+import { buildContext, contextCost } from "../build/core/session-context.js";
 import { ProviderHttpError } from "../build/core/provider-retry.js";
 import { continuationObjective } from "../build/core/continuation.js";
 import { createCodingApplication } from "../build/host/coding-application.js";
+import { Workspace } from "../build/host/workspace.js";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { validateRunEvent } from "../build/sdk/index.js";
+import { Transcript } from "../build/terminal/transcript.js";
 
 const worker = fileURLToPath(new URL("./fixtures/session-interruption.mjs", import.meta.url));
 const instruction = "Make the synthetic edit and preserve my user note. Keep the work local.";
@@ -583,6 +585,95 @@ function assertPaired(request) {
   assert.equal(new Set(calls.map(({ toolCallId }) => toolCallId)).size, calls.length);
 }
 
+test("small and expanded catalogs retain the newest fitting pair at the exact serialized boundary", async (t) => {
+  const paths = await fixture(t);
+  const core = new Workspace(paths.workspace).tools("personal").map(({ definition: { name, description, inputSchema } }) =>
+    ({ name, description, inputSchema }));
+  const addon = { name: "line_count", description: "Count lines in a workspace file.",
+    inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false } };
+  const events = [];
+  let turnId = "source";
+  const push = (type, data, callId) => events.push({ id: `event-${events.length}`, sessionId: "session", turnId, type, data, callId });
+  const start = (instruction, handoffFrom) => push("start", {
+    instruction, workspace: paths.workspace, profile: "personal", provider: "scripted", model: "fixture", handoffFrom,
+  });
+  const decision = "Decision: keep the current API. ✓";
+  const steer = "Keep the synthetic notes as written.";
+  start(instruction);
+  push("model-round", { round: 1 });
+  push("delta", { delta: decision });
+  push("tool-call", { toolName: "patch", argumentsRaw: JSON.stringify({ path: "note.txt", oldText: "before", newText: "after" }) }, "edit");
+  push("tool-call", { toolName: "run", argumentsRaw: '{"command":"npm","args":["test"]}' }, "check");
+  const beforeHash = sha("before"), afterHash = sha("after");
+  push("tool-result", { result: JSON.stringify({ ok: true, changed: true, path: "note.txt", beforeHash, afterHash }) }, "edit");
+  push("tool-result", { result: JSON.stringify({ ok: false, code: "nonzero_exit", exitCode: 7,
+    stderr: `check failed\n${"trace\n".repeat(90)}` }) }, "check");
+  push("steering", { message: steer });
+  push("model-round", { round: 2 });
+  push("tool-call", { toolName: "read", argumentsRaw: '{"path":"note.txt"}' }, "short");
+  push("tool-call", { toolName: "read", argumentsRaw: '{"path":"large.txt"}' }, "large");
+  const large = "x".repeat(7500);
+  push("tool-result", { result: '{"ok":true,"content":"current API"}' }, "short");
+  push("tool-result", { result: JSON.stringify({ ok: true, content: large }) }, "large");
+  push("complete", { status: "completed", reason: "final_answer", rounds: 2, calls: 4 });
+  turnId = "destination";
+  start("Continue locally.", { provider: "scripted", model: "fixture" });
+  const originalHistory = structuredClone(events);
+  const reserveTokens = 700;
+  for (const tools of [[core[0]], core, [...core, addon]]) {
+    const render = (contextTokens, journal = events) =>
+      buildContext("fixture", tools, journal, { contextTokens, reserveTokens });
+    const wide = render(16384);
+    assert.ok(wide.request.messages.some(({ role, content }) => role === "tool" && content.includes(large)),
+      JSON.stringify({ tools: tools.map(({ name }) => name), estimate: wide.estimate }));
+    assertPaired(wide.request);
+    const tight = render(8192);
+    assert.ok(tight.checkpoint);
+    assert.deepEqual(tight.request.tools, tools);
+    assertPaired(tight.request);
+    assert.deepEqual(tight.request.messages.filter(({ role }) => role === "tool").map(({ content }) => JSON.parse(content).content), ["current API"]);
+    assert.deepEqual(tight.evidence, { retainedPairs: 1, duplicateGroups: 0, checkpointResults: 4 });
+    const pairBoundary = contextCost(tight.request) + reserveTokens;
+    assert.deepEqual(render(pairBoundary).request, tight.request);
+    const withoutPair = render(pairBoundary - 1);
+    assertPaired(withoutPair.request);
+    assert.ok(!withoutPair.request.messages.some(({ role, toolCallId }) => role === "tool" || toolCallId));
+    const messages = JSON.stringify(withoutPair.request.messages);
+    for (const text of [instruction, steer, decision, "Continue locally.", "History compacted", "note.txt", beforeHash, afterHash, "nonzero_exit", "check failed"]) {
+      assert.ok(messages.includes(text), text);
+    }
+    const facts = withoutPair.request.messages.find(({ content }) => content.startsWith("Recorded tool outcomes")).content;
+    assert.equal(JSON.parse(facts.slice(facts.indexOf("{"))).checks[0].exitCode, 7);
+    const factsBoundary = contextCost(withoutPair.request) + reserveTokens;
+    assert.deepEqual(render(factsBoundary).request, withoutPair.request);
+    assert.equal(render(factsBoundary - 1), undefined);
+    const reopened = JSON.parse(JSON.stringify([...events, { id: "saved", sessionId: "session", turnId,
+      type: "compaction", data: tight.checkpoint }]));
+    assert.deepEqual(render(pairBoundary, reopened).request, tight.request);
+    assert.deepEqual(render(factsBoundary, reopened).request, withoutPair.request);
+    const ordinary = [...reopened, { id: "ordinary", sessionId: "session", turnId: "ordinary",
+      type: "start", data: { ...events.at(-1).data, instruction: "Ask an unrelated question.", handoffFrom: undefined } }];
+    assert.ok(!render(16384, ordinary).request.messages.some(({ toolCallId }) => toolCallId));
+    const chat = buildContext("fixture", [], reopened, { contextTokens: 16384, reserveTokens }, undefined, "", true);
+    assert.ok(!chat.request.messages.some(({ toolCallId }) => toolCallId));
+    const oldInstruction = "Read an unrelated file.";
+    const old = (type, data, callId) => ({ id: `old-${type}`, sessionId: "session", turnId: "old", type, data, callId });
+    const olderHistory = [
+      old("start", { ...events[0].data, instruction: oldInstruction }),
+      old("model-round", { round: 1 }),
+      old("tool-call", { toolName: "read", argumentsRaw: '{"path":"x"}' }, "old-read"),
+      old("tool-result", { result: '{"ok":true}' }, "old-read"),
+      old("complete", { status: "completed", reason: "final_answer", rounds: 1, calls: 1 }),
+      ...reopened,
+    ];
+    const [system, ...rest] = withoutPair.request.messages;
+    const olderBaseline = { ...withoutPair.request, messages: [system, { role: "user", content: oldInstruction }, ...rest] };
+    const olderBudget = pairBoundary - 1 + contextCost(olderBaseline) - contextCost(withoutPair.request);
+    assert.deepEqual(render(olderBudget, olderHistory).request, olderBaseline);
+  }
+  assert.deepEqual(events, originalHistory);
+});
+
 test("portable context keeps user instructions and assistant answers in chronological order across turns", async (t) => {
   const paths = await fixture(t);
   const reply = (content) => [{ type: "delta", content }, complete];
@@ -639,14 +730,75 @@ test("compaction near the destination limit preserves task, edit and failed veri
   assert.equal(handedOff.status, "completed");
   assert.ok(contextCost(request) <= destinationBudget.contextTokens - destinationBudget.reserveTokens);
   assertPaired(request);
+  assert.deepEqual(outbound.tools.map(({ function: tool }) => tool.name), ["read", "search", "patch", "write", "mkdir", "run"]);
   const toolIds = outbound.messages.flatMap(({ tool_calls }) => tool_calls?.map(({ id }) => id) ?? []);
-  assert.ok(toolIds.length > 0);
+  assert.ok(toolIds.length > 0, JSON.stringify(handedOff.diagnostics.context));
   assert.deepEqual(toolIds, outbound.messages.filter(({ role }) => role === "tool").map(({ tool_call_id }) => tool_call_id));
   const wire = JSON.stringify(request.messages);
   for (const text of [instruction, decision, "Continue the verification.", "Portable handoff", "note.txt", "fixture check failed", sha(original)]) {
     assert.ok(wire.includes(text), text);
   }
   assert.deepEqual(await dest.store.readSession("session", source.turnId), history);
+});
+
+test("reopened handoff approves the actual compacted request with its add-on and records its estimate", async (t) => {
+  const paths = await fixture(t);
+  await writeFile(join(paths.workspace, "large.txt"), "x".repeat(3800));
+  const sourceProvider = new ScriptedProvider([batch(call("read", { path: "large.txt" })), final]);
+  const source = await open(paths, sourceProvider);
+  const from = await source.runTurn({ sessionId: "session", model: "fixture", instruction });
+  const originalHistory = await source.readHistory("session");
+  assert.equal(from.status, "completed");
+  assert.equal(JSON.parse(sourceProvider.requests[1].messages.find(({ role }) => role === "tool").content).content.length, 3800);
+  source.close();
+
+  const cloud = new OllamaProvider({ baseUrl: "https://example.invalid" });
+  const mock = new ScriptedProvider([[...final.slice(0, -1), { ...complete, usage: { input: 123, output: 9 } }]]);
+  cloud.stream = mock.stream.bind(mock);
+  const definition = { name: "line_count", description: "Count lines in a workspace file. " + "Synthetic catalog detail. ".repeat(45), capabilityType: "read",
+    inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false } };
+  const budget = { contextTokens: 8192, reserveTokens: 1024 };
+  const options = { ...paths, provider: cloud, profile: { kind: "personal", allowRemoteInference: true },
+    modelBudgets: { fixture: budget }, addons: { tools: () => [{ definition, prepare: () => assert.fail("historical tools must not execute") }] } };
+  const pending = await createCodingApplication(options);
+  let proposed;
+  try {
+    const paused = await pending.handoff({ sessionId: "session", model: "fixture", instruction: "Continue the verification.",
+      approve({ preview }) { proposed = preview; return "pending"; } });
+    assert.equal(paused.reason, "approval_required");
+    assert.equal(mock.requests.length, 0);
+  } finally { pending.close(); }
+  const dest = await createCodingApplication(options);
+  t.after(() => dest.close());
+  let approved;
+  const to = await dest.resumeTurn({ sessionId: "session",
+    approve({ preview, target }) {
+      assert.equal(mock.requests.length, 0);
+      assert.equal(target.contextHash, sha(JSON.stringify(preview)));
+      approved = preview;
+      return "allow";
+    } });
+  assert.equal(to.status, "completed");
+  assert.deepEqual(approved, proposed);
+  assert.deepEqual(mock.requests, [approved]);
+  assert.deepEqual(approved.tools.map(({ name }) => name), ["read", "search", "patch", "write", "mkdir", "run", "line_count"]);
+  assert.ok(approved.messages.some(({ content }) => content.includes("History compacted")));
+  assert.ok(approved.messages.some(({ content }) => content === instruction));
+  assert.ok(!approved.messages.some(({ toolCallId }) => toolCallId));
+  const estimate = to.diagnostics.context;
+  assert.equal(estimate.total, contextCost(approved));
+  assert.equal(estimate.total, estimate.tools + estimate.instructions + estimate.history);
+  assert.ok(estimate.total <= budget.contextTokens - budget.reserveTokens);
+  assert.deepEqual([estimate.budget, estimate.reserve, estimate.checkpointResults, estimate.retainedPairs], [8192, 1024, 1, 0]);
+  assert.deepEqual(estimate.usage, { input: 123, output: 9 });
+  assert.deepEqual(await dest.store.readSession("session", from.turnId), originalHistory);
+  const page = await dest.readHistoryPage("session");
+  assert.ok(page.events.every((event) => validateRunEvent(event)));
+  const transcript = new Transcript();
+  for (const event of page.events) transcript.append(event);
+  assert.match(transcript.contextReport(), /Provider-reported usage: 123 input \/ 9 output tokens/);
+  assert.match(transcript.contextReport(), /checkpoint covers 1 result; 0 pairs sent/);
+  assert.match(new Transcript().contextReport(), /No model request estimate recorded/);
 });
 
 test("handoff filters by profile and destination budget before emitting context", async (t) => {
@@ -670,6 +822,9 @@ test("handoff filters by profile and destination budget before emitting context"
   const limited = await small.handoff({ sessionId: "session", model: "fixture", instruction,
     approve: () => assert.fail("do not ask to approve context that cannot fit") });
   assert.equal(limited.reason, "context_budget");
+  const limitedEvents = await small.store.readSession("session", limited.turnId);
+  assert.ok(limitedEvents.some(({ type, data }) => type === "error" && /Choose a model with a larger effective context/.test(data.message)));
+  assert.ok(limitedEvents.every(({ type }) => !["model-round", "compaction", "approval"].includes(type)));
   const remote = await open(paths, cloud, { kind: "personal", allowRemoteInference: true });
   t.after(() => remote.close());
   const consent = await remote.handoff({ sessionId: "session", model: "fixture", instruction: "Continue",

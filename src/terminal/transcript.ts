@@ -1,4 +1,5 @@
-import type { RunEvent, TurnDiagnostics } from "../sdk/index.js";
+import type { RunEvent, TurnDiagnostics, WorkSummary } from "../sdk/index.js";
+import { checkLabel } from "../core/work-verification.js";
 import { printable } from "./editor.js";
 
 export type FilePreview = { path: string; startLine: number; endLine: number; totalLines: number; truncated: boolean };
@@ -11,6 +12,7 @@ export type Row = {
   argumentsRaw?: string; operationTarget?: string; runningSince?: number; resultLabel?: string;
   filePreview?: FilePreview;
   completion?: Completion;
+  pausedWork?: WorkSummary;
   diagnostics?: TurnDiagnostics;
   steering?: boolean;
 };
@@ -25,6 +27,23 @@ const json = (text: string): Record<string, unknown> => {
   try { return JSON.parse(text) ?? {}; } catch { return {}; }
 };
 const short = (text: string) => printable(text).replace(/\s+/g, " ").slice(0, 250);
+export const workLabel = (work: WorkSummary) => ({
+  unchanged: "No recorded changes", changed_verified: "Changed and verified", changed_unverified: "Changed, not verified",
+  blocked_or_interrupted: "Blocked or interrupted",
+})[work.state];
+export function workLines(work: WorkSummary) {
+  return [
+    workLabel(work),
+    `Recorded edits: ${work.files.length} · verification: ${work.verification.replaceAll("_", " ")}`,
+    ...work.checks.flatMap(({ check, status, code }) => [
+      `Required check: ${short(checkLabel(check))} · ${status.replaceAll("_", " ")}${code ? ` (${short(code)})` : ""}`,
+      `  Scope: ${check.paths.map(short).join(", ")}`,
+    ]),
+    ...(work.unknownEffects ? ["Some effects are unknown."] : []),
+    ...(work.untrackedCommands ? ["Other command exits do not establish coverage; their effects were not tracked."] : []),
+    ...(work.nextStep ? [`Next: ${short(work.nextStep)}`] : []),
+  ];
+}
 function target(t: Record<string, unknown>) {
   return t.command ? `${JSON.stringify(t.command)} ${Array.isArray(t.args) ? t.args.map((x) => JSON.stringify(x)).join(" ") : ""} @ ${typeof t.cwd === "string" ? t.cwd.split("/").filter(Boolean).at(-1) ?? "/" : "."}`
     : [t.path, t.query, t.pattern].find((item): item is string => typeof item === "string") ?? "";
@@ -54,6 +73,7 @@ function resultLabel(result: Record<string, unknown>, tool?: string) {
 
 export class Transcript {
   rows: Row[] = [];
+  private context?: TurnDiagnostics["context"];
   private tools = new Map<string, Row>();
   private delta?: Row;
   private beginsWithDelta?: boolean;
@@ -71,6 +91,7 @@ export class Transcript {
   }
   append(event: RunEvent, observedAt?: number) {
     const { data, id, type } = event;
+    if (event.diagnostics?.context) this.context = event.diagnostics.context;
     if (!data) return;
     this.beginsWithDelta ??= type === "delta";
     if (type !== "delta" && type !== "tool-output") this.delta = undefined;
@@ -127,9 +148,29 @@ export class Transcript {
       if (typeof r.exitCode === "number") row.text += ` · exit ${r.exitCode}`;
     }
     if (type === "error" && "message" in data) this.rows.push({ id, kind: "mark", text: data.message });
-    if (type === "complete" && "status" in data) this.rows.push({
-      id, kind: "mark", turnId: event.turnId, completion: data, diagnostics: event.diagnostics, text: `${data.status} · ${data.reason}`,
+    if (type === "execution-checkpoint" && "pauseReason" in data) this.rows.push({
+      id, kind: "mark", turnId: event.turnId, pausedWork: data.work, text: `${workLabel(data.work)} · ${data.pauseReason}`,
     });
+    if (type === "complete" && "status" in data) this.rows.push({
+      id, kind: "mark", turnId: event.turnId, completion: data, diagnostics: event.diagnostics,
+      text: `${data.status} · ${data.reason}${data.work ? ` · ${workLabel(data.work)}` : ""}`,
+    });
+  }
+  contextReport(): string {
+    const snapshot = this.context;
+    if (!snapshot) return "No model request estimate recorded in the loaded conversation.";
+    const { total, budget, reserve, tools, instructions, history, retainedPairs, checkpointResults, duplicateGroups, usage } = snapshot;
+    return [
+      `Estimated input: ${total} (byte-based, not provider tokens)`,
+      `Effective budget: ${budget} · response reserve: ${reserve} · input limit: ${budget - reserve}`,
+      `Tools: ${tools} · system and user instructions: ${instructions}`,
+      `History, results and framing: ${history}`,
+      `Compaction checkpoint covers ${checkpointResults} result${checkpointResults === 1 ? "" : "s"}; ` +
+        `${retainedPairs} pair${retainedPairs === 1 ? "" : "s"} sent.`,
+      `Duplicate inspection groups omitted: ${duplicateGroups}`,
+      usage ? `Provider-reported usage: ${usage.input} input / ${usage.output} output tokens`
+        : "Provider-reported usage: unavailable for this request",
+    ].join("\n");
   }
   /** Show the active operation even when later calls in the same batch are queued. */
   operations(turnId: string | undefined, limit: number, failedOnly = false) {
@@ -183,13 +224,19 @@ export class Transcript {
         commands.push(`${operation.operationTarget || "run"} · ${operation.resultLabel ?? operation.text} (no exit recorded)`);
       }
     }
-    return { ...row.completion, ...(row.diagnostics && { diagnostics: row.diagnostics }), files: [...files].reverse().map(short),
-      commands: commands.reverse(), failures, exits, partial };
+    return { ...row.completion, ...(row.diagnostics && { diagnostics: row.diagnostics }),
+       files: (row.completion.work?.files ?? [...files].reverse()).map(short),
+       commands: commands.reverse(), failures, exits, partial };
+  }
+
+  pausedWork() {
+    return this.rows.findLast((row) => row.pausedWork || row.completion || beginsTurn(row))?.pausedWork;
   }
 
   prepend(events: readonly RunEvent[]) {
     const older = new Transcript();
     for (const event of events) older.append(event);
+    this.context ??= older.context;
     if (older.beginsWithDelta === undefined) return;
     const first = this.rows[0], last = older.rows.at(-1);
     if (this.beginsWithDelta && first?.kind === "vain" && last?.kind === "vain" &&
@@ -243,7 +290,11 @@ export function diagnosticLines(d: TurnDiagnostics, { rounds, calls }: Pick<Comp
 
 export function rowDetail(row: Row, full?: string) {
   if (row.filePreview) return [filePreviewTitle(row.filePreview), row.text, nextFilePage(row.filePreview)].filter(Boolean).join("\n");
-  if (row.completion && row.diagnostics) return [row.text, ...diagnosticLines(row.diagnostics, row.completion)].join("\n");
+  if (row.pausedWork) return [row.text, ...workLines(row.pausedWork)].join("\n");
+  if (row.completion) return [row.text,
+    ...(row.completion.work ? workLines(row.completion.work) : []),
+    ...(row.diagnostics ? diagnosticLines(row.diagnostics, row.completion) : []),
+  ].join("\n");
   const result = full ?? row.result;
   const value = json(result ?? "");
   const header = rowTitle(row);

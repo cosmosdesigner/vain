@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +10,7 @@ import { createCodingApplication } from "../build/host/coding-application.js";
 import { openDailyApplication } from "../build/host/daily-application.js";
 import { SqliteSessionStore } from "../build/host/sqlite-session-store.js";
 import { OpenAILogin } from "../build/providers/openai-login.js";
+import { OllamaProvider } from "../build/providers/ollama-provider.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { edit, emptyDraft, printable, wrap } from "../build/terminal/editor.js";
 import { answerLines } from "../build/terminal/answer.js";
@@ -38,6 +39,58 @@ test("informational feedback is not rendered as an error state", () => {
   assert.match(conversation.feedback, /Pinned fixture/);
   conversation.report(new Error("provider unavailable"));
   assert.equal(conversation.feedbackTone, "error");
+});
+
+test("permission tiers remember only an approved session route and keep tool prompts separate", async () => {
+  const c = new Conversation("/workspace", "/state", "work");
+  const remote = { sessionId: "one", target: { destination: "https://api.openai.com", model: "fixture" }, preview: {} };
+  const command = { sessionId: "one", capabilityType: "run", target: { command: "fixture" } };
+  const decide = async (request, allow, trust = false) => {
+    const pending = c.hooks.approve(request, signal);
+    assert.equal(c.decision.trustRoute, trust);
+    if (allow) c.decision.yes(); else c.decision.no();
+    assert.equal(await pending, allow ? "allow" : "deny");
+  };
+  assert.equal(c.permissionTier, 2);
+  await decide(remote, true);
+  await decide(remote, false);
+  c.permissions("1");
+  await decide(remote, false, true);
+  await decide(remote, true, true);
+  assert.equal(await c.hooks.approve({ ...remote, preview: { messages: ["next"] } }, signal), "allow");
+  assert.equal(c.decision, undefined);
+  await decide(command, false);
+  await decide({ ...remote, sessionId: "two" }, false, true);
+  await decide({ ...remote, target: { ...remote.target, model: "other" } }, false, true);
+  await decide({ ...remote, target: { ...remote.target, destination: "https://other.invalid" } }, false, true);
+  c.provider = "different-provider";
+  await decide(remote, false, true);
+  c.provider = undefined;
+  c.newSession();
+  await decide(remote, false, true);
+  c.permissions("2");
+  await decide(remote, false);
+  assert.throws(() => c.permissions("-1"), /Use \/permissions/);
+});
+
+test("YOLO needs confirmation and does not retry unknown command outcomes", async () => {
+  const c = new Conversation("/workspace", "/state", "personal");
+  c.permissions("0");
+  c.sheet.choices[0].choose();
+  assert.equal(c.permissionTier, 2);
+  c.permissions("0");
+  c.sheet.choices[1].choose();
+  assert.equal(c.permissionTier, 0);
+  for (const request of [{ target: { model: "fixture", destination: "https://api.openai.com" }, preview: {} },
+    { capabilityType: "run", target: {} }, { capabilityType: "write", target: {} }]) {
+    assert.equal(await c.hooks.approve({ sessionId: "s", ...request }, signal), "allow");
+    assert.equal(c.decision, undefined);
+  }
+  const retry = c.hooks.recoverCommand({ target: {} }, signal);
+  c.decision.no();
+  assert.equal(await retry, "skip");
+  c.queued.push("queued");
+  assert.throws(() => c.permissions("1"), /Finish the current operation/);
 });
 
 test("routing is deterministic, capability/context filtered, and a pin does not fall back", async () => {
@@ -71,7 +124,7 @@ test("routing is deterministic, capability/context filtered, and a pin does not 
   assert.deepEqual(taskCapabilities("Continue, por favor", ["read", "edit"]), ["read", "edit"]);
 });
 
-test("trusted binding persists and work never discovers remote models", async () => {
+test("trusted binding persists and work does not discover remote models by default", async () => {
   const { workspace, state } = await dirs();
   await writeFile(join(state, "config.json"), JSON.stringify({ models: [
     { ...model("cloud", ["read"], true).model },
@@ -91,7 +144,276 @@ test("trusted binding persists and work never discovers remote models", async ()
   await assert.rejects(openDailyApplication(workspace, join(workspace, "state")), /outside the workspace/);
 });
 
-test("routed handoff previews context before invoking a cloud transport", async () => {
+test("work can sign in and discover OpenAI models using its own host ID", async (t) => {
+  const { workspace, state } = await dirs();
+  t.after(() => rm(dirname(state), { recursive: true, force: true }));
+  const workId = "urn:uuid:11111111-1111-4111-8111-111111111111";
+  await writeFile(join(state, "config.json"), JSON.stringify({
+    models: [model("cloud", ["read"], true).model],
+    profiles: {
+      personal: { openAIHostId: "urn:uuid:22222222-2222-4222-8222-222222222222" },
+      work: { allowRemoteInference: true, openAIHostId: workId },
+    },
+  }));
+  const login = t.mock.method(OpenAILogin.prototype, "login", async function () {
+    assert.equal(this.hostId, workId);
+    return true;
+  });
+  const discover = t.mock.method(OpenAILogin.prototype, "discover", async function () {
+    assert.equal(this.hostId, workId);
+    return [{ id: "cloud" }];
+  });
+  const daily = await openDailyApplication(workspace, state, "work");
+  t.after(() => daily.client.close());
+  assert.deepEqual(await daily.client.login(signal), [{ id: "cloud" }]);
+  assert.deepEqual((await daily.client.models(signal)).map(({ reason }) => reason), [undefined]);
+  assert.equal(login.mock.callCount(), 1);
+  assert.equal(discover.mock.callCount(), 3);
+});
+
+test("TUI ChatGPT settings persist only for the active profile and apply immediately", async (t) => {
+  const { workspace, state } = await dirs();
+  const file = join(state, "config.json");
+  const personal = { allowRemoteInference: false, commands: "disabled" };
+  await writeFile(file, JSON.stringify({ models: [], profiles: { personal, work: { approveWrites: true } } }));
+  const conversation = new Conversation(workspace, state, "work");
+  t.after(async () => { await conversation.shutdown(); await rm(dirname(state), { recursive: true, force: true }); });
+  const local = new Conversation(workspace, state);
+  await assert.rejects(local.chatGPT(), /Choose personal or work/);
+  local.permissions("1");
+  await local.bind("work");
+  assert.equal(local.permissionTier, 2);
+  await local.shutdown();
+  await conversation.chatGPT();
+  await conversation.sheet.choices.find(({ label }) => label.startsWith("Remote inference")).choose();
+  await conversation.sheet.choices.find(({ label }) => label.startsWith("Edit OpenAI")).choose();
+  assert.throws(() => conversation.sheet.prompt("invalid"), /valid UUID/);
+  const id = "11111111-1111-4111-8111-111111111111";
+  await conversation.sheet.prompt(id);
+  assert.deepEqual(conversation.client.chatGPTSettings, { allowRemoteInference: true, openAIHostId: `urn:uuid:${id}` });
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), {
+    models: [], profiles: { personal, work: { approveWrites: true, ...conversation.client.chatGPTSettings } },
+  });
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+});
+
+test("concurrent ChatGPT settings saves merge updates from two bound workspaces", async (t) => {
+  const { workspace, state } = await dirs();
+  t.after(() => rm(dirname(state), { recursive: true, force: true }));
+  const otherWorkspace = join(dirname(state), "other");
+  await mkdir(otherWorkspace);
+  const personal = await openDailyApplication(workspace, state, "personal");
+  const work = await openDailyApplication(otherWorkspace, state, "work");
+  const workId = "urn:uuid:11111111-1111-4111-8111-111111111111";
+  await Promise.all([
+    personal.client.saveChatGPTSettings({ allowRemoteInference: true }),
+    work.client.saveChatGPTSettings({ openAIHostId: workId }),
+  ]);
+  assert.deepEqual(JSON.parse(await readFile(join(state, "config.json"), "utf8")), {
+    models: [], profiles: { personal: { allowRemoteInference: true }, work: { openAIHostId: workId } },
+  });
+});
+
+test("ChatGPT discovery, TUI configuration and text streaming without tools", async (t) => {
+  const { workspace, state } = await dirs();
+  const conversation = new Conversation(workspace, state, "work");
+  t.after(async () => { await conversation.shutdown(); await rm(dirname(state), { recursive: true, force: true }); });
+  await writeFile(join(state, "config.json"), JSON.stringify({ models: [], profiles: {
+    work: { allowRemoteInference: true, openAIHostId: "urn:uuid:11111111-1111-4111-8111-111111111111" },
+  } }));
+  let connected = false;
+  const credentials = t.mock.method(OpenAILogin.prototype, "activeSession", async () => connected ? ({
+    scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
+  }) : undefined);
+  const sent = [];
+  let catalogue = new Response(null, { status: 403 });
+  const transport = t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (input === "https://api.openai.com/v1/models") return catalogue.clone();
+    assert.equal(input, "https://api.openai.com/v1/responses");
+    sent.push(JSON.parse(init.body));
+    return new Response('data: {"type":"response.output_text.delta","delta":"Olá!"}\n\n' +
+      'data: {"type":"response.completed"}\n\n');
+  });
+  await conversation.models();
+  assert.match(conversation.client.chatGPTDiscovery, /No active ChatGPT session/);
+  assert.equal(transport.mock.callCount(), 0);
+  connected = true;
+  await conversation.models();
+  assert.match(conversation.client.chatGPTDiscovery, /HTTP 403/);
+  catalogue = Response.json({ data: [] });
+  await conversation.models();
+  assert.match(conversation.client.chatGPTDiscovery, /No models returned/);
+  catalogue = Response.json({ models: [{ visibility: "list" }] });
+  await conversation.models();
+  assert.match(conversation.client.chatGPTDiscovery, /invalid model catalogue/);
+  catalogue = Response.json({ models: [
+    { visibility: "hide", slug: "hidden-chat", display_name: "Hidden" },
+    { visibility: "list", slug: "fixture-chat", display_name: "Example Chat" },
+    { visibility: "list", slug: "fixture-second" },
+  ] });
+  await conversation.models();
+  assert.deepEqual(conversation.sheet.choices.filter(({ label }) => label.includes("add for chat")).map(({ label }) => label),
+    ["openai · Example Chat · add for chat (no tools)", "openai · fixture-second · add for chat (no tools)"]);
+  await conversation.sheet.choices.find(({ label }) => label.includes("add for chat")).choose();
+  await conversation.sheet.prompt("");
+  const pin = conversation.pin;
+  assert.ok(pin);
+  const { client } = await openDailyApplication(workspace, state);
+  t.after(() => client.close());
+  const selection = (await client.models(signal))[0];
+  assert.equal(selection.model.key, pin);
+  assert.equal(selection.model.chatOnly, true);
+  assert.deepEqual(selection.model.tested, []);
+  await assert.rejects(client.run({ instruction: "Olá" }, undefined, undefined, signal, () => {}), /select this chat-only model explicitly/);
+  const denied = await client.run({ instruction: "Olá", approve: () => "deny" }, undefined, pin, signal, () => {});
+  assert.equal(denied.reason, "provider_denied");
+  assert.equal(sent.length, 0);
+  let session;
+  conversation.permissions("1");
+  let prompts = 0;
+  const approve = (request, signal) => {
+    const result = conversation.hooks.approve(request, signal);
+    if (conversation.decision) {
+      prompts++;
+      assert.equal(conversation.decision.trustRoute, true);
+      conversation.decision.yes();
+    }
+    return result;
+  };
+  const first = await client.run({ instruction: "Olá", approve }, undefined, pin, signal, (route) => { session = route.session; });
+  assert.equal(first.answer, "Olá!");
+  const followup = await client.run({ instruction: "E agora?", approve }, session, pin, signal, () => {});
+  assert.equal(followup.answer, "Olá!");
+  assert.equal(prompts, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].model, "fixture-chat");
+  assert.equal(sent[0].tools, undefined);
+  assert.match(sent[0].instructions, /chat-only mode/);
+  assert.ok(sent[1].input.some(({ role, content }) => role === "assistant" && content === "Olá!"));
+  assert.ok(credentials.mock.callCount() > 0);
+});
+
+test("ChatGPT enables the shared native and add-on tools after an account-bound function test", async (t) => {
+  const { workspace, state } = await dirs();
+  const ui = new Conversation(workspace, state, "work");
+  t.after(async () => { await ui.shutdown(); await rm(dirname(state), { recursive: true, force: true }); });
+  const cloud = { ...model("cloud", [], true).model, chatOnly: true };
+  await writeFile(join(workspace, "README.md"), "fixtureneedle");
+  await writeFile(join(state, "config.json"), JSON.stringify({ models: [cloud], profiles: {
+    work: { allowRemoteInference: true, openAIHostId: "urn:uuid:11111111-1111-4111-8111-111111111111" },
+  } }));
+  let account = "fixture-account", invalidProbe = true;
+  t.mock.method(OpenAILogin.prototype, "activeSession", async () => ({
+    clientId: account, scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
+  }));
+  const complete = { type: "response.completed" };
+  const delta = (text) => ({ type: "response.output_text.delta", delta: text });
+  const sse = (...events) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  const call = (name, args, id = name) => ({ type: "response.output_item.done", item: {
+    type: "function_call", namespace: "vain", name, arguments: JSON.stringify(args), call_id: id,
+  } });
+  const outbound = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "https://api.openai.com/v1/models") return Response.json({ models: [{ visibility: "list", slug: "cloud" }] });
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    const body = JSON.parse(init.body);
+    outbound.push(body);
+    const outputs = body.input.filter(({ type }) => type === "function_call_output");
+    const names = body.tools?.[0]?.tools.map(({ name }) => name) ?? [];
+    if (names.includes("vain_check")) {
+      assert.deepEqual(names, ["vain_check"]);
+      assert.doesNotMatch(JSON.stringify(body), /fixtureneedle/);
+      return invalidProbe ? sse(delta("no call"), complete) : sse(call("vain_check", {}), complete);
+    }
+    if (outputs[0]?.call_id === "vain_check") {
+      assert.equal(outputs[0].output, "vain_probe_ok");
+      assert.equal(body.input.find(({ type }) => type === "function_call").namespace, "vain");
+      return sse(delta("vain_probe_ok"), complete);
+    }
+    if (!outputs.length) {
+      assert.ok(names.includes("read") && names.includes("vain_search"));
+      return sse(call("read", { path: "README.md" }), call("vain_search", { query: "fixtureneedle" }), complete);
+    }
+    return sse(delta("used both tools"), complete);
+  });
+  await ui.models();
+  const addons = await ui.client.addons();
+  const { digest } = (await addons.catalog()).find(({ manifest }) => manifest.id === "vain-search");
+  await (await addons.review("install", "vain-search", { catalog: true, digest })).apply("allow");
+  addons.grant("vain-search", "search:.", true);
+  const manage = () => ui.sheet.choices.find(({ label }) => label.includes("manage function tools")).choose();
+  await manage();
+  assert.equal(outbound.length, 0);
+  const enable = () => ui.sheet.choices.find(({ label }) => label.startsWith("Test and enable")).choose();
+  await assert.rejects(enable(), /expected synthetic function call/);
+  assert.equal(JSON.parse(await readFile(join(state, "config.json"), "utf8")).models[0].chatOnly, true);
+  invalidProbe = false;
+  await ui.models(); await manage(); await enable();
+  assert.equal(ui.pin, "cloud");
+  await assert.rejects(ui.client.run({ instruction: "Read README" }, undefined, undefined, signal, () => {}), /select this function-verified model explicitly/);
+  const outcome = await ui.client.run({ instruction: "Read README", approve: () => "allow" }, undefined, "cloud", signal, () => {});
+  assert.equal(outcome.answer, "used both tools");
+  const replay = outbound.at(-1).input;
+  const outputs = replay.filter(({ type }) => type === "function_call_output");
+  assert.equal(outputs.length, 2);
+  const resultFor = (name) => {
+    const request = replay.find((item) => item.type === "function_call" && item.name === name);
+    assert.equal(request.namespace, "vain");
+    return outputs.find(({ call_id }) => call_id === request.call_id).output;
+  };
+  assert.match(resultFor("read"), /fixtureneedle/);
+  assert.match(resultFor("vain_search"), /README.md/);
+  const toolArgs = { read: { path: "README.md" }, vain_search: { query: "fixtureneedle" } };
+  const localProvider = new OllamaProvider({}, async (url, init) => {
+    assert.equal(String(url), "http://127.0.0.1:11434/api/chat");
+    const body = JSON.parse(init.body);
+    const outputs = body.messages.filter(({ role }) => role === "tool");
+    if (!outputs.length) {
+      const names = body.tools.map(({ function: tool }) => tool.name);
+      assert.ok(names.includes("read") && names.includes("vain_search"));
+      return Response.json({ message: { tool_calls: Object.entries(toolArgs).map(([name, args]) =>
+        ({ function: { name, arguments: args } })) }, done: true });
+    }
+    assert.equal(outputs.length, 2);
+    assert.match(JSON.stringify(outputs), /fixtureneedle/);
+    assert.match(JSON.stringify(outputs), /README.md/);
+    return Response.json({ message: { content: "used both tools locally" }, done: true });
+  });
+  const local = await createCodingApplication({ workspace, profile: { kind: "work" }, provider: localProvider, addons });
+  t.after(() => local.close());
+  assert.equal((await local.runTurn({ instruction: "Read README", model: "fixture", sessionId: "local-tool-test" })).answer,
+    "used both tools locally");
+  addons.grant("vain-search", "search:.", false);
+  let deniedSession;
+  await ui.client.run({ instruction: "Read README", approve: () => "allow" }, undefined, "cloud", signal,
+    ({ session }) => { deniedSession = session; });
+  const { events } = await ui.client.historyPage(deniedSession);
+  const search = events.find(({ type, data }) => type === "tool-call" && data.toolName === "vain_search");
+  assert.ok(search);
+  const result = events.find(({ type, callId }) => type === "tool-result" && callId === search.callId);
+  assert.equal(JSON.parse(result.data.result).code, "capability_denied");
+  const localEvents = [];
+  await local.runTurn({ instruction: "Read README", model: "fixture", sessionId: "local-tool-denied",
+    onEvent: (event) => localEvents.push(event) });
+  const localSearch = localEvents.find(({ type, data }) => type === "tool-call" && data.toolName === "vain_search");
+  const localResult = localEvents.find(({ type, callId }) => type === "tool-result" && callId === localSearch?.callId);
+  assert.equal(JSON.parse(localResult.data.result).code, "capability_denied");
+  const reopened = await openDailyApplication(workspace, state);
+  t.after(() => reopened.client.close());
+  const [option] = await reopened.client.models(signal);
+  assert.equal(option.model.functionTools, true);
+  assert.deepEqual(option.model.tested, []);
+  assert.match(option.reason, /validate function tools/);
+  account = "other-fixture-account";
+  await assert.rejects(ui.client.run({ instruction: "Read README" }, undefined, "cloud", signal, () => {}), /validate function tools/);
+  await ui.models(); await manage();
+  const before = outbound.length;
+  await ui.sheet.choices.find(({ label }) => label === "Switch back to chat only").choose();
+  assert.equal(outbound.length, before);
+  assert.equal(JSON.parse(await readFile(join(state, "config.json"), "utf8")).models[0].chatOnly, true);
+});
+
+test("work with remote inference enabled previews handoff context before invoking a cloud transport", async () => {
   const { workspace, state } = await dirs();
   const local = new ScriptedProvider([[{ type: "delta", content: "local answer" }, { type: "complete" }]]);
   const sent = [];
@@ -101,7 +423,7 @@ test("routed handoff previews context before invoking a cloud transport", async 
       return new Response('data: {"type":"response.output_text.delta","delta":"cloud answer"}\n\n' +
         'data: {"type":"response.completed"}\n\n');
     });
-  const app = await createCodingApplication({ workspace, database: join(state, "db"), profile: { kind: "personal", allowRemoteInference: true },
+  const app = await createCodingApplication({ workspace, database: join(state, "db"), profile: { kind: "work", allowRemoteInference: true },
     provider: local, modelBudgets: { local: budget } });
   try {
     const sessionId = await app.createSession();

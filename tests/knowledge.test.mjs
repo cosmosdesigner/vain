@@ -189,7 +189,7 @@ test("mixed request can invoke the bounded tool, then return to normal four-tool
   assert.match(requests[0].messages[0].content, /"scope":"version"/);
   assert.equal(JSON.parse(requests[1].messages.at(-1).content).fact.source, "package");
   await run("Read the fixture");
-  assert.equal(requests[2].tools.length, 5);
+  assert.equal(requests[2].tools.length, 6);
   assert.doesNotMatch(requests[2].messages[0].content, /Vain facts/);
 });
 
@@ -234,7 +234,7 @@ test("Auto skips unavailable model; observations survive questions but not other
     (cancel ?? new AbortController()).signal, info => routed(info.session));
   assert.equal((await run("Explica esta função", undefined, undefined, id => first = id)).status, "completed");
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].tools.length, 5);
+  assert.equal(requests[0].tools.length, 6);
   const a = client.inspection(first, "beta");
   assert.equal(a.inspect("model").value.effective, "alpha");
   assert.equal(a.inspect("model").value.requested, "beta");

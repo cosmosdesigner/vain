@@ -124,9 +124,16 @@ export interface TurnDiagnostics {
   callLimit: number;
   phase: "host" | "approval" | "inference" | "tool";
   lastOperation?: "approval" | "inference" | "tool";
-  pendingStop?: "tool_call_budget";
+  pendingStop?: "tool_call_budget" | "stagnant_inspection";
   rejectedContextTokens?: number;
+  rootListingRecoveryAttempted?: boolean;
   usage?: { input: number; output: number; reportedRounds: number };
+  context?: {
+    total: number; tools: number; instructions: number; history: number;
+    budget: number; reserve: number;
+    checkpointResults: number; retainedPairs: number; duplicateGroups: number;
+    usage?: { input: number; output: number };
+  };
 }
 
 export type RunEventType =
@@ -145,19 +152,49 @@ export type RunEventType =
   | "complete"
   | "error";
 
+export interface ExpectedCheck {
+  command: string;
+  args: string[];
+  paths: string[];
+}
+
+export interface WorkPlan {
+  objective: string;
+  constraints: string[];
+  checks: ExpectedCheck[];
+}
+
+export interface CheckEvidence {
+  inputs: { path: string; fingerprint: string; editId?: string }[];
+  stable: boolean;
+}
+
+export interface WorkSummary {
+  state: "unchanged" | "changed_verified" | "changed_unverified" | "blocked_or_interrupted";
+  verification: "not_applicable" | "verified" | "unverified";
+  files: string[];
+  checks: { status: "not_run" | "passed" | "failed" | "cancelled" | "stale" | "unknown" | "unavailable";
+    check: ExpectedCheck; callId?: string; code?: string }[];
+  unknownEffects: boolean;
+  untrackedCommands: boolean;
+  nextStep?: string;
+}
+
 export type RunEventData =
   | { delta: string }
   | { toolName: string; argumentsRaw: string; index?: number }
-  | { result: string; target?: Record<string, unknown>; outputRef?: { id: string; bytes: number }; elapsedMs?: number }
+  | { result: string; target?: Record<string, unknown>; outputRef?: { id: string; bytes: number }; elapsedMs?: number; checkEvidence?: CheckEvidence }
   | { request: PolicyDecisionRequest & { callId?: string; target: Record<string, unknown> }; decision: Decision }
   | { toolName: string; target: Record<string, unknown>; intent?: Record<string, unknown> }
   | { channel: "stdout" | "stderr"; text: string; outputRef?: { id: string; bytes: number } }
   | { instruction: string; workspace: string; profile: string; provider: string; model: string;
-      destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string; continuedFrom?: string }
+      destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string; continuedFrom?: string;
+      plan?: WorkPlan }
   | { round: number }
   | { through: string; summary: string }
   | { target: Record<string, unknown>; resolution: "outcome_unknown" | "skip" | "retry"; retryCallId?: string }
-  | { status: "completed" | "blocked" | "failed" | "cancelled"; reason: string; rounds: number; calls: number }
+  | { status: "completed" | "blocked" | "failed" | "cancelled"; reason: string; rounds: number; calls: number; work?: WorkSummary }
+  | { work: WorkSummary; pauseReason: string }
   | { message: string; code?: string };
 
 // =============================================================================

@@ -60,6 +60,17 @@ to silently change it.
   New turns record elapsed and active time, model/tool/approval time, first
   model output, repeat inspections, recoveries and reported token counts.
   Open the completion row in `/details` to inspect these counters there as well.
+- `/context` reads the latest actual request recorded in the loaded conversation
+  without contacting a provider. It shows the byte-based estimate (not a token
+  count), effective budget and response reserve, tool definitions, system
+  and user instructions, history/results and framing, and evidence covered by
+  compaction.
+  Provider-reported tokens are shown separately when available.
+- A smaller-context handoff keeps user instructions, decisions, edits and failed
+  checks, and retains a recent call/result pair when it fits. If no pair fits,
+  the request explicitly marks compaction and carries the recorded facts; the
+  original history stays local. If those facts cannot fit with the configured
+  tools and reserve, choose a larger-context model before retrying.
 - Ask “Show me the contents of `index.html`” or “Mostra-me o ficheiro `index.html`”
   to preview a text file directly in the conversation. Quote paths with spaces.
   For the next page, say “Show `index.html` from line 201”. `/show PATH` remains
@@ -67,8 +78,9 @@ to silently change it.
   sent to a model. The preview
   shows its line range and uses the same path and size limits as `read`.
   This local preview is not saved with the model's session.
-- Approval displays the operation and its scope. Ctrl+Y allows once and Ctrl+N
-  denies; Ctrl+O reopens the details. For an unknown command outcome on resume,
+- Approval displays the operation and its scope. Ctrl+Y allows once at tier 2;
+  at tier 1 a remote approval also covers later sends to that model and destination
+  in this conversation. Ctrl+N denies; Ctrl+O reopens the details. For an unknown command outcome on resume,
   Ctrl+Y requests a separately approved retry; Ctrl+N skips it. Escape dismisses
   detail first, otherwise interrupts; Ctrl+C interrupts an active turn directly
   and exits when idle.
@@ -132,13 +144,16 @@ can be recovered by a different successful read when the missing filename
 was not named in the request. Failed commands, denied access and unknown
 write outcomes are not cleared by unrelated successful tools.
 
-Remote destinations are blocked by default and always blocked under work.
-Personal `allowRemoteInference: true` allows HTTPS candidates, but each request
-still requires consent to the displayed destination and outbound context.
+Remote destinations are blocked by default and always blocked in local mode.
+Setting `allowRemoteInference: true` in `personal` or `work` allows HTTPS candidates.
+By default, each request requires consent to the displayed destination and outbound context.
+In the TUI, `/permissions 1` remembers an approved remote model and destination for
+the conversation; `/permissions 0` confirms automatic sends, commands and writes
+for this launch. `/permissions 2` restores the default.
 Changing backend happens only at a turn boundary (paired historical calls and
 results are carried together in portable history). OpenAI uses the existing
 adapter and requires an eligible login and its matching `openAIHostId` under
-`profiles.personal`. Milestone 6 does not implement login, Keychain migration
+the active profile. Milestone 6 does not implement login, Keychain migration
 or account management. A successful discovery is not evidence that editing
 works. No provider, repository scan or add-on runtime starts on ordinary launch.
 
@@ -206,7 +221,7 @@ tool-tested model and template on numeric loopback, set its `llama-server`
 catalogue entry to the actual endpoint, model ID and context, and repeat the
 DTO fixture prompt in a clean personal workspace. For OpenAI, first provision
 an eligible account in the existing adapter with the matching host ID; add the
-tested model and enable `allowRemoteInference` in the personal profile. Use
+tested model and enable `allowRemoteInference` in the active profile. Use
 only the synthetic fixture and review the outbound context before each allow
 decision. Node 26 packaging is for the planned release environment; rerun the
 same checks under Node 26 when it is provisioned on this Mac.
@@ -247,11 +262,26 @@ queries remain. A trusted host passes a session-bound `Inspector` to
 not add a guest capability. No query accepts a session ID or filesystem path.
 ### Continuing partial work
 
-Use `/continue` after an execution budget, provider idle timeout, or stagnant
-investigation stops a turn. It starts a linked turn in the same session with a
+Use `/continue` after an execution budget, provider idle timeout, stagnant
+investigation, missing final answer, or incomplete required check stops a turn.
+It starts a linked turn in the same session with a
 fresh budget and keeps the original turn unchanged. `/resume` still recovers
 an active turn. Continuation refuses unconfirmed side effects; use `/models`
 to select a backend for the new turn. Normal provider and tool approvals apply.
+
+For work with an explicit acceptance check, add a line to the original request:
+`` Verify src/widget.ts,tests/widget.test.ts with `node --test tests/widget.test.ts`. ``
+List the workspace-relative text files the check covers and depends on. Use
+literal, whitespace-separated arguments and run from the workspace root; Vain
+does not interpret shell syntax. The command still requires normal approval.
+Use at most eight checks with at most eight paths per check.
+Without a declared scope, a command exit is recorded but does not verify edits.
+
+`/summary` separates recorded changes, scoped verification, and interrupted
+work. Checks apply only to the scoped file contents and versions observed at
+execution; later edits can make a passing check stale. A failed check is not a
+cancelled check, and an unknown effect must be inspected before trying again.
+Verification does not certify unlisted dependencies or external effects.
 
 Identical successful inspection groups in a read-only stretch can be omitted
 from the model request. The complete journal remains available locally.

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" role="img" aria-label="VAIN cartão de lançamento (feed)">
+  <!-- Feed post 1200x675 (16:9) -->
+  <rect width="1200" height="675" fill="#09090B"/>
+  <!-- grid: 12 col -->
+  <g stroke="#18181B" stroke-width="1">
+    <line x1="100" y1="0" x2="100" y2="675"/>
+    <line x1="1100" y1="0" x2="1100" y2="675"/>
+    <line x1="0" y1="80" x2="1200" y2="80"/>
+    <line x1="0" y1="595" x2="1200" y2="595"/>
+  </g>
+  <!-- mark -->
+  <g transform="translate(120 160)">
+    <path d="M 24 24 L 74 138 L 56 138 L 6 24 Z" fill="#C6FF00"/>
+    <path d="M 104 24 L 54 138 L 72 138 L 122 24 Z" fill="#F4F4F5"/>
+    <rect x="32" y="150" width="72" height="12" fill="#C6FF00"/>
+  </g>
+  <!-- headline -->
+  <g font-family="'Space Grotesk', sans-serif" font-weight="700">
+    <text x="300" y="250" font-size="72" fill="#F4F4F5">Your terminal.</text>
+    <text x="300" y="330" font-size="72" fill="#C6FF00">Amplified.</text>
+  </g>
+  <!-- terminal strip -->
+  <g>
+    <rect x="300" y="380" width="780" height="120" rx="12" fill="#18181B"/>
+    <text x="324" y="432" font-family="'JetBrains Mono', monospace" font-size="24" fill="#F4F4F5">$ vain --ship</text>
+    <text x="324" y="472" font-family="'JetBrains Mono', monospace" font-size="24" fill="#C6FF00">think it. ship it._</text>
+  </g>
+  <!-- footer -->
+  <text x="120" y="640" font-family="'JetBrains Mono', monospace" font-size="20" letter-spacing="6" fill="#71717A">VAIN® — NOISE ↓ CODE ↑</text>
+  <text x="1080" y="640" text-anchor="end" font-family="'JetBrains Mono', monospace" font-size="20" letter-spacing="4" fill="#71717A">v0.3.0</text>
+</svg>

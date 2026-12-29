@@ -11,18 +11,19 @@ async function main() {
     const { values } = parseArgs({ args: process.argv.slice(3), options: {
       profile: { type: "string" }, "state-dir": { type: "string" },
     } });
-    if (values.profile && values.profile !== "personal") throw new Error("ChatGPT login requires --profile personal");
-    const { openDailyConfig } = await import("../host/daily-config.js");
+    const { isProfile, openDailyConfig } = await import("../host/daily-config.js");
+    if (values.profile !== undefined && !isProfile(values.profile)) throw new Error("Use --profile personal or work");
     const { OpenAILogin } = await import("../providers/openai-login.js");
     const state = await openDailyConfig(stateDirectory(values["state-dir"]), realpathSync(process.cwd()), { readOnly: process.argv[2] === "logout" });
-    const personal = state.config.profiles?.personal;
-    if (process.argv[2] === "logout" && process.platform === "darwin" && !personal?.openAIHostId) {
-      throw new Error("Configure the original profiles.personal.openAIHostId to remove its Keychain entry.");
+    const kind = values.profile ?? state.binding ?? "personal";
+    const profile = state.config.profiles?.[kind];
+    if (process.argv[2] === "logout" && !profile?.openAIHostId) {
+      throw new Error(`Configure the original profiles.${kind}.openAIHostId to remove its local login.`);
     }
-    if (process.argv[2] === "login" && (!personal?.allowRemoteInference || !personal.openAIHostId)) {
-      throw new Error("Enable personal cloud inference and configure profiles.personal.openAIHostId first.");
+    if (process.argv[2] === "login" && (!profile?.allowRemoteInference || !profile.openAIHostId)) {
+      throw new Error(`Enable profiles.${kind}.allowRemoteInference and configure profiles.${kind}.openAIHostId first.`);
     }
-    const login = new OpenAILogin(undefined, personal?.openAIHostId);
+    const login = new OpenAILogin(undefined, profile?.openAIHostId);
     if (process.argv[2] === "login") {
       const granted = await login.login();
       if (!granted) throw new Error("ChatGPT plan access was not granted; no models are available.");
@@ -60,8 +61,8 @@ async function main() {
 Run in a repository with an interactive terminal. In Vain, type /help or /addons.
       --scrollback writes answers to the terminal history for native scrolling.
   vain --version
-  vain login [--profile personal] [--state-dir DIR]
-  vain logout [--profile personal] [--state-dir DIR]
+  vain login [--profile personal|work] [--state-dir DIR]
+  vain logout [--profile personal|work] [--state-dir DIR]
   vain doctor [--profile personal|work] [--state-dir DIR]
 vain addons list | info ID | inspect PATH | install PATH | update PATH | rollback ID
 vain addons enable ID | disable ID | remove ID | grant ID SCOPE | revoke ID SCOPE | invoke ID COMMAND JSON

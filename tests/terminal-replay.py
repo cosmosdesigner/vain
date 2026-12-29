@@ -226,11 +226,12 @@ def continue_partial(binary, root, port):
     settings["turnBudget"] = {"modelRounds": 2}
     path.write_text(json.dumps(settings))
     t = Terminal(binary, workspace, state, root / "continue-network",
-                 ("--profile", "personal", "--model", "fixture-auto"))
+                 ("--profile", "personal", "--model", "fixture-auto"), details=False)
     try:
         t.ready()
         t.send("Edit the partial continuation fixture.\r")
-        t.wait("model_round_budget")
+        t.wait("Turn blocked · model round budget")
+        t.wait("/details · /models")
         t.send("/continue\r")
         t.wait("Linked continuation verified.")
         t.close()
@@ -450,6 +451,12 @@ def dto(binary, root, port, live=None, modes=("auto", "pin"), wire_summary=False
             return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         try:
             t.ready()
+            if not live:
+                t.command("/context")
+                t.wait("No model request estimate recorded")
+                assert not log.exists()
+                t.send(ESC)
+                t.wait(lambda screen: "Model context" not in screen)
             started = time.perf_counter()
             t.command(INSTRUCTION)
             route_seen = None
@@ -480,6 +487,17 @@ def dto(binary, root, port, live=None, modes=("auto", "pin"), wire_summary=False
                 t.wait("Turn summary")
                 t.wait(re.compile(r"Model .*tools .*approval ").search)
                 t.wait(re.compile(r"Rounds \d+/\d+ · calls \d+/\d+").search)
+                t.send(ESC)
+                t.wait(lambda screen: "Turn summary" not in screen)
+                network = log.read_bytes()
+                t.command("/context")
+                t.wait("Estimated input:")
+                t.wait("response reserve: 4096")
+                t.wait("system and user instructions:")
+                t.wait("History, results and framing:")
+                t.wait("Compaction checkpoint covers 0 results")
+                t.wait("Provider-reported usage: 123 input / 9 output tokens")
+                assert log.read_bytes() == network
             result = t.close()
         except AssertionError:
             observed = diff()
@@ -618,8 +636,17 @@ def answer_view(binary, root, port):
         assert "# Conversation" not in t.screen.text()
         t.send(PGDN)
         t.wait("Models and sessions")
-        t.send(PGDN)
-        t.wait("Tools and diagnostics")
+        def sheet_offset(screen):
+            position = re.search(r"\bscroll (\d+)/\d+\b", screen)
+            return int(position[1]) if position else 0
+        assert sheet_offset(t.screen.text()) > 1
+        for _ in range(5):
+            if "Tools and diagnostics" in t.screen.text():
+                break
+            previous = sheet_offset(t.screen.text())
+            t.send(PGDN)
+            t.wait(lambda screen: sheet_offset(screen) > previous)
+        assert "Tools and diagnostics" in t.screen.text(), t.screen.text()
         t.send(ESC)
         t.wait(lambda screen: "Keys and commands" not in screen)
         t.command("Read the presentation fixture")
@@ -675,15 +702,32 @@ def answer_view(binary, root, port):
         assert "? run · awaiting approval · node" in t.screen.text()
         t.send(b"\x0e")  # Deny rather than executing the command.
         t.wait("Approval declined.")
-        t.wait("/details.")
+        t.wait("Turn blocked · unresolved tool failures")
         t.wait("Last tool failure")
-        t.wait("× run · denied")
-        failed_row = next(i for i, line in enumerate(t.screen.text().splitlines(), 1) if "× run · denied" in line)
+        t.wait("× run · denied · node --version")
+        t.wait(re.compile(r"Review the last operation in\s+/summary\s+before deciding what to retry").search)
+        failed_row = next(i for i, line in enumerate(t.screen.text().splitlines(), 1) if "× run · denied · node --version" in line)
         t.send(f"\x1b[<0;2;{failed_row}M\x1b[<0;2;{failed_row}m")
         t.wait("run detail")
         t.send(ESC)
         t.wait(lambda screen: "run detail" not in screen)
         assert not re.search(activity, t.screen.text(), re.MULTILINE)
+        t.command("/summary")
+        t.wait("Turn summary")
+        t.wait("blocked · unresolved_tool_failures")
+        t.wait("Blocked or interrupted")
+        def summary_shows_denial(screen):
+            return ("Commands:" in screen and "node --version · denied" in screen
+                    and "No command exit recorded" in screen)
+        for _ in range(4):
+            if summary_shows_denial(t.screen.text()):
+                break
+            previous = sheet_offset(t.screen.text())
+            t.send(PGDN)
+            t.wait(lambda screen: sheet_offset(screen) > previous)
+        assert summary_shows_denial(t.screen.text()), t.screen.text()
+        t.send(ESC)
+        t.wait(lambda screen: "Turn summary" not in screen)
         t.command("Run the slow presentation fixture")
         t.wait("Approve run")
         t.wait('"node"')

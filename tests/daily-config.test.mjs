@@ -26,6 +26,21 @@ const load = async (t, think) => {
   return openDailyConfig(state, workspace);
 };
 
+test("strict schema permits empty tested arrays only for chat-only OpenAI models", async (t) => {
+  const { workspace, state } = await fixture(t);
+  const check = async (overrides) => {
+    await writeFile(join(state, "config.json"), JSON.stringify({ models: [model(overrides)] }));
+    return openDailyConfig(state, workspace);
+  };
+  const chat = { runtime: "openai", chatOnly: true, tested: [] };
+  await check(chat);
+  await check({ runtime: "openai", tested: ["read"] });
+  for (const invalid of [{ ...chat, tested: ["read"] }, { ...chat, tested: "read" },
+    { ...chat, runtime: "ollama" }, { runtime: "openai", tested: [] }, { tested: [] }]) {
+    await assert.rejects(check(invalid), /Invalid Vain config/);
+  }
+});
+
 test("the config schema accepts boolean and string think values without length limits", async (t) => {
   for (const [label, think] of [["true", true], ["false", false], ["high", "high"], ["empty", ""], ["long", "x".repeat(33)]]) {
     const { config } = await load(t, think);

@@ -4,10 +4,10 @@ import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from ".
 import { OllamaProvider } from "../providers/ollama-provider.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
 import { SplashProvider } from "../providers/splash-provider.js";
-import { OpenAILogin } from "../providers/openai-login.js";
+import { ChatGPTDiscoveryError, OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
 import { createCodingApplication, providerPolicy, type Profile } from "./coding-application.js";
-import { openDailyConfig, type ProfileKind } from "./daily-config.js";
+import { openDailyConfig, type ChatGPTSettings, type ProfileKind } from "./daily-config.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
 import { accessSync, constants } from "node:fs";
@@ -21,7 +21,8 @@ export const metrics: Metrics = { startupRequests: 0, discoveryRequests: 0, rout
   headersMs: [], firstOutputMs: [], ollamaLoadMs: [] };
 type Provider = OllamaProvider | LlamaServerProvider | SplashProvider | OpenAILogin;
 type Entry = Candidate & { provider: Provider };
-type ModelOption = { model: CatalogModel; reason?: string; select?: () => void };
+type ModelOption = { model: CatalogModel; displayName?: string; reason?: string; select?: () => void; configureChat?: (contextTokens: number) => Promise<void>;
+  setFunctionTools?: (enable: boolean, signal: AbortSignal) => Promise<void> };
 const localModelContext = 8192;
 
 export async function openDailyApplication(workspace: string, directory: string, initialProfile?: ProfileKind) {
@@ -38,6 +39,8 @@ export async function openDailyApplication(workspace: string, directory: string,
   };
 
   function client(kind: Profile["kind"]) {
+    const config = kind === "local" ? undefined : state.config.profiles?.[kind];
+    const { openAIHostId: hostId, allowRemoteInference } = config ?? {};
     const profile: Profile = kind === "local" ? { kind, commands: "restricted" }
       : kind === "work" ? { kind, ...state.config.profiles?.work }
       : { kind, ...state.config.profiles?.personal };
@@ -56,7 +59,7 @@ export async function openDailyApplication(workspace: string, directory: string,
       workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),
     }));
     const catalog = () => populated ??= entries();
-    const configured = state.config.models;
+    let configured = state.config.models;
     let localTrial: CatalogModel | undefined;
     const assertBinding = () => kind === "local" ? state.assertUnbound() : undefined;
     const observations = new Map<string, Observation>();
@@ -84,10 +87,8 @@ export async function openDailyApplication(workspace: string, directory: string,
         ({ id: definition.name, access: "conditional" as const, reason: "addon_grants" }))];
     };
     const inspection = (session?: string, pin?: string) => inspector({
-      pin, tools, configured: kind === "personal" && !!hostId,
-      cloud: profile.kind === "personal" && !!profile.allowRemoteInference && !!hostId,
+      pin, tools, configured: !!hostId, cloud: !!openai,
     }, session ? observations.get(session) : undefined, session ? inferences.get(session) : undefined);
-    const hostId = state.config.profiles?.personal?.openAIHostId;
     const transport: typeof fetch = async (input, init) => {
       const inference = init?.method === "POST";
       const started = performance.now();
@@ -98,20 +99,27 @@ export async function openDailyApplication(workspace: string, directory: string,
       return response;
     };
     // Share login and refresh across all models, without counting OAuth as inference.
-    const openai = hostId && profile.kind === "personal" && profile.allowRemoteInference
+    const openai = hostId && allowRemoteInference
       ? new OpenAILogin(undefined, hostId, (input, init) =>
         String(input).startsWith("https://auth.openai.com/") ? fetch(input, { ...init, redirect: "error" }) : transport(input, init))
       : undefined;
     let discoveredOpenAI: CatalogModel[] = [];
+    let chatGPTDiscovery: string | undefined;
 
-    function updateDiscovery(models: { id: string }[]) {
+    const displayNames = new Map<string, string>();
+    function updateDiscovery(models: { id: string; name?: string }[]) {
+      displayNames.clear();
+      for (const { id, name } of models) if (name) displayNames.set(id, name);
+      chatGPTDiscovery = models.length ? undefined : "No models returned by the connected ChatGPT account.";
       const known = new Set(configured.filter((model) => model.runtime === "openai").map((model) => model.model));
       const keys = new Set(configured.map((model) => model.key));
       discoveredOpenAI = [];
       for (const { id } of models) {
-        const key = `openai-${id}`.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48);
+        if (id.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(id) || !id.trim()) continue;
+        const key = `openai-${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
         if (known.has(id) || keys.has(key)) continue;
         keys.add(key);
+        known.add(id);
         // Account visibility is not evidence of tool support or context capacity.
         discoveredOpenAI.push({ key, runtime: "openai", model: id, contextTokens: 0,
           reserveTokens: 0, tested: [], evidence: "Account discovery only" });
@@ -126,8 +134,8 @@ export async function openDailyApplication(workspace: string, directory: string,
           unavailable.set(model.key, "configure context and tested capabilities in config.json");
           continue;
         }
-        if (model.runtime === "openai" && (profile.kind !== "personal" || !profile.allowRemoteInference || !hostId)) {
-          unavailable.set(model.key, profile.kind !== "personal" || !profile.allowRemoteInference
+        if (model.runtime === "openai" && !openai) {
+          unavailable.set(model.key, !allowRemoteInference
             ? "profile disallows cloud" : "configure an eligible OpenAI login host ID");
           continue;
         }
@@ -138,6 +146,7 @@ export async function openDailyApplication(workspace: string, directory: string,
           : model.runtime === "splash"
             ? new SplashProvider({ baseUrl: model.endpoint }, transport)
             : openai!;
+        if (provider instanceof OpenAILogin) provider.requireToolVerification(model.model, !!model.functionTools);
         const { target, decision } = providerPolicy(provider, profile);
         if (decision === "deny") { unavailable.set(model.key, "destination denied by profile"); continue; }
         byKey.set(model.key, { model, provider, destination: String(target.destination), backend: provider.id, remote: decision === "pending" });
@@ -153,6 +162,11 @@ export async function openDailyApplication(workspace: string, directory: string,
     function checkAvailability(signal: AbortSignal) {
       const probes = new Map<string, Promise<Awaited<ReturnType<Provider["discover"]>>>>();
       return async (entry: Entry) => {
+        if (entry.model.functionTools && entry.provider instanceof OpenAILogin) {
+          if (!await entry.provider.hasToolVerification(entry.model.model).catch(() => false)) {
+            return "validate function tools for the connected account in /models";
+          }
+        }
         const key = `${entry.backend}:${entry.destination}`;
         if (!probes.has(key)) {
           const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
@@ -182,7 +196,8 @@ export async function openDailyApplication(workspace: string, directory: string,
       };
     }
     const selection = (entry: Entry, session?: string, pin?: string, reason?: string) =>
-      ({ provider: entry.provider, budget: entry.model, reason, inspector: inspection(session, pin) });
+      ({ provider: entry.provider, budget: entry.model, reason, chatOnly: entry.model.chatOnly,
+        inspector: entry.model.chatOnly ? undefined : inspection(session, pin) });
     const measured = <T extends { sessionId: string; onEvent?: TurnInput["onEvent"] }>(
       input: T, entry: Entry, rule: string, remaining?: number, skipped?: number) => {
       let round: number | undefined;
@@ -219,6 +234,14 @@ export async function openDailyApplication(workspace: string, directory: string,
     };
     return {
       kind,
+      get chatGPTDiscovery() { return chatGPTDiscovery; },
+      chatGPTSettings: { allowRemoteInference: !!allowRemoteInference, openAIHostId: hostId },
+      async saveChatGPTSettings(settings: ChatGPTSettings) {
+        if (kind === "local") throw new Error("Choose a profile with /profile before configuring ChatGPT.");
+        const updated = await state.saveChatGPTSettings(kind, settings);
+        Object.assign(state.config, updated);
+        return client(kind);
+      },
        inspection,
        file: state.file,
        async readPreview(path: string, startLine: number) {
@@ -240,19 +263,44 @@ export async function openDailyApplication(workspace: string, directory: string,
       toolOutput: async (id: string, turnId: string, callId: string) => (await getApp()).readToolOutput(id, turnId, callId),
        async models(signal: AbortSignal): Promise<ModelOption[]> {
          await assertBinding();
-        if (openai && profile.kind === "personal" && profile.allowRemoteInference) {
-          const discovered = await openai.discover((input, init) => fetch(input, { ...init, signal, redirect: "error" }))
-            .catch((error) => { if (signal.aborted) throw error; return []; });
-          updateDiscovery(discovered);
+        if (openai) {
+           try {
+             updateDiscovery(await openai.discover((input, init) => fetch(input, { ...init,
+               signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), redirect: "error" }), true));
+           } catch (error) {
+             signal.throwIfAborted();
+             updateDiscovery([]);
+             chatGPTDiscovery = error instanceof ChatGPTDiscoveryError ? error.message : "Could not discover ChatGPT models.";
+           }
         }
         const { byKey, unavailable } = catalog();
         const probe = checkAvailability(signal);
-        const catalogue = [...configured, ...discoveredOpenAI];
-         const known = await Promise.all(catalogue.map(async (model) => {
+          const known: ModelOption[] = await Promise.all(configured.map(async (model) => {
            const entry = byKey.get(model.key);
-           return { model, reason: entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured" };
+            const setFunctionTools = kind !== "local" && openai && hostId && (model.chatOnly || model.functionTools)
+              ? async (enable: boolean, signal: AbortSignal) => {
+                if (enable) {
+                  await openai.verifyTools(model.model, AbortSignal.any([signal, AbortSignal.timeout(45_000)]));
+                  if (!await openai.hasToolVerification(model.model)) throw new Error("ChatGPT account changed during validation.");
+                }
+                signal.throwIfAborted();
+                const next = await state.setChatGPTModelMode(kind, hostId, model, enable);
+                configured = state.config.models = next.models;
+                populated = undefined;
+              } : undefined;
+            return { model, displayName: model.runtime === "openai" ? displayNames.get(model.model) : undefined,
+              reason: entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured", setFunctionTools };
          }));
-         if (kind !== "local") return known;
+          if (kind !== "local") return [...known, ...discoveredOpenAI.map((model) => ({
+            model, displayName: displayNames.get(model.model), async configureChat(contextTokens: number) {
+              const next = await state.saveChatGPTModel(kind, { ...model, contextTokens, reserveTokens: 1024,
+                chatOnly: true, evidence: "Account discovery; user-set context budget; no tool capabilities tested" });
+              configured = next.models;
+              state.config.models = next.models;
+              populated = undefined;
+              discoveredOpenAI = discoveredOpenAI.filter(({ key }) => !configured.some((entry) => entry.key === key));
+            },
+          }))];
          const list = await new OllamaProvider().discover((input) => {
            metrics.discoveryRequests++;
            return fetch(input, { method: "GET", signal: AbortSignal.any([signal, AbortSignal.timeout(1800)]), redirect: "error" });
@@ -277,19 +325,21 @@ export async function openDailyApplication(workspace: string, directory: string,
          }
          return [...known, ...options.values()];
       },
-      async login(signal?: AbortSignal) {
-        if (!openai || profile.kind !== "personal" || !profile.allowRemoteInference) {
-          throw new Error("ChatGPT login is available only for the personal profile with cloud inference enabled.");
+       async login(signal?: AbortSignal) {
+        if (!openai) {
+          throw new Error("ChatGPT login requires allowRemoteInference and openAIHostId in the active profile.");
         }
-        const granted = await openai.login(signal);
+         openai.clearToolVerification();
+         const granted = await openai.login(signal);
         if (!granted) throw new Error("ChatGPT plan access was not granted. Enable plan usage and try again.");
         signal?.throwIfAborted();
-        const models = await openai.discover((input, init) => fetch(input, { ...init, signal, redirect: "error" }));
+         const models = await openai.discover((input, init) => fetch(input, { ...init,
+           signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(8000)]), redirect: "error" }), true);
         signal?.throwIfAborted();
         updateDiscovery(models);
         return models;
       },
-      async logout() { await openai?.logout(); discoveredOpenAI = []; populated = undefined; },
+       async logout() { openai?.clearToolVerification(); await openai?.logout(); discoveredOpenAI = []; populated = undefined; },
        async run(input: Omit<TurnInput, "model" | "sessionId">, id: string | undefined, pin: string | undefined,
          signal: AbortSignal, routed: (info: RouteInfo) => void, continuing = false) {
          await assertBinding();

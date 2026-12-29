@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="VAIN favicon">
+  <rect width="32" height="32" rx="6" fill="#09090B"/>
+  <path d="M 8 8 L 16 24 L 13 24 L 5.5 8 Z" fill="#C6FF00" transform="translate(1 0)"/>
+  <path d="M 23 8 L 15 24 L 18 24 L 26 8 Z" fill="#F4F4F5" transform="translate(1 0)"/>
+  <rect x="11" y="26" width="10" height="2.5" fill="#C6FF00"/>
+</svg>

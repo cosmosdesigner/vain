@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="VAIN moodboard">
+  <!-- Moodboard: paleta, tipografia e referências -->
+  <rect width="1280" height="640" fill="#09090B"/>
+  <!-- grid guides -->
+  <g stroke="#18181B" stroke-width="1">
+    <line x1="80" y1="0" x2="80" y2="640"/>
+    <line x1="426" y1="0" x2="426" y2="640"/>
+    <line x1="772" y1="0" x2="772" y2="640"/>
+    <line x1="1118" y1="0" x2="1118" y2="640"/>
+    <line x1="0" y1="60" x2="1280" y2="60"/>
+    <line x1="0" y1="580" x2="1280" y2="580"/>
+  </g>
+  <!-- palette swatches -->
+  <g>
+    <rect x="80" y="100" width="290" height="100" fill="#09090B" stroke="#71717A" stroke-width="2"/>
+    <rect x="80" y="220" width="290" height="100" fill="#18181B"/>
+    <rect x="80" y="340" width="290" height="100" fill="#F4F4F5"/>
+    <rect x="80" y="460" width="290" height="100" fill="#C6FF00"/>
+    <g font-family="'JetBrains Mono', monospace" font-size="20" fill="#71717A">
+      <text x="96" y="172" fill="#71717A">#09090B</text>
+      <text x="96" y="292">#18181B</text>
+      <text x="96" y="412" fill="#18181B">#F4F4F5</text>
+      <text x="96" y="532" fill="#18181B">#C6FF00</text>
+    </g>
+  </g>
+  <!-- V-Cursor mark, giant -->
+  <g transform="translate(426 80)">
+    <path d="M 60 60 L 172 316 L 132 316 L 20 60 Z" fill="#C6FF00" transform="translate(0 0)"/>
+    <path d="M 244 60 L 132 316 L 172 316 L 284 60 Z" fill="#F4F4F5"/>
+    <rect x="84" y="340" width="172" height="24" fill="#C6FF00"/>
+  </g>
+  <!-- typographic specimen -->
+  <g font-family="'Space Grotesk', 'Inter', sans-serif">
+    <text x="772" y="200" font-size="88" font-weight="700" fill="#F4F4F5" letter-spacing="6">VAIN</text>
+    <text x="772" y="260" font-family="'JetBrains Mono', monospace" font-size="22" fill="#C6FF00">Your terminal. Amplified._</text>
+    <text x="772" y="320" font-family="'JetBrains Mono', monospace" font-size="16" fill="#71717A">Space Grotesk / JetBrains Mono / Inter</text>
+  </g>
+  <!-- reference strip: terminal window -->
+  <g>
+    <rect x="772" y="360" width="428" height="200" rx="12" fill="#18181B"/>
+    <rect x="772" y="360" width="428" height="32" rx="12" fill="#71717A" opacity="0.25"/>
+    <text x="792" y="424" font-family="'JetBrains Mono', monospace" font-size="18" fill="#F4F4F5">$ vain --ship</text>
+    <text x="792" y="456" font-family="'JetBrains Mono', monospace" font-size="18" fill="#C6FF00">think it. ship it.</text>
+    <rect x="792" y="472" width="12" height="22" fill="#C6FF00">
+      <animate attributeName="opacity" values="1;0;1" dur="1.2s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+  <!-- footer -->
+  <text x="80" y="612" font-family="'JetBrains Mono', monospace" font-size="16" letter-spacing="6" fill="#71717A">VAIN® — MOODBOARD v1 — NOISE ↓ CODE ↑</text>
+</svg>

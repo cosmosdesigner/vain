@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1080" width="1080" height="1080" role="img" aria-label="VAIN avatar quadrado">
+  <!-- Avatar 1080x1080 -->
+  <rect width="1080" height="1080" fill="#09090B"/>
+  <g transform="translate(290 210) scale(1.75)">
+    <path d="M 60 60 L 172 316 L 132 316 L 20 60 Z" fill="#C6FF00"/>
+    <path d="M 244 60 L 132 316 L 172 316 L 284 60 Z" fill="#F4F4F5"/>
+    <rect x="84" y="340" width="172" height="24" fill="#C6FF00"/>
+  </g>
+  <text x="540" y="920" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="48" letter-spacing="16" fill="#71717A">VAIN_</text>
+</svg>

@@ -50,13 +50,13 @@ service, or an add-on runtime.
 ## What it does
 
 - **One conversation, multiple backends.** Use Ollama or llama-server locally;
-  optionally configure the OpenAI adapter for personal cloud inference.
+  optionally configure the OpenAI adapter for cloud inference in `personal` or `work`.
 - **Capability-aware routing.** Auto chooses only models whose recorded
   capabilities and context budget fit the task. A pin selects a candidate but
   does not bypass eligibility checks.
 - **You stay in control.** Operations with side effects require approval.
-  Remote inference is disabled by default, unavailable under the `work`
-  profile, and requires per-request consent when enabled for `personal`.
+  Remote inference is disabled by default and normally requires per-request consent
+  when enabled for `personal` or `work`. Local mode does not allow it.
 - **Durable sessions.** Turns, tool activity and edits are journaled in SQLite.
   Browse saved sessions, inspect technical history and recover unfinished work.
 - **A focused terminal UI.** Draft multiline prompts, queue follow-ups, inspect
@@ -136,8 +136,30 @@ a different private state directory.
 
 ## OpenAI sign-in (optional)
 
-OpenAI is an optional remote backend. To enable it, configure the personal
-profile with `allowRemoteInference: true` and a stable `openAIHostId`:
+OpenAI is an optional remote backend. In the TUI, bind the workspace to
+`personal` or `work`, then use `/chatgpt` to enable remote inference and enter or
+generate a stable host ID. Changes apply immediately. To sign in, open `/models`
+and select **Ligar conta ChatGPT**.
+
+After sign-in, choose a discovered model marked **add for chat (no tools)**.
+Enter a context budget, or press Enter to use 8,192 tokens as a starting budget
+(not a verified model limit). Vain saves the model and pins it for the next
+turn. Send a message and review the outbound context before approving it.
+On a later launch, select the saved model again in `/models`. Chat-only models
+have no workspace tools and are never selected in Auto by default. To enable
+the shared Vain tools for the selected ChatGPT model, reopen `/models` and choose
+**manage function tools → Test and enable**. This sends up to two synthetic
+requests with no workspace data or effects. The mode is saved, but the
+compatibility check is scoped to the current account and launch; repeat it
+after a restart or reconnect. Use **Switch back to chat only** to undo.
+
+The function test verifies the protocol, not coding-task capabilities. Explicitly
+select the validated model to use it; Auto still requires independently evaluated
+capabilities. Built-ins and enabled add-on tools use the same local registry,
+permissions and sandbox as local providers.
+
+You can also configure `allowRemoteInference: true` and `openAIHostId` directly
+in the active profile in `config.json`. For example:
 
 ```json
 {
@@ -169,17 +191,42 @@ and keep that host ID stable. Then sign in:
 vain login --profile personal
 ```
 
+For `work`, put the settings under `profiles.work` (omit `"commands": "personal"`)
+and use `vain login --profile work`. Without `--profile`, CLI login and logout
+use the workspace binding, falling back to `personal` if unbound. The
+interactive `local` mode cannot connect to ChatGPT.
+
 On macOS, Vain stores the session in Keychain under the configured host ID.
 If upgrading from file-based login, sign in again. Vain does not import or
-delete the legacy file. Use `vain logout --profile personal` before changing
-the host ID. `doctor` does not unlock Keychain or verify the stored session.
-Expired sessions refresh on demand. Newly discovered models are listed but
-cannot be routed until you configure their context and tested capabilities.
+delete the legacy file. Run `vain logout` with the original profile before
+changing its host ID. `doctor` does not unlock Keychain or verify the stored session.
+Outside macOS, the file fallback stores only one login at a time; signing in
+with another host ID replaces that login.
+Expired sessions refresh on demand. Account discovery alone does not establish
+Responses or tool support. `/models` reports if discovery fails or returns no models.
 
 The first request to a remote destination still shows the destination and
-outbound context for consent. Cloud inference is always blocked for `work`.
+outbound context for consent. Cloud inference is disabled by default.
 Credentials are stored separately from `config.json`; do not copy them into
 the repository or share them.
+
+## Permission tiers
+
+Use `/permissions` in the TUI. The tier applies to this launch and resets to 2
+on restart or when binding a workspace to a profile.
+
+- `/permissions 2` (default): review every remote send, commands and any
+  writes requiring approval under the active profile.
+- `/permissions 1`: approve a remote destination and model once for the current
+  conversation, including subsequent prompts, history and tool results. Tool
+  prompts are unchanged. Changing conversation, reconnecting, changing ChatGPT
+  settings or selecting a tier clears the remembered approval.
+- `/permissions 0` (YOLO): after confirmation, automatically approve eligible
+  remote sends, commands and writes across conversations. Commands may change
+  files or run programs without further notice. Only use in trusted workspaces.
+
+No tier enables a blocked destination, disables sandboxing, grants add-on scopes
+or retries a command with an unknown outcome without a decision.
 
 ## Everyday controls
 
@@ -208,9 +255,8 @@ profiles, approvals and recovery are documented in
   classify your request.
 - Workspace reads, edits and commands go through the host policy and approval
   flow. Restricted commands have no unrestricted fallback.
-- A request to a remote provider is blocked by default. Enabling personal
-  remote inference is not blanket consent: destinations and outbound context
-  are shown for each request.
+- Remote inference requires profile opt-in. The default permission tier shows
+  the destination and outbound context for each request.
 - Session browsing does not replay external effects. An interrupted or
   uncertain command outcome requires a separate explicit decision before a
   retry.
@@ -242,6 +288,54 @@ python3 tests/terminal-replay.py build/terminal/cli.js --temp-dir "$TEST_TMP" --
 See [the acceptance matrix](acceptance-matrix.md) and
 [development plan](coding-harness-development-plan.md) for project status and
 design context.
+
+### Offline quality gate
+
+On macOS, with Node 24, pnpm, Python 3 and the checkout's dependencies already
+available, run one command from the repository root:
+
+```sh
+node scripts/quality.mjs
+```
+
+The gate stages the selected source and checks in a private, canonical temporary
+directory, then runs `pnpm run typecheck`, `pnpm run test` (including build),
+`pnpm run eval`, release packing, CLI smoke and two required offline PTY replays.
+The release replay checks caller lookup, test repair, restarting after
+interrupted verification, and SQLite v1 migration and backup restore using a
+compatibility fixture (not a previous Vain binary). Locally all CLI checks
+use the extracted tarball and already provisioned dependencies;
+the installed package smoke is `SKIP`. The local command does not install anything.
+
+The hosted PR job uses macOS with real `sandbox-exec`, Node 24 and a pinned pnpm
+10.x to provision `pnpm install --frozen-lockfile --ignore-scripts` before using
+`node scripts/quality.mjs --ci-installed`. All hosted CLI checks use the packed
+CLI in an equivalent installed layout under a disposable prefix: the package in
+`node_modules`, its `.bin/vain` launcher, and only its production dependency
+links from the provisioned lock graph. This does not run the release installer or
+test fresh package resolution. Neither mode publishes anything or uses user state.
+PTY traffic uses scripted loopback fixtures, not a live model.
+
+The summary distinguishes `PASS`, `FAIL` and `SKIP`. Required failures, missing
+or skipped cases (including handoff, the offline paired-baseline checks and
+scripted evals), and unavailable required stages make the gate exit nonzero.
+Files matching `tests/*.test.mjs` cannot be silently dropped from staging.
+On macOS, the only accepted test skip is the
+negative test for execution on an unsupported POSIX platform; the real sandbox
+test must pass. Live models and clean package installation are explicitly `SKIP`,
+never inferred from offline results. A local `PASS` is not a PR status. The
+workflow defines the `offline-quality` job; requiring it for merges needs a
+separate branch protection or ruleset change on the repository host.
+
+The summary emits `TREE_ID` as 64 lowercase SHA-256 hex characters, with `HEAD`
+and `DIRTY` separately. Use the hex value (without `TREE_ID=`) when recording
+paired evidence; it identifies the bytes actually staged, not the commit or a
+model result. The digest includes relative paths, executable flags and file
+bytes from [the input allowlist](scripts/gates-tree.mjs), including eligible
+uncommitted and non-ignored untracked changes. It excludes dependencies,
+builds, credentials, real configuration/state and unrelated workspace files.
+Do not put private data in public source inputs. The gate removes its temporary
+workspace on completion.
 
 ## Project documentation
 

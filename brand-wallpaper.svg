@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2560 1440" width="2560" height="1440" role="img" aria-label="VAIN wallpaper desktop">
+  <!-- Wallpaper 2560x1440 -->
+  <rect width="2560" height="1440" fill="#09090B"/>
+  <!-- subtle grid -->
+  <g stroke="#18181B" stroke-width="1">
+    <line x1="640" y1="0" x2="640" y2="1440"/>
+    <line x1="1280" y1="0" x2="1280" y2="1440"/>
+    <line x1="1920" y1="0" x2="1920" y2="1440"/>
+    <line x1="0" y1="360" x2="2560" y2="360"/>
+    <line x1="0" y1="720" x2="2560" y2="720"/>
+    <line x1="0" y1="1080" x2="2560" y2="1080"/>
+  </g>
+  <!-- giant V-Cursor, centered -->
+  <g transform="translate(980 200) scale(2.4)">
+    <path d="M 60 60 L 172 316 L 132 316 L 20 60 Z" fill="#C6FF00"/>
+    <path d="M 244 60 L 132 316 L 172 316 L 284 60 Z" fill="#F4F4F5"/>
+    <rect x="84" y="340" width="172" height="24" fill="#C6FF00">
+      <animate attributeName="opacity" values="1;0;1" dur="1.2s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+  <text x="1280" y="1330" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="34" letter-spacing="12" fill="#71717A">$ less noise — more code_</text>
+</svg>

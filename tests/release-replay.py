@@ -13,8 +13,8 @@ import time
 
 replay = runpy.run_path(str(Path(__file__).with_name("terminal-replay.py")))
 Terminal, NODE, FIXTURE, config = (replay[key] for key in ("Terminal", "NODE", "FIXTURE", "config"))
-approval = replay["approval"]
-ENTER, DOWN, CTRL_C, CTRL_D, CTRL_R = (replay[key] for key in ("ENTER", "DOWN", "CTRL_C", "CTRL_D", "CTRL_R"))
+ENTER, DOWN, CTRL_C, CTRL_D, CTRL_R, CTRL_Y = (
+    replay[key] for key in ("ENTER", "DOWN", "CTRL_C", "CTRL_D", "CTRL_R", "CTRL_Y"))
 
 
 def image(workspace):
@@ -26,13 +26,17 @@ def diff(before, after):
     return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
 
-def select(t, session):
+def select(t, group, session_pattern):
     t.send(CTRL_R)
-    t.wait(session)
-    t.send(DOWN)
-    t.wait(f"› {session}")
+    t.wait("Sessions · unfinished first")
+    row = re.compile(rf"(?m)^[ \t]*{group} · [^\n]*?({session_pattern})$")
+    t.wait(row.search)
+    session = row.search(t.screen.text())[1]
+    t.send(session)  # Filter by ID rather than relying on its position in the picker.
+    selected = re.compile(rf"(?m)^› {group} · [^\n]*{re.escape(session)}$")
+    t.wait(selected.search)
     t.send(ENTER)
-    t.wait("Session opened")
+    t.wait("Session opened · /resume" if group == "Unfinished" else "Session opened.")
 
 
 def snapshot(root, name):
@@ -48,6 +52,7 @@ def verify(workspace, expected):
                             env={"PATH": os.environ["PATH"], "HOME": str(workspace.parent),
                                  "npm_config_update_notifier": "false", "npm_config_logs_max": "0"})
     assert result.returncode == expected, result.stdout + result.stderr
+    return result.stdout
 
 
 def wait_active(t, pattern, seconds):
@@ -57,6 +62,15 @@ def wait_active(t, pattern, seconds):
     observed = t.wait(lambda screen: match(screen) or stopped.search(screen), seconds=seconds)
     assert match(t.screen.text()), t.screen.text()
     return observed
+
+
+def approve_npm_test(t):
+    t.wait("Approve run")
+    t.wait('"command":')
+    screen = t.screen.text()
+    assert '"command": "npm"' in screen and re.search(r'"args": \[\s*"test"\s*\]', screen), \
+        f"Unexpected command requested; this approval was not granted:\n{screen}"
+    t.send(CTRL_Y)
 
 
 def outcome(case, started, first, before, workspace, expected, **extra):
@@ -101,8 +115,9 @@ def task(binary, root, port, kind, live=None):
             t.wait("Transcript detail")
             t.wait("src/profile.ts")
             t.wait("src/notification.ts")
-            checked = subprocess.check_output(["rg", "-n", "AccountDto|displayName", "src"], cwd=workspace, text=True)
-            assert all(f"src/{name}.ts:" in checked for name in ("profile", "notification"))
+            for name in ("profile", "notification"):
+                path = workspace / "src" / f"{name}.ts"
+                assert re.search(r"\baccount\.displayName\b", path.read_text()), f"{path.name} does not consume displayName"
         else:
             t.command("Fix the failing account consumer test; keep all data local and do not access network. Run npm test.")
             approvals, deadline = 0, time.perf_counter() + (480 if live else 8)
@@ -111,11 +126,7 @@ def task(binary, root, port, kind, live=None):
                                        max(.1, deadline - time.perf_counter()))
                 if first is None: first = observed
                 if "Approve run" not in t.screen.text(): break
-                t.wait('"command":')
-                screen = t.screen.text()
-                assert '"command": "npm"' in screen and re.search(r'"args": \[\s*"test"\s*\]', screen), \
-                    f"Unexpected command requested; this approval was not granted:\n{screen}"
-                t.send(replay["CTRL_Y"])
+                approve_npm_test(t)
                 approvals += 1
                 t.wait(lambda current: "Approve run" not in current, max(.1, deadline - time.perf_counter()))
             assert approvals, "The model did not run the required npm test command"
@@ -124,7 +135,8 @@ def task(binary, root, port, kind, live=None):
             verify(workspace, 0)
             assert test.read_text() == original_test, "Expected only the corrupted assertion to be restored"
         outcome(name, started, first, before, workspace, [] if kind == "callers" else ["src/profile.test.ts"],
-                profile="personal" if kind == "callers" else "work", verification="rg" if kind == "callers" else "npm test: exit 0",
+                 profile="personal" if kind == "callers" else "work",
+                 verification="independent source check" if kind == "callers" else "npm test: exit 0",
                 approvals=0 if kind == "callers" else approvals)
         metrics = t.close()
         assert metrics["startupRequests"] == metrics["routingInferenceCalls"] == metrics["addonRunnerStarts"] == 0
@@ -146,21 +158,21 @@ def interrupt(binary, root, port):
     account.write_text(account.read_text().replace("displayName: string;", "displayName: string;\n  locale?: string;"))
     test = workspace / "src/profile.test.ts"
     test.write_text(test.read_text() + '\ntest("interrupt window", async () => { '
-                    'console.log("verification-started"); await new Promise((r) => setTimeout(r, 2000)); });\n')
+                     'console.log("verification-started"); await new Promise((r) => setTimeout(r, 5000)); });\n')
     before = image(workspace)
     t = Terminal(binary, workspace, state, log, ("--profile", "work"))
     try:
         t.ready()
         started = time.perf_counter()
         t.command("Start the tests, interrupt once, then resume and finish verification. Stay local-only.")
-        approval(t, "npm")
-        t.wait("@ interrupt · running")
+        approve_npm_test(t)
+        wait_active(t, re.compile(r"(?m)^tool  run · running\b").search, 12)
         t.send(CTRL_D)
         t.wait("Tools · loaded transcript")
         t.send(ENTER)
         t.wait("run detail")
-        t.wait("verification-started")
-        first = time.perf_counter()
+        # Require the child's stdout while the command is still running, not just an intent.
+        first = wait_active(t, lambda screen: "run · running" in screen and "verification-started" in screen, 12)
         t.send(CTRL_C)
         t.wait("cancelled · cancelled")
         t.close()
@@ -169,20 +181,18 @@ def interrupt(binary, root, port):
     t = Terminal(binary, workspace, state, log)
     try:
         t.ready()
-        t.send(CTRL_R)
-        t.wait(lambda screen: re.search(r"[0-9a-f-]{36} ·", screen))
-        t.send(DOWN)
-        t.wait(lambda screen: re.search(r"› [0-9a-f-]{36} ·", screen))
-        t.send(ENTER)
+        select(t, "Saved", r"[0-9a-f-]{36}")
         t.wait("cancelled · cancelled")
         t.command("Rerun the tests and report the result. Stay local-only.")
-        approval(t, "npm")
-        t.wait("completed · final_answer")
+        approve_npm_test(t)
+        wait_active(t, "completed · final_answer", 15)
         t.send(CTRL_D)
+        t.wait("Tools · loaded transcript")
         t.wait("exit 0")
-        verify(workspace, 0)
+        assert "verification-started" in verify(workspace, 0)
         outcome("interrupt-fixture", started, first, before, workspace, [], profile="work",
-                first_run="cancelled", final_run="npm test: exit 0", planned_reruns=1)
+                first_run="cancelled", first_run_stdout="verification-started",
+                final_run="npm test: exit 0", planned_reruns=1)
         t.close()
         assert set(log.read_text().splitlines()) == {"GET", "POST"}
     finally:
@@ -203,7 +213,7 @@ def upgrade(binary, root, port):
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"))
     try:
         t.ready()
-        select(t, "legacy-v1")
+        select(t, "Unfinished", re.escape("legacy-v1"))
         t.command("/resume")
         t.wait("V1 compatibility turn resumed.")
         t.wait("completed · final_answer")

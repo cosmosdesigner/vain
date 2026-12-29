@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
 import type { CatalogModel } from "../core/routing.js";
 import { checkModelBudget } from "../core/session-context.js";
@@ -8,6 +9,7 @@ import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
 
 export type ProfileKind = Exclude<Profile["kind"], "local">;
+export type ChatGPTSettings = { allowRemoteInference?: boolean; openAIHostId?: string };
 export type AddonExecutable = { addon: string; executable: string; metadata?: string };
 export type DailyConfig = {
   models: CatalogModel[];
@@ -15,14 +17,18 @@ export type DailyConfig = {
   profiles?: {
     personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
       addonExecutables?: AddonExecutable[] };
-    work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean };
+    work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string };
   };
 };
 const text = { type: "string", minLength: 1, maxLength: 256 };
 const bool = { type: "boolean" };
+// Remote inference is a per-profile capability, not a per-profile-kind one: any non-local
+// profile section may opt in with the same flags.
+const remote = { allowRemoteInference: bool,
+  openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" } };
 const profiles = (commands: string[], extra = {}) => ({ type: "object", additionalProperties: false,
   properties: { commands: { enum: commands }, approveWrites: bool, ...extra } });
-const validate = new AjvNamespace.default().compile<DailyConfig>({
+const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyConfig>({
   type: "object", required: ["models"], additionalProperties: false,
   properties: {
     turnBudget: { type: "object", additionalProperties: false, properties: {
@@ -38,14 +44,13 @@ const validate = new AjvNamespace.default().compile<DailyConfig>({
       repeatFailures: { type: "integer", minimum: 1, maximum: 20 },
     }, not: { required: ["timeoutMs", "maxActiveMs"] } },
     profiles: { type: "object", additionalProperties: false, properties: {
-      personal: profiles(["personal", "restricted", "disabled"], { allowRemoteInference: bool,
-        openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" },
+      personal: profiles(["personal", "restricted", "disabled"], { ...remote,
         addonExecutables: { type: "array", maxItems: 32, uniqueItems: true, items: {
           type: "object", required: ["addon", "executable"], additionalProperties: false,
           properties: { addon: text, executable: text, metadata: text },
         } },
       }),
-      work: profiles(["restricted", "disabled"]),
+      work: profiles(["restricted", "disabled"], { ...remote }),
     } },
     models: { type: "array", maxItems: 40, items: {
       type: "object", additionalProperties: false,
@@ -54,9 +59,14 @@ const validate = new AjvNamespace.default().compile<DailyConfig>({
         key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "splash", "openai"] },
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
-        tested: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+        tested: { type: "array", uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+        chatOnly: { const: true },
+        functionTools: { const: true },
         think: { oneOf: [{ type: "boolean" }, { type: "string" }] },
-      },
+      }, not: { required: ["chatOnly", "functionTools"] },
+      if: { anyOf: [{ required: ["chatOnly"] }, { required: ["functionTools"] }] }, then: { properties: {
+        runtime: { const: "openai" }, tested: { type: "array", maxItems: 0 },
+      } }, else: { properties: { tested: { type: "array", minItems: 1 } } },
     } },
   },
 });
@@ -133,10 +143,70 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     if (binding !== undefined && !isProfile(binding)) throw new Error("Invalid Vain workspace profile binding");
     return binding;
   };
+  async function updateConfig(profile: ProfileKind, edit: (current: DailyConfig) => DailyConfig) {
+      if (readOnly) throw new Error("Cannot save ChatGPT settings in read-only mode.");
+      const lockPath = join(location, ".config-write.lock");
+      const acquire = async () => {
+        for (let attempt = 0; ; attempt++) {
+          try { return await open(lockPath, "wx", 0o600); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            if (attempt === 20) throw new Error("Vain config is locked. Close other settings editors and retry.");
+            await delay(25);
+          }
+        }
+      };
+      const lock = await acquire();
+      try {
+        const fresh = await openDailyConfig(location, workspace, { readOnly: true });
+        if (fresh.binding !== profile) throw new Error("ChatGPT settings require the active bound profile.");
+        const next = edit(fresh.config);
+        if (!validate(next)) throw new Error("Invalid settings or model catalogue limit reached.");
+        const contents = `${JSON.stringify(next, null, 2)}\n`;
+        if (Buffer.byteLength(contents) > 64 * 1024) throw new Error("Updated Vain config.json exceeds 64 KiB.");
+        const temporary = join(location, `.config-${randomUUID()}.tmp`);
+        const output = await open(temporary, "wx", 0o600);
+        try {
+          try { await output.writeFile(contents); }
+          finally { await output.close(); }
+          await rename(temporary, file);
+        } finally { await unlink(temporary).catch(() => {}); }
+        return next;
+      } finally {
+        try { await lock.close(); }
+        finally { await unlink(lockPath); }
+      }
+  }
   return {
     config, file, directory: location, database: join(location, "sessions.sqlite"),
     configPresent: raw !== undefined,
     binding: await readBinding(),
+    saveChatGPTSettings: (profile: ProfileKind, settings: ChatGPTSettings) => updateConfig(profile, (current) => ({
+      ...current, profiles: { ...current.profiles, [profile]: { ...current.profiles?.[profile], ...settings } },
+    })),
+    saveChatGPTModel: (profile: ProfileKind, model: CatalogModel) => updateConfig(profile, (current) => {
+      const active = current.profiles?.[profile];
+      if (!active?.allowRemoteInference || !active.openAIHostId) throw new Error("Enable ChatGPT in the active profile first.");
+      checkModelBudget(model);
+      if (current.models.some((entry) => entry.key === model.key ||
+        (entry.runtime === "openai" && entry.model === model.model))) {
+        throw new Error("This model or catalogue key already exists. Reopen /models.");
+      }
+      return { ...current, models: [...current.models, model] };
+    }),
+    setChatGPTModelMode: (profile: ProfileKind, hostId: string, model: CatalogModel, enable: boolean) => updateConfig(profile, (current) => {
+      const active = current.profiles?.[profile];
+      if (!active?.allowRemoteInference || active.openAIHostId !== hostId) throw new Error("ChatGPT settings changed. Restart Vain.");
+      const previous = current.models.find(({ key }) => key === model.key);
+      if (!previous || previous.runtime !== "openai" || previous.model !== model.model || (!previous.chatOnly && !previous.functionTools)) {
+        throw new Error("This model configuration changed. Reopen /models.");
+      }
+      const { chatOnly: _chat, functionTools: _functions, ...base } = previous;
+      const next: CatalogModel = enable
+        ? { ...base, functionTools: true, evidence: "Function round-trip checked on activation; task capabilities not evaluated" }
+        : { ...base, chatOnly: true, evidence: "Chat only; no tool capabilities tested" };
+      return { ...current, models: current.models.map((entry) => entry === previous ? next : entry) };
+    }),
     async assertUnbound() {
       if (await readBinding()) throw new Error("This workspace was bound to a profile. Restart Vain to use it.");
     },

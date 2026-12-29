@@ -1,0 +1,18 @@
+/* VAIN — tokens de identidade (CSS custom properties) */
+:root {
+  /* Cores */
+  --vain-void-black: #09090b;
+  --vain-graphite: #18181b;
+  --vain-ghost-white: #f4f4f5;
+  --vain-acid-green: #c6ff00;
+  --vain-muted-steel: #71717a;
+
+  /* Tipografia */
+  --vain-font-display: "Space Grotesk", sans-serif;
+  --vain-font-mono: "JetBrains Mono", monospace;
+  --vain-font-body: "Inter", sans-serif;
+
+  /* Ritmo */
+  --vain-space-unit: 8px;
+  --vain-radius: 6px;
+}

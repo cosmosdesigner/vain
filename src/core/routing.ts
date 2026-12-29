@@ -10,6 +10,8 @@ export type CatalogModel = ModelBudget & {
   digest?: string;
   evidence: string;
   tested: Capability[];
+  chatOnly?: true;
+  functionTools?: true;
   /** Ollama thinking control; sent as the top-level `think` parameter. Levels are model-defined. */
   think?: boolean | string;
 };
@@ -52,14 +54,19 @@ export async function selectRoute<C extends Candidate>(options: {
     const { model } = item;
     const missing = required.filter((capability) => !model.tested.includes(capability));
     const trial = item.trial && !item.remote && pin === model.key;
-    const room = missing.length && !trial ? undefined : remaining(item);
-    const reason = item.trial && !trial ? "select this unverified local model explicitly" :
-      missing.length && !trial ? `not tested for ${missing.join(", ")}` : room === undefined
+    const chat = model.chatOnly && pin === model.key;
+    const functions = model.functionTools && pin === model.key;
+    const room = missing.length && !trial && !chat && !functions ? undefined : remaining(item);
+    const reason = model.chatOnly && !chat ? "select this chat-only model explicitly" :
+      model.functionTools && !functions ? "select this function-verified model explicitly" :
+      item.trial && !trial ? "select this unverified local model explicitly" :
+      missing.length && !trial && !chat && !functions ? `not tested for ${missing.join(", ")}` : room === undefined
       ? "context does not fit" : await availability(item);
     signal.throwIfAborted();
     if (reason) { rejected.push(`${model.key}: ${reason}`); continue; }
     return { item, remaining: room!, reason: `${pin ? "Pinned" : item.remote ? "Auto · no eligible local model" :
-      same(item, previous) ? "Auto · keeping eligible local model" : "Auto · first eligible local model"}; ${trial ?
+      same(item, previous) ? "Auto · keeping eligible local model" : "Auto · first eligible local model"}; ${chat ? "chat only; no tools" :
+      functions ? "function protocol verified; task capabilities not evaluated" : trial ?
       "unverified tool support" : `tested ${required.join("+")}`}; context fits${item.remote ? "; outbound approval required" : ""}.`,
       rejected };
   }

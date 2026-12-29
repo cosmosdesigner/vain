@@ -5,7 +5,7 @@ import { answerLines, filePreviewLines, wrapProse, type AnswerLine } from "./ans
 import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
 import type { Conversation, Sheet } from "./conversation.js";
-import { diagnosticLines, rowTitle, type Row } from "./transcript.js";
+import { diagnosticLines, rowTitle, workLabel, workLines, type Row } from "./transcript.js";
 import { operationLine } from "./activity.js";
 import { glyph, theme } from "./theme.js";
 import { actions, matchesChoice, statusLine } from "./actions.js";
@@ -31,7 +31,9 @@ const help = `# Conversation
 - /quit — exit Vain.
 
 # Models and sessions
-- /models or Ctrl+T — choose a model.
+ - /models or Ctrl+T — choose a model.
+ - /chatgpt — edit ChatGPT settings for the active profile.
+ - /permissions — choose tier 2 (ask), 1 (trust a remote model), or 0 (YOLO).
 - /pin KEY — pin a model. /auto — select automatically.
 - /sessions or Ctrl+R — open a saved conversation.
  - /resume — continue an unfinished turn.
@@ -39,7 +41,7 @@ const help = `# Conversation
 
 # Approvals
 - Ctrl+O — show approval details.
-- Ctrl+Y — allow once or request a retry.
+ - Ctrl+Y — approve the displayed scope or request a retry.
 - Ctrl+N — deny or skip a retry.
 
 # Tools and diagnostics
@@ -47,7 +49,8 @@ const help = `# Conversation
  - Live operations: Tab, arrows, Enter to inspect; click or tap when supported.
  - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
  - /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
- - /summary — inspect the latest turn's recorded changes and command results.
+  - /summary — inspect the latest turn's recorded changes and command results.
+  - /context — show estimated context and reported usage for the latest recorded request.
  - /show PATH — show a local text file here. /show --from LINE PATH — continue.
 - /addons — manage add-ons.
 - /addon ID.COMMAND — invoke an enabled command.
@@ -202,7 +205,9 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     summary.failures ? `${summary.failures} tool failure${summary.failures === 1 ? "" : "s"}` : "",
   ].filter(Boolean).join(" · ");
   const cardSpace = contentHeight - composer.length - feedbackLines.length - operationHeight - 5;
+  const showRecovery = summary && summary.status !== "completed";
   const cardDetails = summary ? [
+    ...(showRecovery ? ["/summary · /details · /models"] : []),
     ...(summary.files.length ? [`Files: ${summary.files.slice(0, 3).join(", ")}${summary.files.length > 3 ? " …" : ""}`] : []),
     ...(summary.commands.length ? [`Command: ${summary.commands.at(-1)}${summary.commands.length > 1 ? ` (+${summary.commands.length - 1} more)` : ""}`] : []),
   ].slice(0, Math.max(0, cardSpace - 2)) : [];
@@ -310,10 +315,13 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/actions": return openActions();
+      case "/context": return c.showDetail("Model context", () => c.transcript.contextReport());
       case "/summary": {
         const latest = c.transcript.latestTurn();
+        const paused = c.transcript.pausedWork();
         return c.showDetail("Turn summary", () => latest ? [
            `${latest.status} · ${latest.reason}`,
+           ...(latest.work ? workLines(latest.work) : ["Verification was not recorded in this journal."]),
            ...(latest.diagnostics ? diagnosticLines(latest.diagnostics, latest) : []),
           latest.partial ? "Partial history · load older messages for the full turn." : "",
           "", "Changed files:", ...latest.files.map((path) => `  ${path}`),
@@ -321,10 +329,13 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
           "", "Commands:", ...latest.commands.map((item) => `  ${item}`),
           ...(latest.exits ? [] : ["  No command exit recorded"]),
           "", `Tool failures recorded: ${latest.failures}`,
-        ].join("\n") : "No finished turn in the loaded transcript.");
+         ].join("\n") : paused ? [...workLines(paused), "Changed paths:", ...paused.files.map(safe)].join("\n")
+           : "No finished turn in the loaded transcript.");
       }
       case "/details": setDetails((value) => !value); setPosition({}); return;
-      case "/models": return c.models();
+       case "/models": return c.models();
+       case "/chatgpt": return c.chatGPT();
+       case "/permissions": return c.permissions(arg);
       case "/auto": return c.setPin();
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
@@ -509,7 +520,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
    const mode = c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto";
    const route = [c.model, c.provider].filter(Boolean).join(" ");
    const routeStatus = `${mode}${route ? `  ·  ${route}` : ""}${details && c.remaining !== undefined ? `  ·  ~${c.remaining} context at route` : ""}`;
-   const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip" : "Ctrl+Y allow once · Ctrl+N deny";
+   const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip"
+     : c.decision?.trustRoute ? "Ctrl+Y trust model in this conversation · Ctrl+N deny" : "Ctrl+Y allow once · Ctrl+N deny";
    const hint = divider && !c.decision && /^\/[a-z]*$/.test(draft.text)
      ? [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"]
        .filter(cmd => cmd.startsWith(draft.text)).join("  ")
@@ -517,7 +529,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
    const label = hint.length > width - 6 ? `${hint.slice(0, width - 8).trimEnd()} …` :
      hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue · /steer to guide" :
        width >= 54 ? "Enter send  ·  Ctrl+J newline" : "Enter send");
-   const header = `vain / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
+   const header = `vain${c.permissionTier === 0 ? " · YOLO" : c.permissionTier === 1 ? " · tier 1" : ""} / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
    return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>
       {scrollback && <Static items={printed}>{({ id, text, filePreview }) =>
        <Box key={id} flexDirection="column" width={width}>
@@ -560,9 +572,11 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        </>}
        {cardHeight > 0 && summary && <>
          <Text bold color={summary.status === "completed" ? theme.active : theme.warning}>
-           {cut(`Turn ${summary.status}${summary.partial ? " (partial)" : ""} · ${summary.reason.replaceAll("_", " ")}`, width)}
+             {cut(`Turn ${summary.status}${summary.partial ? " (history incomplete)" : ""} · ${summary.reason.replaceAll("_", " ")}${summary.work ? ` · ${workLabel(summary.work)}` : ""}`, width)}
          </Text>
-         <Text color={theme.muted}>{cut(`${summaryCounts}  ·  /summary`, width)}</Text>
+          <Text color={theme.muted}>{cut(showRecovery
+            ? cardSpace >= 3 ? summaryCounts ?? "" : `/summary · ${summaryCounts}`
+            : `${summaryCounts}  ·  /summary`, width)}</Text>
          {cardDetails.map((line) => <Text key={line} color={theme.muted}>{cut(line, width)}</Text>)}
        </>}
        {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>

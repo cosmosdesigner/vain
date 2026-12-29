@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="VAIN monocromático">
+  <rect width="512" height="512" fill="#F4F4F5"/>
+  <path d="M 160 128 L 272 384 L 232 384 L 120 128 Z" fill="#09090B"/>
+  <path d="M 344 128 L 232 384 L 272 384 L 384 128 Z" fill="#09090B"/>
+  <rect x="184" y="408" width="144" height="24" fill="#09090B"/>
+</svg>

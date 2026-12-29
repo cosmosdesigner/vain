@@ -1,7 +1,7 @@
 import type { Approval, RecoveryRequest } from "../core/coding-turn.js";
 import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../host/daily-application.js";
-import type { ProfileKind } from "../host/daily-config.js";
-import { rowDetail, rowTitle, Transcript, type Row } from "./transcript.js";
+import type { ChatGPTSettings, ProfileKind } from "../host/daily-config.js";
+import { rowDetail, rowTitle, Transcript, workLabel, type Row } from "./transcript.js";
 import { answer, redactDisclosure } from "../core/questions.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
@@ -30,6 +30,7 @@ export class Conversation {
   private activeSince?: number;
   private roundSince?: number;
   private activeRound = 0;
+  private stagnantRounds = 0;
   get timing() { return this.activeSince !== undefined; }
   get activity() {
     if (this.state === "routing") return "Selecting a model…";
@@ -38,7 +39,8 @@ export class Conversation {
     const seconds = (start: number) => `${((now - start) / 1000).toFixed(1)}s`;
     return [this.activeRound ? `Round ${this.activeRound}` : "",
       this.roundSince === undefined ? "" : `${seconds(this.roundSince)} waiting`,
-      `${seconds(this.activeSince)} elapsed`, this.provider, this.activeModel].filter(Boolean).join(" · ");
+      `${seconds(this.activeSince)} elapsed`, this.provider, this.activeModel,
+      this.stagnantRounds >= 2 ? "No new tool evidence" : ""].filter(Boolean).join(" · ");
   }
   queued: string[] = [];
   paused = false;
@@ -50,7 +52,7 @@ export class Conversation {
   session?: string;
   before?: number;
   sheet?: Sheet;
-  decision?: { title: string; detail: string; yes: () => void; no: () => void };
+  decision?: { title: string; detail: string; yes: () => void; no: () => void; trustRoute?: boolean };
   private load?: AbortController;
   private turn?: AbortController;
   private steering: string[] = [];
@@ -63,6 +65,9 @@ export class Conversation {
   private timer?: ReturnType<typeof setTimeout>;
   private exiting = false;
   private binding?: Promise<void>;
+  private tier: 0 | 1 | 2 = 2;
+  private trustedRoute?: string;
+  get permissionTier() { return this.tier; }
   private version = 0;
   private listeners = new Set<() => void>();
   constructor(readonly workspace: string, private directory: string, readonly requestedProfile?: ProfileKind, pin?: string) {
@@ -101,6 +106,8 @@ export class Conversation {
     this.dismiss();
     const binding = this.binding = (async () => {
       const next = await config.bind(kind);
+      this.tier = 2;
+      this.trustedRoute = undefined;
       this.client = next;
       this.session = this.pin = this.pinLabel = this.model = this.provider = undefined;
       this.remaining = this.before = undefined;
@@ -224,6 +231,7 @@ export class Conversation {
   }
   private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
     this.operationTurn = event.turnId;
+    if (event.diagnostics) this.stagnantRounds = event.diagnostics.stagnantRounds;
     if (event.type === "model-round" && event.data && "round" in event.data) {
       this.activeRound = event.data.round;
       this.roundSince = performance.now();
@@ -233,7 +241,7 @@ export class Conversation {
     this.transcript.append(event, performance.now());
     this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
   };
-  private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T): Promise<T> {
+  private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T, trustRoute = false): Promise<T> {
     return new Promise((resolve) => {
       const finish = (answer: T) => {
         signal.removeEventListener("abort", abort);
@@ -246,20 +254,62 @@ export class Conversation {
       const abort = () => finish(no);
       if (signal.aborted) { resolve(no); return; }
       signal.addEventListener("abort", abort, { once: true });
-      this.decision = { title, detail, yes: () => finish(yes), no: () => finish(no) };
+      this.decision = { title, detail, yes: () => finish(yes), no: () => finish(no), trustRoute };
       this.state = "approval";
       this.inspectDecision();
       this.changed();
     });
   }
+  permissions(value?: string) {
+    this.canSwitch();
+    const apply = (tier: 0 | 1 | 2) => {
+      this.canSwitch();
+      this.tier = tier;
+      this.trustedRoute = undefined;
+      this.dismiss();
+      this.message(`Permissions · tier ${tier} · ${tier === 0 ? "YOLO" : tier === 1 ? "trust approved route" : "ask per request"} · this launch`);
+    };
+    if (value === "2" || value === "1") return apply(value === "1" ? 1 : 2);
+    if (value !== undefined && value !== "0") throw new Error("Use /permissions 0, 1 or 2.");
+    this.dismiss();
+    this.sheet = value === "0" ? {
+      title: "YOLO · auto-approve remote sends, commands and writes for this launch?",
+      choices: [
+        { label: "Cancel · keep current tier", choose: () => this.dismiss() },
+        { label: "Enable YOLO · all conversations in this workspace", choose: () => apply(0) },
+      ],
+    } : {
+      title: `Permissions · tier ${this.tier} · resets on restart`,
+      choices: [
+        { label: "2 · Ask before every remote send (default)", choose: () => apply(2) },
+        { label: "1 · Ask once per conversation and remote model · keep tool prompts", choose: () => apply(1) },
+        { label: "0 · YOLO · auto-approve remote sends, commands and writes", choose: () => this.permissions("0") },
+      ],
+    };
+    this.changed();
+  }
+  private async approve(request: Approval, signal: AbortSignal): Promise<"allow" | "deny"> {
+    if (signal.aborted) return "deny";
+    const { destination, model } = request.target;
+    const route = request.preview && typeof destination === "string" && typeof model === "string"
+      ? JSON.stringify([request.sessionId, this.provider, destination, model]) : undefined;
+    if (this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
+    if (this.tier === 1 && route && route === this.trustedRoute) return "allow";
+    const remember = this.tier === 1 && route;
+    const result = await this.ask(signal, request.preview
+      ? `Send context to ${destination}${remember ? " · trust this model for this conversation" : ""}`
+      : `Approve ${request.capabilityType ?? "operation"}`,
+      (remember ? `Allow future sends to ${model} at ${destination} without another prompt, including tool results. Reset with /permissions 2.\n\n` : "") +
+      (this.steering.length ? "Queued guidance has not been applied to this request. Deny or interrupt if it changes your decision.\n\n" : "") +
+      JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const, !!remember);
+    if (remember && result === "allow" && !signal.aborted) this.trustedRoute = route;
+    return result;
+  }
   private hooks = {
     onEvent: this.onEvent,
     takeSteering: () => this.steering.splice(0),
     onSteeringApplied: (count: number) => { this.unappliedSteering -= count; },
-    approve: (request: Approval, signal: AbortSignal) => this.ask(signal, request.preview
-      ? `Send context to ${request.target.destination}` : `Approve ${request.capabilityType ?? "operation"}`,
-    (this.steering.length ? "Queued guidance has not been applied to this request. Deny or interrupt if it changes your decision.\n\n" : "") +
-      JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const),
+    approve: (request: Approval, signal: AbortSignal) => this.approve(request, signal),
     recoverCommand: (request: RecoveryRequest, signal: AbortSignal) => this.ask(signal, "Previous command outcome unknown",
       JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
   };
@@ -277,18 +327,23 @@ export class Conversation {
     this.changed();
     this.running = (async () => {
       try {
-        const result = await action(controller.signal, this.hooks);
-        this.showFailedOperation = result.status === "failed" || result.status === "blocked";
-        if (result.status !== "completed") this.paused = this.queued.length > 0;
-         this.notice = `${result.status} · ${result.reason}` +
+         const result = await action(controller.signal, this.hooks);
+          const unfinished = result.status !== "completed" || result.work?.state === "blocked_or_interrupted";
+          const completedFeedback = unfinished ? undefined
+            : [this.transcript.summary(), result.work?.nextStep].filter(Boolean).join("\n");
+         this.showFailedOperation = result.status === "failed" || result.status === "blocked" ||
+           result.work?.state === "blocked_or_interrupted";
+         if (unfinished) this.paused = this.queued.length > 0;
+          this.notice = `${result.status} · ${result.reason}${result.work ? ` · ${workLabel(result.work)}` : ""}` +
           (result.reason.includes("failure") || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
           (this.paused ? " · /go to release queue" : "");
-          this.feedback = result.status === "completed" ? this.transcript.summary() :
-            result.reason === "empty_response" ? "The model did not return a final answer." :
-            result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
-            result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
-            result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.";
-         this.feedbackTone = result.status === "cancelled" ? "warning" : result.status === "completed" ? "info" : "error";
+           this.feedback = result.reason === "empty_response" ? "The model did not return a final answer. See /summary for recorded facts." :
+             result.reason === "context_budget" ? "Choose a model with a larger effective context in /models." :
+             result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
+             result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
+             completedFeedback ?? result.work?.nextStep ?? (
+             result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.");
+          this.feedbackTone = result.status === "cancelled" ? "warning" : unfinished ? "error" : "info";
        } catch (error) {
         this.showFailedOperation = !controller.signal.aborted;
         onError?.();
@@ -304,7 +359,8 @@ export class Conversation {
         this.unappliedSteering = 0;
         this.codingTurn = false;
         this.activeSince = this.roundSince = undefined;
-        this.activeRound = 0;
+         this.activeRound = 0;
+         this.stagnantRounds = 0;
         this.turn = undefined;
         this.state = "idle";
          this.activeModel = undefined;
@@ -351,6 +407,46 @@ export class Conversation {
     this.sheet = { title, detail, markdown };
     this.changed();
   }
+  async chatGPT() {
+    await this.open();
+    this.canSwitch();
+    const client = this.clientRequired();
+    if (client.kind === "local") throw new Error("Choose personal or work with /profile before configuring ChatGPT.");
+    const { allowRemoteInference, openAIHostId } = client.chatGPTSettings;
+    const save = async (settings: ChatGPTSettings) => {
+      this.canSwitch();
+      if (this.exiting || this.client !== client) throw new Error("Reopen ChatGPT settings before editing.");
+      this.dismiss();
+      const saving = this.binding = (async () => {
+        const next = await client.saveChatGPTSettings(settings);
+        this.trustedRoute = undefined;
+        await client.close();
+        this.client = next;
+        this.message(`ChatGPT settings saved for ${client.kind}. Use /models to connect.`);
+      })();
+      try { await saving; }
+      finally { this.binding = undefined; }
+      if (!this.exiting) await this.chatGPT();
+    };
+    this.dismiss();
+    this.sheet = { title: `ChatGPT settings · ${client.kind}`, choices: [
+      { label: `Remote inference: ${allowRemoteInference ? "on · disable" : "off · enable"}`,
+        choose: () => save({ allowRemoteInference: !allowRemoteInference }) },
+      { label: `Edit OpenAI host ID · ${openAIHostId ?? "not configured"}`, choose: () => {
+        this.sheet = { title: "OpenAI host ID · urn:uuid:…", prompt: (value) => {
+          const trimmed = value.trim();
+          const id = trimmed.startsWith("urn:uuid:") ? trimmed : `urn:uuid:${trimmed}`;
+          if (!/^urn:uuid:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+            throw new Error("Enter a valid UUID, optionally prefixed with urn:uuid:.");
+          }
+          return save({ openAIHostId: id });
+        } };
+        this.changed();
+      } },
+      ...(!openAIHostId ? [{ label: "Generate an OpenAI host ID", choose: () => save({ openAIHostId: `urn:uuid:${randomUUID()}` }) }] : []),
+    ] };
+    this.changed();
+  }
   async models() {
     await this.open();
     if (this.binding) throw new Error("Wait for the profile change.");
@@ -365,24 +461,86 @@ export class Conversation {
       const models = await client.models(controller.signal);
       if (controller.signal.aborted) return;
       const connect = { label: "Ligar conta ChatGPT", choose: async () => {
+        this.trustedRoute = undefined;
+        if (!client.chatGPTSettings.allowRemoteInference || !client.chatGPTSettings.openAIHostId) return this.chatGPT();
         this.dismiss();
         const controller = this.load = new AbortController();
-        try { await client.login(controller.signal); this.message("Conta ChatGPT ligada. Modelos atualizados."); await this.models(); }
+         try {
+           const models = await client.login(controller.signal);
+           this.message(models.length ? `Conta ChatGPT ligada. ${models.length} modelo(s) devolvido(s) pela OpenAI.`
+             : "Conta ChatGPT ligada, mas a OpenAI não devolveu modelos.");
+           await this.models();
+         }
         catch (error) { this.report(error); }
         finally { if (this.load === controller) this.load = undefined; }
       } };
       this.sheet = { title: "Models · applies at next turn boundary", choices: [
-        automatic, ...(client.kind === "local" ? [] : [connect]), ...models.map(({ model, reason, select }) => ({
-          label: select ? `ollama · ${model.model} · installed; tool support unverified`
-            : `${model.runtime} · ${model.key} (${model.model}) · ${reason ?? `tested ${model.tested.join("+")}; ${model.contextTokens} context`}`,
+        automatic, ...(client.kind === "local" ? [] : [connect, { label: "ChatGPT settings · active profile", choose: () => this.chatGPT() }]),
+        ...(client.chatGPTDiscovery ? [{ label: `ChatGPT · ${client.chatGPTDiscovery}`, choose: () => this.message(client.chatGPTDiscovery!) }] : []),
+        ...models.map(({ model, displayName, reason, select, configureChat }) => ({
+          label: configureChat ? `openai · ${displayName ?? model.model} · add for chat (no tools)`
+            : select ? `ollama · ${model.model} · installed; tool support unverified`
+             : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${reason ?? (model.chatOnly
+               ? `chat only; ${model.contextTokens} context` : model.functionTools ? "functions verified · select explicitly"
+                 : `tested ${model.tested.join("+")}; ${model.contextTokens} context`)}`,
           choose: () => {
             if (this.binding || this.client !== client) return;
+            if (configureChat) {
+              this.canSwitch();
+              this.sheet = { title: `Context budget for ${model.model} · Enter for 8192 (no tools)`, prompt: async (value) => {
+                this.canSwitch();
+                if (this.client !== client || this.exiting) throw new Error("Reopen /models before saving.");
+                const text = value.trim() || "8192";
+                const context = Number(text);
+                if (!/^\d+$/.test(text) || !Number.isSafeInteger(context) || context < 2048 || context > 10_000_000) {
+                  throw new Error("Enter a context budget from 2048 to 10000000 tokens.");
+                }
+                const saving = this.binding = configureChat(context);
+                try { await saving; }
+                finally { this.binding = undefined; }
+                if (!this.exiting) this.setPin(model.key, `${model.model} · chat only`);
+              } };
+              this.changed();
+              return;
+            }
             if (reason) return this.message(reason);
             select?.();
             this.setPin(model.key, select ? model.model : undefined);
             if (select) this.message(`Selected ${model.model} for this launch${this.paused && this.queued.length ? " · /go to send queued prompt" : ""}.`);
           },
         })),
+        ...models.flatMap(({ model, displayName, setFunctionTools }) => setFunctionTools ? [{
+          label: `openai · ${displayName ?? model.model} · manage function tools`,
+          choose: () => {
+            this.canSwitch();
+            if (this.client !== client || this.exiting) return;
+            const change = async (enable: boolean) => {
+              this.canSwitch();
+              if (this.client !== client || this.exiting) return;
+              this.dismiss();
+              const controller = this.load = new AbortController();
+              const saving = this.binding = setFunctionTools(enable, controller.signal);
+              this.message(enable ? "Testing ChatGPT functions with synthetic data…" : "Switching back to chat only…");
+              try { await saving; }
+              finally {
+                if (this.load === controller) this.load = undefined;
+                this.binding = undefined;
+              }
+              this.trustedRoute = undefined;
+              if (!this.exiting) {
+                this.setPin(model.key, `${displayName ?? model.model} · ${enable ? "functions verified" : "chat only"}`);
+                if (enable) this.message("Functions verified and selected. Workspace tools remain subject to profile permissions.");
+              }
+            };
+            this.sheet = { title: `Function tools · ${displayName ?? model.model}`, choices: [
+              { label: "Cancel", choose: () => this.models() },
+              { label: "Test and enable · sends up to two synthetic requests to OpenAI; no workspace data or effects",
+                choose: () => change(true) },
+              ...(model.functionTools ? [{ label: "Switch back to chat only", choose: () => change(false) }] : []),
+            ] };
+            this.changed();
+          },
+        }] : []),
       ] };
       this.changed();
     } catch (error) {
@@ -559,6 +717,7 @@ export class Conversation {
   }
   private newSession() {
     this.canSwitch();
+    this.trustedRoute = undefined;
     this.subjects.delete("");
     this.session = this.model = this.provider = undefined;
     this.remaining = this.before = undefined;
@@ -573,6 +732,7 @@ export class Conversation {
     const page = await client.historyPage(id);
     this.canSwitch();
     this.session = id;
+    this.trustedRoute = undefined;
     this.transcript = new Transcript();
     this.operationTurn = undefined;
     this.transcript.prepend(page.events);
