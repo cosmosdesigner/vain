@@ -9,15 +9,16 @@ import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
 
 export type ProfileKind = Exclude<Profile["kind"], "local">;
-export type ChatGPTSettings = { allowRemoteInference?: boolean; openAIHostId?: string };
+export type ChatGPTSettings = { allowRemoteInference?: boolean; openAIHostId?: string; openRouterApiKey?: string };
 export type AddonExecutable = { addon: string; executable: string; metadata?: string };
 export type DailyConfig = {
   models: CatalogModel[];
   turnBudget?: Partial<TurnBudget>;
   profiles?: {
     personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
-      addonExecutables?: AddonExecutable[] };
-    work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string };
+      openRouterApiKey?: string; addonExecutables?: AddonExecutable[] };
+    work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
+      openRouterApiKey?: string };
   };
 };
 const text = { type: "string", minLength: 1, maxLength: 256 };
@@ -25,7 +26,8 @@ const bool = { type: "boolean" };
 // Remote inference is a per-profile capability, not a per-profile-kind one: any non-local
 // profile section may opt in with the same flags.
 const remote = { allowRemoteInference: bool,
-  openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" } };
+  openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" },
+  openRouterApiKey: { type: "string", pattern: "^sk-or-v1-[a-zA-Z0-9_-]+$", maxLength: 256 } };
 const profiles = (commands: string[], extra = {}) => ({ type: "object", additionalProperties: false,
   properties: { commands: { enum: commands }, approveWrites: bool, ...extra } });
 const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyConfig>({
@@ -56,7 +58,7 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
       type: "object", additionalProperties: false,
       required: ["key", "runtime", "model", "contextTokens", "reserveTokens", "evidence", "tested"],
       properties: {
-        key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "splash", "openai"] },
+        key: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,48}$" }, runtime: { enum: ["ollama", "llama-server", "splash", "openai", "openrouter"] },
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
         tested: { type: "array", uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
@@ -64,9 +66,14 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
         functionTools: { const: true },
         think: { oneOf: [{ type: "boolean" }, { type: "string" }] },
       }, not: { required: ["chatOnly", "functionTools"] },
-      if: { anyOf: [{ required: ["chatOnly"] }, { required: ["functionTools"] }] }, then: { properties: {
-        runtime: { const: "openai" }, tested: { type: "array", maxItems: 0 },
-      } }, else: { properties: { tested: { type: "array", minItems: 1 } } },
+      // Chat-only stays OpenAI-only; function tools also cover user-enabled OpenRouter entries.
+      allOf: [
+        { if: { anyOf: [{ required: ["chatOnly"] }, { required: ["functionTools"] }] }, then: { properties: {
+          tested: { type: "array", maxItems: 0 },
+        } }, else: { properties: { tested: { type: "array", minItems: 1 } } } },
+        { if: { required: ["chatOnly"] }, then: { properties: { runtime: { const: "openai" } } } },
+        { if: { required: ["functionTools"] }, then: { properties: { runtime: { enum: ["openai", "openrouter"] } } } },
+      ],
     } },
   },
 });
@@ -125,13 +132,14 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     if (keys.has(model.key)) throw new Error(`Duplicate model key: ${model.key}`);
     keys.add(model.key);
     const endpoint = model.endpoint ? new URL(model.endpoint) : undefined;
-    if ((model.runtime === "openai" && endpoint) || (endpoint &&
+    if (((model.runtime === "openai" || model.runtime === "openrouter") && endpoint) || (endpoint &&
       (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password ||
        endpoint.pathname !== "/" || endpoint.search || endpoint.hash))) {
       throw new Error(`Invalid provider origin for ${model.key}`);
     }
     const origin = endpoint?.origin ?? (model.runtime === "ollama" ? "http://127.0.0.1:11434" :
-      model.runtime === "llama-server" ? "http://127.0.0.1:9931" : "https://api.openai.com");
+      model.runtime === "llama-server" ? "http://127.0.0.1:9931" :
+      model.runtime === "openrouter" ? "https://openrouter.ai" : "https://api.openai.com");
     const identity = JSON.stringify([model.runtime, model.model, origin]);
     if (identities.has(identity)) throw new Error(`Duplicate model/backend identity: ${model.key}`);
     identities.add(identity);
@@ -191,6 +199,19 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       if (current.models.some((entry) => entry.key === model.key ||
         (entry.runtime === "openai" && entry.model === model.model))) {
         throw new Error("This model or catalogue key already exists. Reopen /models.");
+      }
+      return { ...current, models: [...current.models, model] };
+    }),
+    saveOpenRouterModel: (profile: ProfileKind, model: CatalogModel) => updateConfig(profile, (current) => {
+      if (model.runtime !== "openrouter") throw new Error("OpenRouter model entries must use the openrouter runtime.");
+      const active = current.profiles?.[profile];
+      if (!active?.allowRemoteInference || !active.openRouterApiKey) {
+        throw new Error("Enable remote inference and configure an OpenRouter API key in the active profile first.");
+      }
+      checkModelBudget(model);
+      if (current.models.some((entry) => entry.key === model.key ||
+        (entry.runtime === "openrouter" && entry.model === model.model))) {
+        throw new Error("This OpenRouter model or catalogue key already exists. Reopen /models.");
       }
       return { ...current, models: [...current.models, model] };
     }),

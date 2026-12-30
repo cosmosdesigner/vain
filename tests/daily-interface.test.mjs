@@ -324,6 +324,71 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
   assert.ok(credentials.mock.callCount() > 0);
 });
 
+test("OpenRouter settings, account discovery and add-with-tools flow through the TUI", async (t) => {
+  const { workspace, state } = await dirs();
+  const ui = new Conversation(workspace, state, "work");
+  t.after(async () => { await ui.shutdown(); await rm(dirname(state), { recursive: true, force: true }); });
+  await writeFile(join(state, "config.json"), JSON.stringify({ models: [], profiles: {
+    work: { allowRemoteInference: true },
+  } }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    requests.push(`${init?.method ?? "GET"} ${url.origin}${url.pathname}`);
+    assert.equal(url.origin, "https://openrouter.ai");
+    assert.equal(init?.headers?.authorization, "Bearer sk-or-v1-REPLACE_ME");
+    return Response.json({ data: [
+      { id: "openai/gpt-4o-mini", name: "GPT-4o mini" },
+      { id: "anthropic/claude-sonnet", name: "Claude Sonnet" },
+      { id: "\x00bad-control" }, { id: "x".repeat(257) },
+    ] });
+  });
+  await ui.models();
+  assert.deepEqual(requests, [], "no OpenRouter discovery without a profile API key");
+  assert.deepEqual(ui.sheet.choices.filter(({ label }) => label.includes("add with tools")), []);
+  // The API key is configured in the remote settings screen.
+  await ui.chatGPT();
+  await ui.sheet.choices.find(({ label }) => label.startsWith("OpenRouter API key · not configured")).choose();
+  assert.throws(() => ui.sheet.prompt("invalid"), /valid OpenRouter API key/);
+  await ui.sheet.prompt("sk-or-v1-REPLACE_ME");
+  assert.ok(ui.sheet.choices.some(({ label }) => label.startsWith("OpenRouter API key · configured")));
+  assert.equal(JSON.parse(await readFile(join(state, "config.json"), "utf8")).profiles.work.openRouterApiKey,
+    "sk-or-v1-REPLACE_ME");
+  // /models discovers the account catalogue and offers function tools on add.
+  await ui.models();
+  assert.deepEqual(requests, ["GET https://openrouter.ai/api/v1/models"]);
+  assert.deepEqual(ui.sheet.choices.filter(({ label }) => label.includes("add with tools")).map(({ label }) => label),
+    ["openrouter · GPT-4o mini · discovered · add with tools",
+      "openrouter · Claude Sonnet · discovered · add with tools"]);
+  await ui.sheet.choices.find(({ label }) => label.includes("add with tools")).choose();
+  assert.match(ui.sheet.title, /Context budget for openai\/gpt-4o-mini .*\(function tools\)/);
+  await ui.sheet.prompt("");
+  const pin = ui.pin;
+  assert.ok(pin);
+  assert.equal(ui.pinLabel, "openai/gpt-4o-mini · function tools");
+  const saved = JSON.parse(await readFile(join(state, "config.json"), "utf8"));
+  assert.equal(saved.models.length, 1);
+  assert.equal(saved.models[0].key, pin);
+  assert.equal(saved.models[0].runtime, "openrouter");
+  assert.equal(saved.models[0].functionTools, true);
+  assert.deepEqual(saved.models[0].tested, []);
+  assert.equal(saved.models[0].contextTokens, 8192);
+  assert.equal(saved.models[0].reserveTokens, 1024);
+  // The configured entry replaces the discovered one; duplicate discovery adds nothing.
+  await ui.models();
+  assert.deepEqual(ui.sheet.choices.filter(({ label }) => label.includes("add with tools")).map(({ label }) => label),
+    ["openrouter · Claude Sonnet · discovered · add with tools"]);
+  const configured = ui.sheet.choices.find(({ label }) => label.startsWith(`openrouter · ${pin} `));
+  assert.ok(configured, JSON.stringify(ui.sheet.choices.map(({ label }) => label)));
+  assert.match(configured.label, /protocol-compatible · function tools enabled · select explicitly/);
+  // The explicit discovery button refreshes the account catalogue.
+  await ui.sheet.choices.find(({ label }) => label === "OpenRouter · discover models").choose();
+  assert.equal(ui.sheet.title, "Models · applies at next turn boundary");
+  assert.match(ui.notice, /OpenRouter devolveu 4 modelo\(s\)\./);
+  assert.deepEqual(ui.sheet.choices.filter(({ label }) => label.includes("add with tools")).map(({ label }) => label),
+    ["openrouter · Claude Sonnet · discovered · add with tools"]);
+});
+
 test("ChatGPT enables the shared native and add-on tools after an account-bound function test", async (t) => {
   const { workspace, state } = await dirs();
   const ui = new Conversation(workspace, state, "work");

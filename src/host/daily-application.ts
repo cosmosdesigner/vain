@@ -4,6 +4,7 @@ import { continuationObjective, continuationParent } from "../core/continuation.
 import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
 import { LlamaServerProvider } from "../providers/llama-server-provider.js";
+import { OpenRouterProvider } from "../providers/openrouter-provider.js";
 import { SplashProvider } from "../providers/splash-provider.js";
 import { ChatGPTDiscoveryError, OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
@@ -25,7 +26,7 @@ export type Metrics = {
 };
 export const metrics: Metrics = { startupRequests: 0, discoveryRequests: 0, routingInferenceCalls: 0, turnInferenceCalls: 0,
   headersMs: [], firstOutputMs: [], ollamaLoadMs: [] };
-type Provider = OllamaProvider | LlamaServerProvider | SplashProvider | OpenAILogin;
+type Provider = OllamaProvider | LlamaServerProvider | SplashProvider | OpenRouterProvider | OpenAILogin;
 type Entry = Candidate & { provider: Provider };
 type ModelOption = { model: CatalogModel; evidenceLevel: ModelEvidenceLevel; displayName?: string; reason?: string;
   select?: () => void; configureChat?: (contextTokens: number) => Promise<void>;
@@ -52,7 +53,7 @@ export async function openDailyApplication(workspace: string, directory: string,
 
   function client(kind: Profile["kind"]) {
     const config = kind === "local" ? undefined : state.config.profiles?.[kind];
-    const { openAIHostId: hostId, allowRemoteInference } = config ?? {};
+    const { openAIHostId: hostId, allowRemoteInference, openRouterApiKey } = config ?? {};
     const profile: Profile = kind === "local" ? { kind, commands: "restricted" }
       : kind === "work" ? { kind, ...state.config.profiles?.work }
       : { kind, ...state.config.profiles?.personal };
@@ -121,8 +122,14 @@ export async function openDailyApplication(workspace: string, directory: string,
       ? new OpenAILogin(undefined, hostId, (input, init) =>
         String(input).startsWith("https://auth.openai.com/") ? fetch(input, { ...init, redirect: "error" }) : transport(input, init))
       : undefined;
+    // Discovery shares the profile API key; per-model providers are built in entries().
+    const openrouter = openRouterApiKey && allowRemoteInference
+      ? new OpenRouterProvider({ apiKey: openRouterApiKey }, transport)
+      : undefined;
     let discoveredOpenAI: CatalogModel[] = [];
     let chatGPTDiscovery: string | undefined;
+    let discoveredOpenRouter: CatalogModel[] = [];
+    let openRouterDiscovery: string | undefined;
 
     const displayNames = new Map<string, string>();
     function updateDiscovery(models: { id: string; name?: string }[]) {
@@ -145,10 +152,29 @@ export async function openDailyApplication(workspace: string, directory: string,
       populated = undefined;
     }
 
+    function updateOpenRouterDiscovery(models: { id: string; name?: string }[]) {
+      for (const { id, name } of models) if (name) displayNames.set(id, name);
+      openRouterDiscovery = models.length ? undefined : "No models returned by the OpenRouter account.";
+      const known = new Set(configured.filter((model) => model.runtime === "openrouter").map((model) => model.model));
+      const keys = new Set(configured.map((model) => model.key));
+      discoveredOpenRouter = [];
+      for (const { id } of models) {
+        if (id.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(id) || !id.trim()) continue;
+        const key = `openrouter-${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
+        if (known.has(id) || keys.has(key)) continue;
+        keys.add(key);
+        known.add(id);
+        // Account visibility is not evidence of context capacity; tools are user-enabled at add time.
+        discoveredOpenRouter.push({ key, runtime: "openrouter", model: id, contextTokens: 0,
+          reserveTokens: 0, tested: [], evidence: "Account discovery only" });
+      }
+      populated = undefined;
+    }
+
     function entries() {
       const byKey = new Map<string, Entry>(), unavailable = new Map<string, string>();
-      for (const model of [...configured, ...discoveredOpenAI]) {
-        if (discoveredOpenAI.includes(model)) {
+      for (const model of [...configured, ...discoveredOpenAI, ...discoveredOpenRouter]) {
+        if (discoveredOpenAI.includes(model) || discoveredOpenRouter.includes(model)) {
           unavailable.set(model.key, "configure context and tested capabilities in config.json");
           continue;
         }
@@ -157,13 +183,19 @@ export async function openDailyApplication(workspace: string, directory: string,
             ? "profile disallows cloud" : "configure an eligible OpenAI login host ID");
           continue;
         }
+        if (model.runtime === "openrouter" && !openRouterApiKey) {
+          unavailable.set(model.key, "configure an OpenRouter API key in the active profile");
+          continue;
+        }
          const provider = model.runtime === "ollama" ? new OllamaProvider({
           baseUrl: model.endpoint, contextTokens: model.contextTokens, think: model.think, onLoadMs: (ms) => metrics.ollamaLoadMs.push(ms),
         }, transport) : model.runtime === "llama-server"
           ? new LlamaServerProvider({ baseUrl: model.endpoint }, transport)
           : model.runtime === "splash"
             ? new SplashProvider({ baseUrl: model.endpoint }, transport)
-            : openai!;
+            : model.runtime === "openrouter"
+              ? new OpenRouterProvider({ apiKey: openRouterApiKey, baseUrl: model.endpoint, model: model.model }, transport)
+              : openai!;
         if (provider instanceof OpenAILogin) provider.requireToolVerification(model.model, !!model.functionTools);
         const { target, decision } = providerPolicy(provider, profile);
         if (decision === "deny") { unavailable.set(model.key, "destination denied by profile"); continue; }
@@ -294,7 +326,9 @@ export async function openDailyApplication(workspace: string, directory: string,
     return {
       kind,
       get chatGPTDiscovery() { return chatGPTDiscovery; },
-      chatGPTSettings: { allowRemoteInference: !!allowRemoteInference, openAIHostId: hostId },
+      get openRouterDiscovery() { return openRouterDiscovery; },
+      chatGPTSettings: { allowRemoteInference: !!allowRemoteInference, openAIHostId: hostId,
+        ...(openRouterApiKey ? { openRouterApiKey } : {}) },
       async saveChatGPTSettings(settings: ChatGPTSettings) {
         if (kind === "local") throw new Error("Choose a profile with /profile before configuring ChatGPT.");
         const updated = await state.saveChatGPTSettings(kind, settings);
@@ -403,11 +437,22 @@ export async function openDailyApplication(workspace: string, directory: string,
              chatGPTDiscovery = error instanceof ChatGPTDiscoveryError ? error.message : "Could not discover ChatGPT models.";
            }
         }
+        if (openrouter) {
+          try {
+            const discoverySignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+            updateOpenRouterDiscovery(await openrouter.discover((input, init) =>
+              fetch(input, { ...init, signal: discoverySignal, redirect: "error" })));
+          } catch (error) {
+            signal.throwIfAborted();
+            updateOpenRouterDiscovery([]);
+            openRouterDiscovery = error instanceof Error ? error.message : "Could not discover OpenRouter models.";
+          }
+        }
         const { byKey, unavailable } = catalog();
         const probe = checkAvailability(signal);
           const known: ModelOption[] = await Promise.all(configured.map(async (model) => {
            const entry = byKey.get(model.key);
-            const setFunctionTools = kind !== "local" && openai && hostId && (model.chatOnly || model.functionTools)
+            const setFunctionTools = kind !== "local" && openai && hostId && model.runtime === "openai" && (model.chatOnly || model.functionTools)
               ? async (enable: boolean, signal: AbortSignal) => {
                 if (enable) {
                    const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
@@ -420,7 +465,7 @@ export async function openDailyApplication(workspace: string, directory: string,
                 populated = undefined;
               } : undefined;
              const reason = entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured";
-             return { model, displayName: model.runtime === "openai" ? displayNames.get(model.model) : undefined,
+             return { model, displayName: model.runtime === "openai" || model.runtime === "openrouter" ? displayNames.get(model.model) : undefined,
                evidenceLevel: model.functionTools && reason ? "discovered"
                  : modelEvidenceLevel(model, !reason && !!entry && observedProtocol.has(routeIdentity(entry))),
                reason, setFunctionTools };
@@ -434,6 +479,15 @@ export async function openDailyApplication(workspace: string, directory: string,
               state.config.models = next.models;
               populated = undefined;
               discoveredOpenAI = discoveredOpenAI.filter(({ key }) => !configured.some((entry) => entry.key === key));
+            },
+          })), ...discoveredOpenRouter.map((model) => ({
+            model, evidenceLevel: modelEvidenceLevel(model), displayName: displayNames.get(model.model), async configureChat(contextTokens: number) {
+              const next = await state.saveOpenRouterModel(kind, { ...model, contextTokens, reserveTokens: 1024,
+                functionTools: true, evidence: "Account discovery; user-set context budget; function tools enabled" });
+              configured = next.models;
+              state.config.models = next.models;
+              populated = undefined;
+              discoveredOpenRouter = discoveredOpenRouter.filter(({ key }) => !configured.some((entry) => entry.key === key));
             },
           }))];
          const list = await new OllamaProvider().discover((input) => {
@@ -478,6 +532,17 @@ export async function openDailyApplication(workspace: string, directory: string,
         updateDiscovery(models);
         return models;
       },
+        async openRouterModels(signal?: AbortSignal) {
+          if (!openrouter) {
+            throw new Error("OpenRouter discovery requires allowRemoteInference and an OpenRouter API key in the active profile.");
+          }
+          const discoverySignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(8000)]);
+          const models = await openrouter.discover((input, init) =>
+            fetch(input, { ...init, signal: discoverySignal, redirect: "error" }));
+          signal?.throwIfAborted();
+          updateOpenRouterDiscovery(models);
+          return models;
+        },
         async logout() {
           openai?.clearToolVerification();
           await openai?.logout();

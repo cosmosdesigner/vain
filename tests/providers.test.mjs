@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
+import { OpenRouterProvider } from "../build/providers/openrouter-provider.js";
 import { SplashProvider } from "../build/providers/splash-provider.js";
 import { FileCredentialStore, OpenAILogin, pkceChallenge } from "../build/providers/openai-login.js";
 import { chatGPTFixture, chatGPTMemory } from "./fixtures/chatgpt-session.mjs";
@@ -330,5 +331,117 @@ test("Splash discovery returns model catalogue with runtime and capabilities", a
   assert.equal(models[0].runtime, "splash");
   assert.equal(models[0].supportsTools, true);
   assert.equal(models[0].supportsStreaming, true);
+});
+
+test("OpenRouter discovery returns model catalogue with runtime and bearer authentication", async () => {
+  const provider = new OpenRouterProvider({ apiKey: "sk-or-v1-test" });
+  let requested;
+  const models = await provider.discover(async (input, init) => {
+    requested = { url: new URL(input), authorization: init.headers.authorization, redirect: init.redirect };
+    return response(['{"data":[{"id":"openai/gpt-4o-mini","name":"GPT-4o mini"}]}']);
+  });
+  assert.equal(requested.url.href, "https://openrouter.ai/api/v1/models");
+  assert.equal(requested.authorization, "Bearer sk-or-v1-test");
+  assert.equal(requested.redirect, "error");
+  assert.deepEqual(models.map(({ id, name, runtime, template, supportsTools, supportsStreaming }) =>
+    ({ id, name, runtime, template, supportsTools, supportsStreaming })), [{
+    id: "openai/gpt-4o-mini", name: "GPT-4o mini", runtime: "openrouter", template: "configured",
+    supportsTools: true, supportsStreaming: true,
+  }]);
+});
+
+test("OpenRouter parses fragmented SSE tool calls and completion", async () => {
+  const provider = new OpenRouterProvider({ apiKey: "sk-or-v1-test", model: "fixture" });
+  const events = [];
+  for await (const event of provider.stream({
+    model: "fixture",
+    messages: [{ role: "user", content: "read fixture" }],
+  }, undefined, async () => response([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\\"path\\":"}}]}}]}\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"src/account.ts\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+    'data: {"usage":{"prompt_tokens":10,"completion_tokens":5}}\n',
+    "data: [DONE]\n",
+  ]))) events.push(event);
+  assert.deepEqual(events.map((event) => event.type), ["tool-call", "complete"]);
+  assert.equal(events[0].name, "read");
+  assert.equal(events[0].argumentsRaw, '{"path":"src/account.ts"}');
+  assert.equal(events[0].callId, "call_1");
+  assert.deepEqual(events[1].usage, { input: 10, output: 5 });
+});
+
+test("OpenRouter sends the configured model, messages and tools with the bearer header", async () => {
+  const bodies = [];
+  let requested;
+  const fetcher = async (input, init) => {
+    requested = { url: new URL(input), authorization: init.headers.authorization, redirect: init.redirect };
+    bodies.push(JSON.parse(init.body));
+    return response(['data: {"choices":[{"delta":{"content":"ok"}}]}\n', "data: [DONE]\n"]);
+  };
+  const provider = new OpenRouterProvider({ apiKey: "sk-or-v1-test", model: "test-model" });
+  for await (const _event of provider.stream({
+    model: "test-model",
+    messages: [{ role: "user", content: "read fixture" }],
+    tools: [{ name: "read", description: "Read a file", inputSchema: { type: "object" } }],
+  }, undefined, fetcher)) { /* drain */ }
+  assert.equal(requested.url.href, "https://openrouter.ai/api/v1/chat/completions");
+  assert.equal(requested.authorization, "Bearer sk-or-v1-test");
+  assert.equal(requested.redirect, "error");
+  assert.equal(bodies[0].model, "test-model");
+  assert.ok(Array.isArray(bodies[0].messages));
+  assert.deepEqual(bodies[0].tools, [{
+    type: "function", function: { name: "read", description: "Read a file", parameters: { type: "object" } },
+  }]);
+  assert.equal(bodies[0].stream, true);
+});
+
+test("OpenRouter assembles interleaved calls before completion and encodes their paired results", async () => {
+  const provider = new OpenRouterProvider({ apiKey: "sk-or-v1-test", model: "fixture" });
+  const messages = [{ role: "user", content: "inspect" }];
+  const events = [];
+  const wire = (tool_calls) => `data: ${JSON.stringify({ choices: [{ delta: { tool_calls } }] })}\n`;
+  for await (const event of provider.stream({ model: "fixture", messages }, undefined, async () => response([
+    wire([{ index: 1, id: "call_1", function: { name: "search", arguments: '{"query":' } },
+      { index: 0, id: "call_0", function: { name: "re", arguments: '{"pa' } }]),
+    wire([{ index: 0, function: { name: "ad", arguments: 'th":"a"}' } },
+      { index: 1, function: { arguments: '"text"}' } }]),
+    "data: [DONE]",
+  ]))) events.push(event);
+  assert.deepEqual(events, [
+    { type: "tool-call", name: "read", argumentsRaw: '{"path":"a"}', index: 0, callId: "call_0" },
+    { type: "tool-call", name: "search", argumentsRaw: '{"query":"text"}', index: 1, callId: "call_1" },
+    { type: "complete" },
+  ]);
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "assistant", content: event.argumentsRaw, toolCallId: event.callId, toolName: event.name });
+  }
+  for (const event of events.slice(0, 2)) {
+    messages.push({ role: "tool", content: "ok", toolCallId: event.callId, toolName: event.name });
+  }
+  for await (const _event of provider.stream({ model: "fixture", messages }, undefined, async (_url, init) => {
+    const history = JSON.parse(init.body).messages;
+    assert.deepEqual(history[1].tool_calls.map(({ id, type }) => [id, type]), [["call_0", "function"], ["call_1", "function"]]);
+    assert.deepEqual(history.slice(2).map(({ tool_call_id }) => tool_call_id), ["call_0", "call_1"]);
+    return response(["data: [DONE]\n"]);
+  })) { /* drain stream */ }
+});
+
+test("OpenRouter reports deterministic truncation and unavailable model", async () => {
+  const provider = new OpenRouterProvider({ apiKey: "sk-or-v1-test", model: "missing" });
+  const truncated = [];
+  for await (const event of provider.stream({ model: "missing", messages: [{ role: "user", content: "read" }] }, undefined, async () =>
+    response(['data: {"choices":[{"delta":{"content":"partial"}}]}\n'])
+  )) truncated.push(event);
+  assert.equal(truncated.at(-1).code, "truncated");
+
+  await assert.rejects(() => provider.discover(async () => response([], 404)), /unavailable/);
+});
+
+test("OpenRouter requires a configured API key before any request", async () => {
+  const provider = new OpenRouterProvider({ model: "fixture" });
+  const noNetwork = async () => { throw new Error("must not fetch"); };
+  await assert.rejects(() => provider.discover(noNetwork), /Configure an OpenRouter API key/);
+  await assert.rejects(async () => {
+    for await (const _event of provider.stream({ model: "fixture", messages: [] }, undefined, noNetwork)) { /* no key */ }
+  }, /Configure an OpenRouter API key/);
 });
 

@@ -50,6 +50,9 @@ export async function doctor(workspace: string, directory: string, requestedProf
       const metadata = { configEntry: index + 1, provider: model.runtime, contextTokens: model.contextTokens,
         reserveTokens: model.reserveTokens, configuredTested: model.tested };
       if (model.runtime === "openai") return { ...metadata, status: login, endpoint: "not-probed" };
+      // OpenRouter is remote and keyed: never probe and never emit the API key.
+      if (model.runtime === "openrouter") return { ...metadata,
+        status: config?.openRouterApiKey ? "configured" : "missing-api-key", endpoint: "not-probed" };
       const provider = model.runtime === "ollama" ? new OllamaProvider({ baseUrl: model.endpoint })
         : model.runtime === "splash" ? new SplashProvider({ baseUrl: model.endpoint })
         : new LlamaServerProvider({ baseUrl: model.endpoint });

@@ -1,5 +1,6 @@
 import { LlamaServerProvider } from "./llama-server-provider.js";
 import { OllamaProvider } from "./ollama-provider.js";
+import { OpenRouterProvider } from "./openrouter-provider.js";
 import { SplashProvider } from "./splash-provider.js";
 import { OpenAILogin } from "./openai-login.js";
 import { readRoundTrip } from "./diagnostic.js";
@@ -10,6 +11,7 @@ async function main() {
     ["llama-server", new LlamaServerProvider()],
     ["splash", new SplashProvider()],
     ["openai", new OpenAILogin()],
+    ["openrouter", new OpenRouterProvider()],
   ] as const) {
     try {
       const models = await provider.discover();

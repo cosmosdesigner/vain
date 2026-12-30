@@ -1,6 +1,6 @@
 {
   "profiles": {
-    "personal": { "commands": "personal", "allowRemoteInference": false },
+    "personal": { "commands": "personal", "allowRemoteInference": false, "openRouterApiKey": "sk-or-v1-REPLACE_ME" },
     "work": { "commands": "restricted", "approveWrites": true }
   },
   "models": [
@@ -13,6 +13,15 @@
       "reserveTokens": 4096,
       "tested": ["read", "edit", "run"],
       "evidence": "Milestone 4 Ollama DTO fixture; revalidate model digest and context on this server."
+    },
+    {
+      "key": "openrouter-remote",
+      "runtime": "openrouter",
+      "model": "openai/gpt-4o-mini",
+      "contextTokens": 128000,
+      "reserveTokens": 4096,
+      "tested": ["read"],
+      "evidence": "Example remote OpenRouter entry; requires openRouterApiKey and allowRemoteInference in the profile. Retest capabilities for your model."
     }
   ]
 }

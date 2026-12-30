@@ -222,6 +222,60 @@ Credentials are separate from configuration, journals and diagnostic output; do
 not copy them into the repository or share them. Offline fixtures do not validate
 a live ChatGPT account, plan, browser callback or production Keychain behavior.
 
+## OpenRouter (optional)
+
+OpenRouter is an optional remote backend that runs through your own API key;
+there is no OAuth or browser sign-in. Bind the workspace to `personal` or
+`work`, then enable remote inference and enter your key. In the TUI, open
+`/models` and choose **OpenRouter · discover models** to list the models your
+key can access. Vain lists model IDs from the OpenRouter model API; the key
+itself is never displayed.
+
+To add a model, pick a discovered entry marked **add with tools**. Enter a
+context budget, or press Enter to use 8,192 tokens as a starting budget (not a
+verified model limit). Vain saves the model with function tools enabled and
+pins it for the next turn. Send a message and review the outbound context
+before approving it. On a later launch, select the saved model again in
+`/models`. Function tools are enabled during discovery but are not protocol-
+verified the way the ChatGPT flow verifies them; treat the model as discovered
+until you record task-validated capabilities. Auto still requires independently
+evaluated capabilities and never selects such a model by default.
+
+You can also configure this directly in the active profile in `config.json`:
+
+```json
+{
+  "profiles": {
+    "personal": {
+      "commands": "personal",
+      "allowRemoteInference": true,
+      "openRouterApiKey": "sk-or-v1-REPLACE-WITH-YOUR-KEY"
+    }
+  },
+  "models": [
+    {
+      "key": "openrouter-model",
+      "runtime": "openrouter",
+      "model": "MODEL-ID",
+      "contextTokens": 32768,
+      "reserveTokens": 4096,
+      "functionTools": true,
+      "tested": [],
+      "evidence": "User-set context budget; function tools enabled, not task-validated."
+    }
+  ]
+}
+```
+
+For `work`, put the settings under `profiles.work` (omit `"commands": "personal"`).
+The interactive `local` mode cannot connect to OpenRouter. The API key must be
+an `sk-or-v1-` value and is treated as a secret: it lives only in your private,
+owner-only `config.json`, is never shown in `/models`, `/config`, `doctor`
+output or journals, and must not be committed or copied into the repository.
+Cloud inference is disabled by default; like ChatGPT, reviewing the actual
+outbound request before each send at the default permission tier remains your
+responsibility.
+
 ### Model evidence and route changes
 
 Treat an installed or listed model as **discovered**. A successful response or

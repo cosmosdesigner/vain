@@ -585,7 +585,7 @@ export class Conversation {
     this.canSwitch();
     const client = this.clientRequired();
     if (client.kind === "local") throw new Error("Choose personal or work with /profile before configuring ChatGPT.");
-    const { allowRemoteInference, openAIHostId } = client.chatGPTSettings;
+    const { allowRemoteInference, openAIHostId, openRouterApiKey } = client.chatGPTSettings;
     const save = async (settings: ChatGPTSettings) => {
       this.canSwitch();
       if (this.exiting || this.client !== client) throw new Error("Reopen ChatGPT settings before editing.");
@@ -617,6 +617,14 @@ export class Conversation {
         this.changed();
       } },
       ...(!openAIHostId ? [{ label: "Generate an OpenAI host ID", choose: () => save({ openAIHostId: `urn:uuid:${randomUUID()}` }) }] : []),
+      { label: `OpenRouter API key · ${openRouterApiKey ? "configured" : "not configured"}`, choose: () => {
+        this.sheet = { title: "OpenRouter API key · sk-or-v1-…", prompt: (value) => {
+          const trimmed = value.trim();
+          if (!/^sk-or-v1-[a-zA-Z0-9_-]+$/.test(trimmed)) throw new Error("Enter a valid OpenRouter API key (sk-or-v1-…).");
+          return save({ openRouterApiKey: trimmed });
+        } };
+        this.changed();
+      } },
     ] };
     this.changed();
   }
@@ -659,22 +667,52 @@ export class Conversation {
            if (this.load === controller) this.dismiss();
          }
       } };
+      const discover = { label: "OpenRouter · discover models", choose: async () => {
+        if (this.turn || this.binding || this.exiting || this.client !== client) throw new Error("Finish the current operation before discovering OpenRouter models.");
+        this.trustedRoute = undefined;
+        if (!client.chatGPTSettings.allowRemoteInference || !client.chatGPTSettings.openRouterApiKey) return this.chatGPT();
+        this.dismiss();
+        const controller = this.load = new AbortController();
+        this.sheet = { title: "OpenRouter · discovering models", choices: [
+          { label: "Cancel discovery", choose: () => this.dismiss() },
+        ] };
+        this.changed();
+        const discovering = client.openRouterModels(controller.signal);
+        const binding = this.binding = discovering.then(() => undefined, () => undefined);
+        try {
+          const models = await discovering;
+          controller.signal.throwIfAborted();
+          this.message(models.length ? `OpenRouter devolveu ${models.length} modelo(s).`
+            : "O OpenRouter não devolveu modelos.");
+          if (this.binding === binding) this.binding = undefined;
+          await this.models();
+        }
+        catch (error) { if (!controller.signal.aborted) this.report(error); }
+        finally {
+          if (this.binding === binding) this.binding = undefined;
+          if (this.load === controller) this.dismiss();
+        }
+      } };
       this.sheet = { title: "Models · applies at next turn boundary", choices: [
-        automatic, ...(client.kind === "local" ? [] : [connect, { label: "ChatGPT settings · active profile", choose: () => this.chatGPT() }]),
+        automatic, ...(client.kind === "local" ? [] : [connect, discover, { label: "ChatGPT settings · active profile", choose: () => this.chatGPT() }]),
         ...(client.chatGPTDiscovery ? [{ label: `ChatGPT · ${client.chatGPTDiscovery}`, choose: () => this.message(client.chatGPTDiscovery!) }] : []),
+        ...(client.openRouterDiscovery ? [{ label: `OpenRouter · ${client.openRouterDiscovery}`, choose: () => this.message(client.openRouterDiscovery!) }] : []),
          ...models.map(({ model, evidenceLevel, displayName, reason, select, configureChat }) => ({
-           label: configureChat ? `openai · ${displayName ?? model.model} · discovered · add for chat (no tools)`
+           label: configureChat
+             ? model.runtime === "openrouter"
+               ? `openrouter · ${displayName ?? model.model} · discovered · add with tools`
+               : `openai · ${displayName ?? model.model} · discovered · add for chat (no tools)`
              : select ? `ollama · ${model.model} · ${evidenceLevel} · installed; tool support unverified`
               : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${!reason && evidenceLevel === "task-validated"
                 ? `tested ${model.tested.join("+")} · task-validated; ${model.contextTokens} context`
                 : `${evidenceLevel} · ${reason ?? (model.chatOnly ? `chat only; ${model.contextTokens} context`
-                  : model.functionTools ? "functions verified · select explicitly"
+                  : model.functionTools ? (model.runtime === "openrouter" ? "function tools enabled · select explicitly" : "functions verified · select explicitly")
                     : `${model.contextTokens} configured context; no task validation`)}`}`,
           choose: () => {
             if (this.binding || this.client !== client) return;
             if (configureChat) {
               this.canSwitch();
-              this.sheet = { title: `Context budget for ${model.model} · Enter for 8192 (no tools)`, prompt: async (value) => {
+              this.sheet = { title: `Context budget for ${model.model} · Enter for 8192 ${model.runtime === "openrouter" ? "(function tools)" : "(no tools)"}`, prompt: async (value) => {
                 this.canSwitch();
                 if (this.client !== client || this.exiting) throw new Error("Reopen /models before saving.");
                 const text = value.trim() || "8192";
@@ -685,7 +723,7 @@ export class Conversation {
                 const saving = this.binding = configureChat(context);
                 try { await saving; }
                 finally { this.binding = undefined; }
-                if (!this.exiting) this.setPin(model.key, `${model.model} · chat only`);
+                if (!this.exiting) this.setPin(model.key, model.runtime === "openrouter" ? `${model.model} · function tools` : `${model.model} · chat only`);
               } };
               this.changed();
               return;
