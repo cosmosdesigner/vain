@@ -35,6 +35,12 @@ function relocateShim(text, path, roots) {
   const label = `bin shim: ${path}`;
   const unsupported = () => new Error(`Unsupported provisioned dependency ${label}`);
   const targets = [];
+  const basedir = dirname(join(roots[0], path));
+  const assertRelativeEntry = (tail) => {
+    if (!tail || isAbsolute(tail) || /[\\`$]/.test(tail) || !isWithin(roots[0], resolve(basedir, tail))) {
+      throw unsupported();
+    }
+  };
   if (!text.startsWith("#!/bin/sh\n")) throw unsupported();
   const relocated = text.split("\n").map((line) => {
     if (/^\s*exec\s/.test(line)) {
@@ -44,19 +50,32 @@ function relocateShim(text, path, roots) {
       targets.push(target);
     }
     if (!/^\s*export NODE_PATH=/.test(line)) return line;
-    // pnpm 12 single-quotes the literal list and appends the inherited value
-    // outside those quotes. Only the generated suffix may expand in that form.
+    // Recent pnpm 12 shims are already relocatable. Validate every generated
+    // "$basedir_abs"/'relative/path' component before preserving the assignment.
+    const value = line.slice(line.indexOf("=") + 1);
+    if (value.startsWith('"$basedir_abs"/')) {
+      const entries = value.split(":");
+      if (entries.at(-1) === '"$NODE_PATH"') entries.pop();
+      for (const entry of entries) {
+        const tail = entry.match(/^"\$basedir_abs"\/'([^'"]+)'$/)?.[1];
+        assertRelativeEntry(tail);
+        // Generated paths only ascend from the real .bin directory, never
+        // after descending into a component that could be a symlink.
+        const segments = tail.split("/");
+        const descent = segments.findIndex((segment) => segment !== "..");
+        if (descent >= 0 && segments.slice(descent).includes("..")) throw unsupported();
+      }
+      return line;
+    }
+    // Older pnpm 12 shims single-quote the absolute list and append the
+    // inherited value outside those quotes.
     const literal = line.match(/^(\s*export NODE_PATH=)'([^']+)'(:"\$NODE_PATH")?$/);
     const assignment = literal ?? line.match(/^(\s*export NODE_PATH=)"([^"]+)"$/);
     if (!assignment) throw unsupported();
-    const basedir = dirname(join(roots[0], path));
     const entries = assignment[2].split(":").map((entry) => {
       if (!literal && entry === "$NODE_PATH") return entry;
       if (!literal && entry.startsWith("$basedir/")) {
-        const tail = entry.slice("$basedir/".length);
-        if (!tail || isAbsolute(tail) || /[\\`$]/.test(tail) || !isWithin(roots[0], resolve(basedir, tail))) {
-          throw unsupported();
-        }
+        assertRelativeEntry(entry.slice("$basedir/".length));
         return entry;
       }
       const root = isAbsolute(entry) && roots.find((root) => isWithin(root, entry));

@@ -182,6 +182,9 @@ export interface WorkSummary {
 
 export type DailyMode = "ask" | "plan" | "code" | "review";
 
+export type RunValue = null | boolean | number | string | RunValue[] | { [key: string]: RunValue };
+export interface RunVerification { ok: boolean; evidence?: RunValue; reason?: string }
+
 export type RunEventData =
   | { delta: string }
   | { toolName: string; argumentsRaw: string; index?: number }
@@ -191,12 +194,17 @@ export type RunEventData =
   | { channel: "stdout" | "stderr"; text: string; outputRef?: { id: string; bytes: number } }
   | { instruction: string; workspace: string; profile: string; provider: string; model: string;
       destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string; continuedFrom?: string;
-       plan?: WorkPlan; mode?: DailyMode; modeLocalOnly?: true }
+        plan?: WorkPlan; mode?: DailyMode; modeLocalOnly?: true;
+        runtime?: { version: 1; resources: Readonly<Record<string, RunValue>>; verifyRequired: boolean } }
   | { round: number }
   | { through: string; summary: string }
   | { target: Record<string, unknown>; resolution: "outcome_unknown" | "skip" | "retry"; retryCallId?: string }
-  | { status: "completed" | "blocked" | "failed" | "cancelled"; reason: string; rounds: number; calls: number; work?: WorkSummary }
+  | { status: "completed" | "blocked" | "failed" | "cancelled"; reason: string; rounds: number; calls: number; work?: WorkSummary; answer?: string }
   | { work: WorkSummary; pauseReason: string }
+  | { runtimePause: { status: "blocked" | "cancelled"; reason: string; answer: string; rounds: number; calls: number } }
+  | { runtimeResumed: true }
+  | { runtimeCandidate: string }
+  | { runtimeVerification: RunVerification }
   | { message: string; code?: string };
 
 // =============================================================================

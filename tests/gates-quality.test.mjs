@@ -190,25 +190,30 @@ async function provisionedFixture(t) {
     "",
   ].join("\n"), { mode: 0o755 });
   const writePnpm12Shim = ({
+    shimPath = shim,
     nodePath = [join(pkg, "node_modules"), store, join(modules, ".pnpm", "node_modules")].join(":"),
     target = "../@scope/tool/cli.js",
     inherited = ':"$NODE_PATH"',
-  } = {}) => writeFile(shim, [
-    "#!/bin/sh",
-    'if [ -z "$NODE_PATH" ]; then',
-    `  export NODE_PATH='${nodePath}'`,
-    "else",
-    `  export NODE_PATH='${nodePath}'${inherited}`,
-    "fi",
-    'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
-    `  exec "$basedir/node.exe"  "$basedir_win"/'${target}' "$@"`,
-    'elif [ -x "$basedir/node" ]; then',
-    `  exec "$basedir/node"  "$basedir_abs"/'${target}' "$@"`,
-    "else",
-    `  exec node  "$basedir_abs"/'${target}' "$@"`,
-    "fi",
-    "",
-  ].join("\n"), { mode: 0o755 });
+    relativeEntries,
+  } = {}) => {
+    const list = relativeEntries?.join(":") ?? `'${nodePath}'`;
+    return writeFile(shimPath, [
+      "#!/bin/sh",
+      'if [ -z "$NODE_PATH" ]; then',
+      `  export NODE_PATH=${list}`,
+      "else",
+      `  export NODE_PATH=${list}${inherited}`,
+      "fi",
+      'if [ -n "$exe" ] && [ -x "$basedir/node.exe" ]; then',
+      `  exec "$basedir/node.exe"  "$basedir_win"/'${target}' "$@"`,
+      'elif [ -x "$basedir/node" ]; then',
+      `  exec "$basedir/node"  "$basedir_abs"/'${target}' "$@"`,
+      "else",
+      `  exec node  "$basedir_abs"/'${target}' "$@"`,
+      "fi",
+      "",
+    ].join("\n"), { mode: 0o755 });
+  };
   await writeShim("../@scope/tool/cli.js");
   const manifest = { devDependencies: { "@scope/tool": "1.0.0" } };
   return { temp, modules, staged, store, shim, executable, writeShim, writePnpm12Shim, manifest };
@@ -247,6 +252,41 @@ test("gate relocates the pnpm 12 literal NODE_PATH list and preserves its option
   assert.equal(await readFile(shim, "utf8"), original);
 });
 
+const pnpm12RelativeEntry = (path) => `"$basedir_abs"/'${path}'`;
+
+test("gate preserves validated pnpm 12 basedir_abs NODE_PATH lists unchanged", async (t) => {
+  const { modules, staged, shim, writePnpm12Shim, manifest } = await provisionedFixture(t);
+  await writePnpm12Shim({
+    relativeEntries: [
+      "../.pnpm/tool@1/node_modules/@scope/tool/node_modules",
+      "../.pnpm/tool@1/node_modules",
+      "../.pnpm/node_modules",
+    ].map(pnpm12RelativeEntry),
+  });
+  const original = await readFile(shim, "utf8");
+  await stageDependencies(modules, staged, manifest);
+  assert.equal(await readFile(join(staged, ".bin", "tsc"), "utf8"), original);
+  assert.equal(await readFile(shim, "utf8"), original);
+});
+
+test("gate preserves pnpm 12 NODE_PATH entries that purely ascend from a nested bin directory", async (t) => {
+  const { modules, staged, writePnpm12Shim, manifest } = await provisionedFixture(t);
+  const nested = join(modules, ".pnpm", "is-in-ci@2.0.0", "node_modules", "is-in-ci");
+  await mkdir(join(nested, "node_modules", ".bin"), { recursive: true });
+  await writeFile(join(nested, "package.json"), '{"name":"is-in-ci"}');
+  await writeFile(join(nested, "cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  const nestedShim = join(nested, "node_modules", ".bin", "is-in-ci");
+  await writePnpm12Shim({
+    shimPath: nestedShim,
+    target: "../../cli.js",
+    relativeEntries: [pnpm12RelativeEntry(".."), pnpm12RelativeEntry("../../..")],
+  });
+  const original = await readFile(nestedShim, "utf8");
+  await stageDependencies(modules, staged, manifest);
+  assert.equal(await readFile(join(staged, ".pnpm", "is-in-ci@2.0.0", "node_modules", "is-in-ci",
+    "node_modules", ".bin", "is-in-ci"), "utf8"), original);
+});
+
 for (const [name, breakProvisioning, error] of [
   ["scoped dependency", async ({ modules }) => {
     const path = join(modules, "@scope", "tool");
@@ -279,6 +319,27 @@ for (const [name, breakProvisioning, error] of [
   }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
   ["pnpm 12 shim with an unexpected NODE_PATH suffix", async ({ writePnpm12Shim }) => {
     await writePnpm12Shim({ inherited: ':"$OTHER_PATH"' });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH escaping node_modules", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../../outside")] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH ascending after a path component", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../@scope/tool/../other")] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH ascending immediately after a component", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("is-in-ci/../other")] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH with a bare ascent escaping node_modules", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../..")] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH with an absolute component", async ({ store, writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../.pnpm"), pnpm12RelativeEntry(store)] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH with a shell expansion", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../.pnpm") + '$(unexpected)'] });
+  }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
+  ["pnpm 12 relative NODE_PATH with an unexpected suffix", async ({ writePnpm12Shim }) => {
+    await writePnpm12Shim({ relativeEntries: [pnpm12RelativeEntry("../.pnpm")], inherited: ':"$OTHER_PATH"' });
   }, /Unsupported provisioned dependency bin shim: \.bin\/tsc/],
   ["pnpm 12 shim with an external exec target", async ({ writePnpm12Shim }) => {
     await writePnpm12Shim({ target: "../../outside.js" });

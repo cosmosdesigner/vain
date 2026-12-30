@@ -43,7 +43,12 @@ const help = `# Conversation
  - /resume — continue an unfinished turn.
  - /continue — start a new turn from a partial result.
  - /recover — inspect the reason and choose a recovery action.
- - /mode — choose Ask, Plan, Code, Review or infer the mode for new submissions.
+  - /mode — choose Ask, Plan, Code, Review or infer the mode for new submissions.
+
+# Experimental orchestration
+ - /orchestrate OBJECTIVE — start a separate, read-only workspace session.
+ - /orchestrate — inspect plan, active task, agents, evidence, consumption and result.
+ - Ctrl+C — cancel. /resume — continue a resumable execution in the selected session.
 
 # Approvals
 - Ctrl+O — show approval details.
@@ -328,7 +333,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   };
   const command = (text: string) => {
     const [name, arg, ...extra] = text.trim().split(/\s+/);
-     if (extra.length && name !== "/show" && name !== "/steer" && name !== "/scripts") throw new Error("Too many slash-command arguments. See /help.");
+      if (extra.length && name !== "/show" && name !== "/steer" && name !== "/scripts" && name !== "/orchestrate") throw new Error("Too many slash-command arguments. See /help.");
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/actions": return openActions();
@@ -357,7 +362,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/auto": return c.setPin();
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
-      case "/resume": return c.resume();
+       case "/resume": return c.resume();
+       case "/orchestrate": return c.orchestrate(text.trim().slice(name.length).trim() || undefined);
       case "/recover": return c.recovery();
        case "/continue": return c.continuePartial();
        case "/steer": return c.steer(text.trim().slice(name.length));
@@ -570,7 +576,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
      ? commands.filter(cmd => cmd.startsWith(draft.text)).join("  ")
      : "";
    const label = hint.length > width - 6 ? `${hint.slice(0, width - 8).trimEnd()} …` :
-     hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue · /steer to guide" :
+      hint || (c.decision ? "Approval required" : c.orchestrating ? "/orchestrate · Ctrl+C cancel" :
+        c.state !== "idle" ? "Enter to queue · /steer to guide" :
        width >= 54 ? "Enter send  ·  Ctrl+J newline" : "Enter send");
    const header = `vain${c.permissionTier === 0 ? " · YOLO" : c.permissionTier === 1 ? " · tier 1" : ""} / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
    return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>

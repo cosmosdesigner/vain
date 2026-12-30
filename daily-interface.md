@@ -218,6 +218,53 @@ this performs no workspace effects and tests function protocol, not coding
 competence. The chat/function request does not need to be tested to use Vain
 locally. No provider, repository scan or add-on runtime starts on ordinary launch.
 
+Profile defaults: `local` is the implicit default and has no config section — its
+`commands` mode is always `restricted`, and it has no remote access, no add-ons
+and no ChatGPT login. `work` and `personal` read their settings from `config.json`: `work` allows only
+the `restricted` or `disabled` command modes and defaults to `restricted`, while
+`personal` allows `personal`, `restricted` or `disabled` and defaults to
+`personal`. `approveWrites` defaults to off, so write operations run within the
+workspace scope without a separate prompt; setting `approveWrites: true` makes
+every write an approval request. `allowRemoteInference` defaults to off in both
+named profiles.
+
+A `restricted` command runs under macOS `sandbox-exec` with a default-deny policy:
+no network, no file writes except `/dev/null`, and reads limited to the workspace,
+the Node runtime and system directories. Credential files (`.env`, `.ssh`, keys,
+certificates) and VCS directories are denied. Without `sandbox-exec` the command
+fails closed; there is no unrestricted fallback. The `personal` command mode has
+no sandbox.
+
+The permission tier is per launch and resets on restart and on profile switch.
+Tier 2 is the default and asks before every remote send; tier 1 trusts an approved
+model and destination for the rest of the conversation while keeping tool prompts;
+tier 0 auto-approves remote sends, commands and writes for this launch.
+
+`/orchestrate OBJECTIVE` (up to 4096 characters) opens the experimental
+orchestration: a separate, read-only workspace session. A planner model produces
+either one task or a delegated plan; only `read` and `search` inspection tools
+are available — no writes, commands or add-on processes. A route must be
+task-validated with a tested `read` capability (or a pinned ChatGPT model with
+protocol-compatible function tools); discovery alone is not evidence. Ambiguous
+objectives use local-only Ask, as in ordinary routing.
+
+The route is enabled with one confirmation per run; each outbound request still
+uses the configured permissions tier. Agent creation and tool approvals follow
+the same rules. Limits are per run: 12 tasks, 8 agents, 32 model rounds, 48
+tool calls, 16 verifications and a 180 s deadline; a configured `turnBudget`
+can only lower the model, tool and deadline budgets. The host rejects model
+output or tool arguments over 65,536 characters and more than 32 tool calls per
+round. Verification checks answer presence and recorded inspection results, not
+semantic correctness.
+
+`/orchestrate` without an argument opens the orchestration sheet (status, plan,
+agents, evidence, consumption, result) with resume, clarification and cancel
+(Ctrl+C) actions. A direct plan runs as one task with no agent; a delegated plan
+may allocate agents and ends with a consolidated result that must cover every
+verified task. `/resume` continues a resumable run on its original backend —
+mode, model and destination are restored, and a route that is no longer eligible
+refuses. Unknown effects are never replayed; reconcile them externally.
+
 `--metrics` prints credential-free counters and provider timings on exit.
 `headersMs` is the HTTP wait to response headers (not raw TCP connect time);
 `firstOutputMs` is time to first *visible* text or complete tool call per

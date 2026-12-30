@@ -135,6 +135,57 @@ async function main() {
         run("python3", [join(cwd, "tests/knowledge-pty.py"), binary, workspace, temp], { cwd: workspace });
         return `version ${packedVersion}; packed offline help and zero provider requests`;
       } },
+      { id: "packed runtime/v1 consumer", after: ["packed release"], async run() {
+        const pkg = installed
+          ? join(temp, "installed-prefix", "node_modules", "vain")
+          : join(temp, "extracted", "package");
+        const manifest = JSON.parse(await readFile(join(pkg, "package.json"), "utf8"));
+        assert.deepEqual(manifest.exports?.["./runtime/v1"], {
+          types: "./build/runtime/v1.d.ts",
+          import: "./build/runtime/v1.js",
+        });
+        for (const target of Object.values(manifest.exports["./runtime/v1"])) {
+          const entry = resolve(pkg, target);
+          assert.ok((await lstat(entry)).isFile() && await realpath(entry) === entry,
+            `packed runtime target must be a regular file: ${target}`);
+        }
+        const consumer = join(temp, "runtime-consumer");
+        const modules = join(consumer, "node_modules");
+        const fixtures = ["runtime-documents.mjs", "runtime-register.mjs"];
+        await mkdir(modules, { recursive: true, mode: 0o700 });
+        await symlink(pkg, join(modules, "vain"), "dir");
+        // Check historical paths without loading internal modules.
+        run(process.execPath, ["--input-type=commonjs", "-e", `
+          const assert = require("node:assert/strict");
+          const { join } = require("node:path");
+          for (const [specifier, target] of [
+            ["build/terminal/cli.js", "build/terminal/cli.js"],
+            ["build/terminal/cli", "build/terminal/cli.js"],
+            ["build/providers", "build/providers/index.js"],
+            ["build/sdk", "build/sdk/index.js"],
+            ["build/product-index", "build/product-index.json"],
+            ["build/addon-catalog", "build/addon-catalog.json"],
+            ["package.json", "package.json"],
+            ["package", "package.json"],
+            ["manual", "manual.json"],
+            ["vain.config.example", "vain.config.example.json"],
+            ["release.md", "release.md"],
+          ]) {
+            assert.equal(require.resolve("vain/" + specifier), join(process.argv[1], target));
+          }
+        `, pkg], { cwd: consumer });
+        for (const fixture of fixtures) {
+          await writeFile(join(consumer, fixture), await readFile(join(cwd, "tests/fixtures", fixture)), { flag: "wx" });
+        }
+        run(process.execPath, [
+          join(cwd, "node_modules/typescript/bin/tsc"),
+          "--allowJs", "--checkJs", "--noEmit", "--strict", "--module", "Node16", "--target", "ES2024",
+          "--types", "node", "--typeRoots", join(cwd, "node_modules/@types"), ...fixtures,
+        ], { cwd: consumer });
+        run(process.execPath, ["runtime-documents.mjs"], { cwd: consumer });
+        run(process.execPath, ["runtime-register.mjs", "--smoke"], { cwd: consumer });
+        return "external documents and SQLite registration smokes typechecked and ran against vain/runtime/v1 from the tarball";
+      } },
       { id: "offline PTY replay", after: ["packed release"], run() {
         run("python3", ["tests/terminal-replay.py", binary, "--temp-dir", env.TMPDIR], { timeout: 240_000 });
         return "packed CLI with scripted loopback provider";

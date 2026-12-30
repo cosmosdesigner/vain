@@ -17,6 +17,7 @@ import type { DailyMode } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { isDailyMode, storedDailyBinding } from "./daily-mode.js";
 import { workspaceReferences } from "./workspace-references.js";
+import type { OrchestrationControls, OrchestrationInput } from "./orchestration-contract.js";
 
 export type Metrics = {
   startupRequests: number; discoveryRequests: number; routingInferenceCalls: number; turnInferenceCalls: number;
@@ -176,7 +177,7 @@ export async function openDailyApplication(workspace: string, directory: string,
       return { byKey, unavailable };
     }
 
-    function checkAvailability(signal: AbortSignal) {
+    function checkAvailability(signal: AbortSignal, requireOllamaArtifact = false) {
       const probes = new Map<string, Promise<Awaited<ReturnType<Provider["discover"]>>>>();
       return async (entry: Entry) => {
         signal.throwIfAborted();
@@ -206,7 +207,7 @@ export async function openDailyApplication(workspace: string, directory: string,
           signal.throwIfAborted();
           const model = models.find(({ id }) => id === entry.model.model);
           if (!model) return entry.model.runtime === "openai" ? "login required or model not eligible" : "model not installed/served";
-          if (kind === "local" && entry.model.runtime === "ollama" &&
+           if ((kind === "local" || requireOllamaArtifact) && entry.model.runtime === "ollama" &&
               (!("localArtifact" in model) || !model.localArtifact)) return "Ollama did not report an installed local artifact";
           if (entry.model.digest && (!("digest" in model) || entry.model.digest.replace(/^sha256:/i, "").toLowerCase() !==
               model.digest?.replace(/^sha256:/i, "").toLowerCase())) {
@@ -221,7 +222,30 @@ export async function openDailyApplication(workspace: string, directory: string,
     }
     const selection = (entry: Entry, session?: string, pin?: string, reason?: string) =>
       ({ provider: entry.provider, budget: entry.model, reason, chatOnly: entry.model.chatOnly,
-        inspector: entry.model.chatOnly ? undefined : inspection(session, pin) });
+         inspector: entry.model.chatOnly ? undefined : inspection(session, pin) });
+    const orchestrationHost = () => import("./coding-orchestration.js").then(({ codingOrchestration }) =>
+      codingOrchestration(state.directory, workspace, kind, state.config.turnBudget));
+    const orchestrationRouteIdentity = (entry: Entry) => createHash("sha256")
+      .update(JSON.stringify([routeIdentity(entry), entry.provider instanceof OpenAILogin ? hostId : undefined])).digest("hex");
+    // Task validation or a live, account-bound function-tool check is required; discovery alone is not evidence.
+    const orchestrationProtocol = (entry: Entry, pin?: string) => !entry.trial && !entry.model.chatOnly &&
+      ((modelEvidenceLevel(entry.model) === "task-validated" && entry.model.tested.includes("read")) ||
+        (entry.model.key === pin && entry.provider instanceof OpenAILogin && entry.model.functionTools === true &&
+          modelEvidenceLevel(entry.model) === "protocol-compatible"));
+    const orchestrationRoute = (entry: Entry, mode: DailyMode, localOnly: boolean) => ({
+      binding: { mode, localOnly, route: orchestrationRouteIdentity(entry) },
+      candidate: { id: entry.model.key, model: entry.model.model, provider: entry.backend, destination: entry.destination,
+        remote: entry.remote, available: true, protocolCompatible: true,
+        contextWindow: entry.model.contextTokens, capabilities: entry.model.tested.filter(capability => capability === "read") },
+    });
+    function inspectReferences(text: string, session?: string) {
+      const { objective, paths } = workspaceReferences(text);
+      if (paths.length) {
+        const work = new Workspace(workspace);
+        for (const path of paths) authorizeRead(work.fileTarget(path), session);
+      }
+      return objective;
+    }
     const measured = <T extends { sessionId: string; onEvent?: TurnInput["onEvent"] }>(
       input: T, entry: Entry, rule: string, remaining?: number, skipped?: number) => {
       let round: number | undefined;
@@ -300,8 +324,69 @@ export async function openDailyApplication(workspace: string, directory: string,
          authorizeRead(work.scriptTarget(cwd).filename);
          return work.scripts(cwd);
        },
-      addons,
-      get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
+       addons,
+       async orchestration(id: string) {
+         if (!id.startsWith("orchestration-")) return undefined;
+         await assertBinding();
+         return (await orchestrationHost()).status(id);
+       },
+       async orchestrate(input: OrchestrationInput, id: string | undefined, pin: string | undefined,
+         routed: (info: RouteInfo) => void) {
+         const { signal } = input;
+         await assertBinding();
+         const objective = inspectReferences(input.objective, id);
+         if (input.mode !== undefined && !isDailyMode(input.mode)) throw new Error("Invalid daily mode.");
+         const inferred = input.mode ?? inferDailyMode(objective);
+         const mode = inferred === "ambiguous" ? "ask" : inferred;
+         const localOnly = inferred === "ambiguous";
+         const { byKey, unavailable } = catalog();
+         if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
+         const application = await getApp();
+         if (id && (await application.routingHistory(id)).active) throw new Error("Resume the active turn before orchestrating.");
+         const { item, remaining } = await selectRoute({
+            candidates: [...byKey.values()].filter(item => orchestrationProtocol(item, pin) && (!localOnly || !item.remote)),
+           pin, required: ["read"], signal, availability: checkAvailability(signal, true),
+           remaining: item => application.contextRemaining({
+             instruction: input.objective, model: item.model.model, sessionId: "new", mode: "plan",
+           }, [], selection(item)),
+         });
+         const host = await orchestrationHost();
+         await assertBinding();
+         signal.throwIfAborted();
+         const session = await application.createOrchestrationSession();
+         const route = orchestrationRoute(item, mode, localOnly);
+         return application.runOrchestration(session, item.model.model, selection(item), "plan", (services) => {
+           signal.throwIfAborted();
+           routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend,
+             remaining, mode, reason: "Experimental orchestration · separate session · read-only workspace access." });
+           return host.drive(session, route, services, input, { objective: input.objective }, assertBinding);
+         });
+       },
+       async resumeOrchestration(id: string, controls: OrchestrationControls, routed: (info: RouteInfo) => void, clarification?: string) {
+         if (!id.startsWith("orchestration-")) throw new Error("Choose an orchestration session first.");
+         await assertBinding();
+         if (clarification !== undefined) inspectReferences(clarification, id);
+         const host = await orchestrationHost();
+         const binding = await host.binding(id);
+         const item = binding && [...catalog().byKey.values()].find(entry => orchestrationRouteIdentity(entry) === binding.route);
+          if (!binding || !item || !orchestrationProtocol(item, item.model.key) || (binding.localOnly && item.remote)) {
+           throw new Error("Restore the original eligible backend and model before resuming the orchestration.");
+         }
+         const unavailable = await checkAvailability(controls.signal, true)(item);
+         if (unavailable) throw new Error(`Cannot resume ${item.model.key}: ${unavailable}`);
+         const application = await getApp();
+         await assertBinding();
+         controls.signal.throwIfAborted();
+         const route = orchestrationRoute(item, binding.mode, binding.localOnly);
+         return application.runOrchestration(id, item.model.model, selection(item), "plan", async (services) => {
+           if ((await application.routingHistory(id)).active) throw new Error("Resume the active coding turn first.");
+           controls.signal.throwIfAborted();
+           routed({ session: id, model: item.model.key, modelId: item.model.model, provider: item.backend,
+             mode: binding.mode, reason: "Resume orchestration · original backend (not rerouted)." });
+           return host.drive(id, route, services, controls, { clarification }, assertBinding);
+         });
+       },
+       get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
       listSessions: async () => (await getApp()).listSessions(),
       historyPage: async (id: string, before?: number) => (await getApp()).readHistoryPage(id, before),
       output: async (id: string, ref: string) => (await getApp()).readOutput(id, ref),

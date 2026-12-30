@@ -60,7 +60,6 @@ export async function createCodingApplication(options: {
   modelBudgets?: Readonly<Record<string, ModelBudget>>;
   addons?: Addons;
 }) {
-  const { provider } = options;
   const profile = structuredClone(options.profile);
   const modelBudgets = new Map(Object.entries(structuredClone(options.modelBudgets ?? {})));
   for (const budget of modelBudgets.values()) checkModelBudget(budget);
@@ -183,6 +182,14 @@ export async function createCodingApplication(options: {
   });
   return {
     store,
+    async createOrchestrationSession() {
+      const sessionId = `orchestration-${randomUUID()}`;
+      await requireStore().withWriter(sessionId, true, async () => {});
+      return sessionId;
+    },
+    runOrchestration: <T>(sessionId: string, model: string, selection: Selection, dailyMode: DailyMode,
+      action: (configured: ReturnType<typeof services>) => Promise<T>) => exclusive(() =>
+        requireStore().withWriter(sessionId, false, () => action(services(model, selection, "", dailyMode)))),
     runTurn: (input: HostTurnInput) => begin(input, false),
     handoff: (input: HostTurnInput) => begin(input, true),
     runRoutedTurn: (input: HostTurnInput, selection: Selection) => begin(input, "auto", selection),

@@ -10,6 +10,7 @@ const rootFiles = new Set([
   "scripts/addon-catalog.mjs", "scripts/knowledge-index.mjs",
   "scripts/pack-release.mjs", "scripts/install-release.sh",
   "tests/terminal-replay.py", "tests/release-replay.py", "tests/knowledge-pty.py", "tests/dto-acceptance.mjs",
+  "tests/runtime-pilot.mjs", "tests/runtime-pilot-battery.mjs",
   "tests/fixtures/session-v1.sql", "tests/fixtures/dto-baseline/template/package.json",
 ]);
 const protectedName = /(?:^|\/)(?:[^/]*(?:credentials?|secrets?)[^/]*|node_modules|build|dist|state)(?:\/|$)/i;

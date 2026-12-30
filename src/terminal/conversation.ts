@@ -8,6 +8,8 @@ import { isDailyMode } from "../host/daily-mode.js";
 import type { DailyMode } from "../sdk/index.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
+import type { OrchestrationSnapshot, OrchestrationControls } from "../host/orchestration-contract.js";
+import { orchestrationDetail, statusLabel } from "./orchestration-view.js";
 
 type Configuration = Awaited<ReturnType<typeof openDailyApplication>>;
 export type Choice = { label: string; choose: () => void | Promise<void> };
@@ -66,6 +68,8 @@ export class Conversation {
   private steeringCount = 0;
   private unappliedSteering = 0;
   private codingTurn = false;
+  orchestrating = false;
+  private orchestration?: OrchestrationSnapshot;
   private running?: Promise<void>;
   private previewing?: Promise<string | undefined>;
   private closing?: Promise<void>;
@@ -119,6 +123,7 @@ export class Conversation {
       this.mode = this.activeMode = undefined;
       this.unfinished = false;
       this.session = this.pin = this.pinLabel = this.model = this.provider = undefined;
+      this.orchestration = undefined;
       this.remaining = this.before = undefined;
       this.paused = false;
       this.subjects.clear();
@@ -261,6 +266,15 @@ export class Conversation {
     this.notice = info.reason;
     this.changed();
   }
+  private routedOrchestration(info: RouteInfo) {
+    if (this.session !== info.session) {
+      this.transcript = new Transcript();
+      this.before = undefined;
+      this.trustedRoute = undefined;
+      this.unfinished = false;
+    }
+    this.routed(info);
+  }
   private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
     if (event.type === "start") this.unfinished = true;
     if (event.type === "complete") this.unfinished = false;
@@ -277,11 +291,14 @@ export class Conversation {
   };
   private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T, trustRoute = false): Promise<T> {
     return new Promise((resolve) => {
+      let answered = false;
       const finish = (answer: T) => {
+        if (answered) return;
+        answered = true;
         signal.removeEventListener("abort", abort);
         this.decision = undefined;
         if (this.sheet && "detail" in this.sheet && this.sheet.title === title) this.sheet = undefined;
-        this.state = "working";
+        if (!signal.aborted) this.state = "working";
         this.changed();
         resolve(answer);
       };
@@ -293,6 +310,114 @@ export class Conversation {
       this.inspectDecision();
       this.changed();
     });
+  }
+  async orchestrate(objective?: string) {
+    if (this.decision) return this.inspectDecision();
+    if (objective !== undefined) {
+      await this.open();
+      this.canSwitch();
+      if (this.exiting) return;
+      if (this.unfinished) throw new Error("Resume the active turn before starting an orchestration.");
+      const screened = redactDisclosure(objective);
+      if (screened && !screened.work) throw new Error(screened.refusal);
+      const text = (screened?.work ?? objective).trim();
+      if (!text || text.length > 4096) throw new Error("Use /orchestrate OBJECTIVE (up to 4096 characters).");
+      this.dismiss();
+      const client = this.clientRequired(), session = this.session, pin = this.pin, mode = this.mode;
+      return this.runOrchestration(controls => client.orchestrate({ ...controls, objective: text, mode },
+        session, pin, info => this.routedOrchestration(info)));
+    }
+    if (!this.orchestrating && !this.orchestration && this.session) {
+      const id = this.session, client = this.clientRequired();
+      const view = await client.orchestration(id);
+      if (this.session !== id || this.client !== client || this.turn || this.exiting) return;
+      this.orchestration = view ?? undefined;
+    }
+    if (this.decision) return this.inspectDecision();
+    this.dismiss();
+    const snapshot = this.orchestration;
+    const conversation = this;
+    const section = (label: string, key: Parameters<typeof orchestrationDetail>[1]) => ({
+      label, choose: () => {
+        if (this.decision) return this.inspectDecision();
+        this.showDetail(`Orchestration · ${label}`, () => this.orchestration
+          ? orchestrationDetail(this.orchestration, key) : "Waiting for a runtime checkpoint.");
+        if (this.sheet && "detail" in this.sheet) this.sheet.back = () => { void this.orchestrate().catch(error => this.report(error)); };
+      },
+    });
+    this.sheet = { get title() { return conversation.orchestration ? statusLabel(conversation.orchestration) : "Orchestration · experimental"; }, choices: [
+      ...(snapshot || this.orchestrating ? [
+        section("Status and result", "overview"), section("Plan and active task", "plan"), section("Agents", "agents"),
+        section("Evidence", "evidence"), section("Consumption", "usage"),
+      ] : []),
+      { get label() {
+        return conversation.orchestrating ? "Cancel orchestration · Ctrl+C" :
+          conversation.orchestration?.question ? "Answer clarification" :
+          conversation.orchestration?.pendingApproval ? "Review pending approval · /resume" :
+          conversation.orchestration?.resumable ? "Resume orchestration · /resume" : "Start experimental orchestration";
+      }, choose: () => {
+          if (this.orchestrating) { this.dismiss(); this.interrupt(); }
+          else if (this.orchestration?.resumable) this.resumeOrchestration();
+          else {
+            this.sheet = { title: "Orchestration objective", prompt: value => this.orchestrate(value) };
+            this.changed();
+          }
+      } },
+    ] };
+    this.changed();
+  }
+  private runOrchestration(action: (controls: OrchestrationControls) => Promise<OrchestrationSnapshot>) {
+    const previous = this.orchestration;
+    this.orchestration = undefined;
+    this.orchestrating = true;
+    const publish = (view: OrchestrationSnapshot) => {
+      if (view.sessionId !== this.session) return;
+      this.orchestration = view;
+      this.notice = this.feedback = `${statusLabel(view)} · /orchestrate`;
+      this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
+    };
+    this.runOperation(false, async signal => {
+      try {
+        const view = await action({
+          signal, onSnapshot: publish, approve: this.hooks.approve,
+          confirm: (title, detail, promptSignal) => this.ask(promptSignal, title, detail, true, false),
+        });
+        publish(view);
+        const tone = view.status === "completed" ? "info" : view.status === "failed" ? "error" : "warning";
+        this.message(`${statusLabel(view)} · /orchestrate${view.resumable ? " · /resume" : ""}`, tone);
+        if (view.status !== "completed" && this.queued.length) this.paused = true;
+        if (view.status === "completed" && view.answer) {
+          this.transcript.rows.push({ id: randomUUID(), kind: "vain", text: view.answer });
+        }
+      } catch (error) {
+        if (!this.orchestration && previous?.sessionId === this.session) this.orchestration = previous;
+        throw error;
+      } finally {
+        this.orchestrating = false;
+      }
+    });
+  }
+  private resumeOrchestration(clarification?: string) {
+    const id = this.session;
+    if (!id || !this.orchestration?.resumable) throw new Error("No resumable orchestration in this session.");
+    if (this.turn || this.previewing || this.binding) throw new Error("Wait for the current operation.");
+    if (this.unfinished) throw new Error("Resume the active coding turn first.");
+    if (this.orchestration.question && clarification === undefined) {
+      this.dismiss();
+      this.sheet = { title: `Clarification · ${this.orchestration.question ?? "provide the missing detail"}`,
+        prompt: value => this.resumeOrchestration(value) };
+      this.changed();
+      return;
+    }
+    if (clarification !== undefined) {
+      const screened = redactDisclosure(clarification);
+      if (screened && !screened.work) throw new Error(screened.refusal);
+      clarification = (screened?.work ?? clarification).trim();
+      if (!clarification || clarification.length > 2000) throw new Error("Provide a clarification of up to 2000 characters.");
+    }
+    const client = this.clientRequired();
+    this.dismiss();
+    this.runOrchestration(controls => client.resumeOrchestration(id, controls, info => this.routedOrchestration(info), clarification));
   }
   permissions(value?: string) {
     this.canSwitch();
@@ -348,10 +473,37 @@ export class Conversation {
       JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
   };
   private run(action: (signal: AbortSignal, hooks: typeof this.hooks) => ReturnType<DailyClient["resume"]>, onError?: () => void) {
+    this.runOperation(true, async signal => {
+      const result = await action(signal, this.hooks);
+      const unfinished = result.status !== "completed" || result.work?.state === "blocked_or_interrupted";
+      const completedFeedback = unfinished ? undefined : [this.transcript.summary(), result.work?.nextStep].filter(Boolean).join("\n");
+      this.showFailedOperation = result.status === "failed" || result.status === "blocked" ||
+        result.work?.state === "blocked_or_interrupted";
+      if (unfinished) this.paused = this.queued.length > 0;
+      this.notice = `${result.status} · ${result.reason}${result.work ? ` · ${workLabel(result.work)}` : ""}` +
+        (unfinished ? " · /recover" : "") +
+        (result.reason === "repeated_tool_failure" || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
+        (this.paused ? " · /go to release queue" : "");
+      this.feedback = result.reason === "empty_response" ? "The model did not return a final answer. See /summary for recorded facts." :
+        result.reason === "context_budget" ? "Choose a model with a larger effective context in /models." :
+        result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
+        result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
+        result.reason === "rate_limit" ? "The provider rate-limited the request. Try again later." :
+        result.reason === "chatgpt_account_changed" ? "ChatGPT account changed; the request was blocked. Reconnect, restart Vain and review consent again." :
+        completedFeedback ?? result.work?.nextStep ?? (
+          result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.");
+      const usage = result.usage;
+      this.feedback = [this.feedback, result.routeSuggestion, usage &&
+        `Provider-reported usage: ${usage.input} in / ${usage.output} out tokens (${usage.reportedRounds} reported rounds).`]
+        .filter(Boolean).join("\n");
+      this.feedbackTone = result.status === "cancelled" ? "warning" : unfinished ? "error" : "info";
+    }, onError);
+  }
+  private runOperation(coding: boolean, action: (signal: AbortSignal) => Promise<void>, onError?: () => void) {
     if (this.turn || this.exiting) return;
     this.providerRequested = true;
     const controller = this.turn = new AbortController();
-    this.codingTurn = true;
+    this.codingTurn = coding;
     this.activeSince = performance.now();
     this.steeringCount = 0;
     this.state = "routing";
@@ -361,32 +513,9 @@ export class Conversation {
     this.changed();
     this.running = (async () => {
       try {
-         const result = await action(controller.signal, this.hooks);
-          const unfinished = result.status !== "completed" || result.work?.state === "blocked_or_interrupted";
-          const completedFeedback = unfinished ? undefined
-            : [this.transcript.summary(), result.work?.nextStep].filter(Boolean).join("\n");
-         this.showFailedOperation = result.status === "failed" || result.status === "blocked" ||
-           result.work?.state === "blocked_or_interrupted";
-         if (unfinished) this.paused = this.queued.length > 0;
-          this.notice = `${result.status} · ${result.reason}${result.work ? ` · ${workLabel(result.work)}` : ""}` +
-           (unfinished ? " · /recover" : "") +
-           (result.reason === "repeated_tool_failure" || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
-          (this.paused ? " · /go to release queue" : "");
-           this.feedback = result.reason === "empty_response" ? "The model did not return a final answer. See /summary for recorded facts." :
-             result.reason === "context_budget" ? "Choose a model with a larger effective context in /models." :
-             result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
-             result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
-             result.reason === "rate_limit" ? "The provider rate-limited the request. Try again later." :
-             result.reason === "chatgpt_account_changed" ? "ChatGPT account changed; the request was blocked. Reconnect, restart Vain and review consent again." :
-             completedFeedback ?? result.work?.nextStep ?? (
-             result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.");
-          const usage = result.usage;
-          this.feedback = [this.feedback, result.routeSuggestion, usage &&
-            `Provider-reported usage: ${usage.input} in / ${usage.output} out tokens (${usage.reportedRounds} reported rounds).`]
-            .filter(Boolean).join("\n");
-          this.feedbackTone = result.status === "cancelled" ? "warning" : unfinished ? "error" : "info";
-       } catch (error) {
-        this.showFailedOperation = !controller.signal.aborted;
+        await action(controller.signal);
+      } catch (error) {
+        this.showFailedOperation = coding && !controller.signal.aborted;
         onError?.();
         this.paused = this.queued.length > 0;
         this.notice = controller.signal.aborted ? "cancelled · /go to release queue" : errorText(error);
@@ -416,6 +545,8 @@ export class Conversation {
     const id = this.session;
     if (!id) throw new Error("Choose a session with /sessions first.");
     if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
+    if (!this.unfinished && this.orchestration?.resumable) return this.resumeOrchestration();
+    if (!this.unfinished && this.orchestration) throw new Error("This orchestration is not resumable. See /orchestrate.");
     this.run((signal, hooks) => client.resume({ sessionId: id, signal, ...hooks }, this.routed.bind(this)));
   }
   continuePartial() {
@@ -766,7 +897,8 @@ export class Conversation {
       { label: "New conversation", choose: () => this.newSession() },
       ...sessions.toSorted((a, b) => Number(b.resumable) - Number(a.resumable)).map((item) => ({
         label: [
-          item.resumable ? "Unfinished" : item.latestTurnId === null ? "Empty" : "Saved",
+          item.resumable ? "Unfinished" : item.sessionId.startsWith("orchestration-") ? "Orchestration" :
+            item.latestTurnId === null ? "Empty" : "Saved",
           item.sessionId === this.session ? "current" : "", item.model, item.status, item.sessionId,
         ].filter(Boolean).join(" · "),
         choose: () => void this.selectSession(item.sessionId, item.resumable).catch((error: unknown) => this.report(error)),
@@ -779,6 +911,7 @@ export class Conversation {
     this.trustedRoute = undefined;
     this.subjects.delete("");
     this.session = this.model = this.provider = undefined;
+    this.orchestration = undefined;
     this.remaining = this.before = undefined;
     this.transcript = new Transcript();
     this.operationTurn = undefined;
@@ -790,8 +923,10 @@ export class Conversation {
     const client = this.clientRequired();
     this.canSwitch();
     const page = await client.historyPage(id);
+    const orchestration = id.startsWith("orchestration-") ? await client.orchestration(id) : undefined;
     this.canSwitch();
     this.session = id;
+    this.orchestration = orchestration;
     this.trustedRoute = undefined;
     this.transcript = new Transcript();
     this.operationTurn = undefined;
@@ -801,7 +936,8 @@ export class Conversation {
     this.model = this.provider = undefined;
     this.remaining = undefined;
     this.dismiss();
-    this.message(resumable ? "Session opened · /resume continues the original turn." : "Session opened.");
+    this.message(resumable ? "Session opened · /resume continues the original turn." :
+      orchestration ? `${statusLabel(orchestration)} · /orchestrate${orchestration.resumable ? " · /resume" : ""}` : "Session opened.");
   }
   async older() {
     if (!this.session || this.before === undefined) return;
@@ -847,6 +983,7 @@ export class Conversation {
     this.message("No failed verification or non-zero command exit recorded for this turn.");
   }
   recovery() {
+    if (this.orchestration?.resumable && !this.unfinished) return this.orchestrate();
     this.dismiss();
     const latest = this.transcript.latestTurn();
     const work = latest?.work ?? this.transcript.pausedWork();

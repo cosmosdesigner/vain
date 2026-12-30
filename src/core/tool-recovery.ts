@@ -40,13 +40,18 @@ export class ToolProgress {
   private exploratory = new Map<string, { tool: string; path: string; query?: unknown }>();
   private uncertain = new Set<string>();
 
-  constructor(private readonly instruction = "") {}
+  constructor(private readonly instruction = "", private readonly headless = false) {}
 
   get pendingCount() { return this.pending.size + this.exploratory.size; }
   get blocked() { return this.pendingCount > 0; }
   uncertainWrite(path: unknown) { return typeof path === "string" && this.uncertain.has(path); }
 
   record(call: Call, result: ToolResult, target: Record<string, unknown>, fallback: string) {
+    if (this.headless) {
+      if (!result.ok) this.pending.set(fallback, result.code ?? "failed");
+      else if (!["denied", "outcome_unknown"].includes(this.pending.get(fallback) ?? "")) this.pending.delete(fallback);
+      return;
+    }
     const key = operation(call, fallback);
     let query: unknown;
     if (call.name === "search") {

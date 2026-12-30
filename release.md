@@ -40,6 +40,79 @@ the installed prefix (including `pnpm-lock.yaml`) for rollback; the checksums
 pin the two Vain artifacts, not every dependency resolved on first install. Add-on authors can
 install only the SDK tarball in their projects.
 
+### Experimental headless runtime
+
+The `vain` tarball also exposes the ESM entry `vain/runtime/v1` and its TypeScript
+declarations. Import `createEngine` for a single headless turn, `createRegistry`
+for a consumer-scoped agent registry, or `createOrchestrator` for task execution
+and delegation. `selectAgentModel` checks route eligibility without running
+inference. The host supplies the model, tools, resources and policy; no
+terminal or provider protocol is required. This is a pilot API and may change.
+Add-ons still use `@vain/sdk`.
+
+Use the run handle's `result` promise and `cancel()` method, and pass `onEvent`
+to observe progress. Check the returned `status` and `reason`; a blocked run is
+not a completed result. For a pending approval, call `resume` with the original
+run identity and the exact approval ID plus `allow` or `deny`. When resuming an
+orchestration, supply the currently authorised tools and resources again.
+Resume is not an exactly-once effect guarantee; an unknown effect must be
+reconciled, not automatically retried. The engine's result promise can reject
+on invalid input or journal failure; consult the last committed result before
+assuming an operation did not happen.
+
+Orchestration uses an in-memory journal by default. To share it across
+orchestrators in one process, pass the same `createMemoryOrchestrationJournal()`
+instance as `journal`. For restart recovery on one host, pass
+`createFileOrchestrationJournal("/path/to/private-orchestration-journal")`
+instead. Use a trusted directory restricted to the host application: the
+append-only snapshots can contain task resources and transcripts. Reopen with
+the same directory and `consumerId`, then look up or resume the same `runId`.
+Only use `recoverInterrupted: true` once the previous worker is known stopped.
+
+Both factories are exported from `vain/runtime/v1`; when declaring `journal`
+separately in TypeScript, pass `<OrchestrationSnapshot>` as the factory's type
+argument. A direct `journal.commit(key, revision, snapshot)` with a stale
+revision (or `null` when the run already exists) rejects with the exported
+`JournalConflictError`. Re-read before deciding what to do; do not retry an
+external effect merely because a journal commit conflicted.
+
+The [documents example](tests/fixtures/runtime-documents.mjs) can be copied into
+a separate project that has the `vain` tarball as a dependency and run with
+`node runtime-documents.mjs`. It uses synthetic in-memory data and a scripted
+model. The offline quality gate typechecks and runs the same example against
+the compiled tarball.
+
+To register an agent you own, copy [runtime-register.mjs](tests/fixtures/runtime-register.mjs)
+into the same kind of consumer project. Save a JSON definition such as:
+
+```json
+{
+  "id": "document-reader",
+  "version": 1,
+  "instructions": "Cite the document you observed.",
+  "capabilities": ["extract"],
+  "tools": [],
+  "model": {},
+  "budget": { "modelRounds": 2, "toolCalls": 0, "timeoutMs": 2000 }
+}
+```
+
+In the consumer workspace, choose a private SQLite location and import that file explicitly:
+
+```sh
+mkdir -p -m 700 "$HOME/.local/state/my-docs"
+DB="$HOME/.local/state/my-docs/agents.sqlite"
+node runtime-register.mjs import my-docs "$DB" ./agent.json
+node runtime-register.mjs list my-docs "$DB"
+```
+
+Use the same consumer ID to see the registered definition after reopening. A
+replacement must have a higher version. Invalid definitions fail with a nonzero
+exit status. This only stores declarative JSON; it does not scan for agents,
+execute code or grant permissions.
+
+### Launch the terminal client
+
 Start `vain` in the intended workspace. On a fresh workspace, `/models` (Ctrl+T)
 can select a model already installed on the local Ollama daemon, without editing
 JSON or choosing a profile. No download is performed. Local mode disables cloud

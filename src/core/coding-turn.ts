@@ -7,8 +7,8 @@ import { scheduler } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
 import type { ValidateFunction } from "ajv";
 import type { InternalRequest, StreamEvent, StreamProvider } from "../providers/internal-types.js";
-import type { CheckEvidence, Decision, PolicyDecisionRequest, RunEvent, SessionStore, ToolDefinition, TurnDiagnostics, WorkSummary } from "../sdk/index.js";
-import { buildContext, checkModelBudget, contextCost, type ModelBudget } from "./session-context.js";
+import type { CheckEvidence, Decision, PolicyDecisionRequest, RunEvent, RunValue, RunVerification, SessionStore, ToolDefinition, TurnDiagnostics, WorkSummary } from "../sdk/index.js";
+import { buildContext, buildHeadlessContext, checkModelBudget, contextCost, type ModelBudget } from "./session-context.js";
 import { orderCalls } from "./call-order.js";
 import { argumentHint, ToolProgress } from "./tool-recovery.js";
 import { executionClock } from "./execution-budget.js";
@@ -33,6 +33,7 @@ export interface RecoveryRequest {
 export interface PreparedTool {
   request: Omit<PolicyDecisionRequest, "sessionId" | "turnId">;
   target: Record<string, unknown>;
+  effect?: "read" | "write" | "external";
   plan?(): Record<string, unknown>;
   execute(signal: AbortSignal, output: (channel: "stdout" | "stderr", text: string) => void): Promise<ToolResult>;
   executeParallel?(signal: AbortSignal): Promise<ToolResult>;
@@ -41,7 +42,7 @@ export interface CodingTool {
   definition: ToolDefinition;
   /** Reserved for trusted built-in, non-streaming workspace inspections. */
   parallelInspection?: boolean;
-  prepare(input: Record<string, unknown>): PreparedTool;
+  prepare(input: Record<string, unknown>, callId?: string): PreparedTool;
 }
 class JournalError extends Error {}
 class Pause extends Error {
@@ -61,6 +62,7 @@ export interface TurnBudget {
 }
 export interface TurnInput {
   sessionId: string;
+  turnId?: string;
   model: string;
   instruction: string;
   signal?: AbortSignal;
@@ -88,7 +90,7 @@ export interface TurnOutcome {
 interface TurnServices {
   inspector?: import("../sdk/inspection.js").Inspector;
   chatOnly?: true;
-  store: SessionStore;
+  store: Pick<SessionStore, "appendEvents">;
   provider: StreamProvider;
   providerTarget: Record<string, unknown>;
   providerDecision: Decision;
@@ -100,10 +102,17 @@ interface TurnServices {
   decide(request: PolicyDecisionRequest): Decision;
   modelBudget: ModelBudget;
   route?: string;
+  headless?: {
+    resources: Readonly<Record<string, RunValue>>;
+    verifyRequired: boolean;
+    verify?(answer: string, events: readonly RunEvent[], signal: AbortSignal): Promise<RunVerification>;
+    reserve?(kind: "model" | "tool" | "verification", signal: AbortSignal, callId?: string): Promise<boolean>;
+    acknowledgeUnknownEffect?: string;
+  };
   durable?: {
-    history(): Promise<readonly RunEvent[]>;
+    history?(): Promise<readonly RunEvent[]>;
     output(ref: string): Promise<string | null>;
-    reconcilePatch(target: Record<string, unknown>, intent?: Record<string, unknown>): ToolResult;
+    reconcilePatch?(target: Record<string, unknown>, intent?: Record<string, unknown>): ToolResult;
     resume?: { turnId: string; events: readonly RunEvent[]; recoverCommand?: ResumeInput["recoverCommand"] };
     handoffFrom?: { provider: string; model: string };
     continuedFrom?: string;
@@ -127,14 +136,18 @@ async function interruptible<T>(signal: AbortSignal, operation: () => T | Promis
     abort = () => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
   });
-  try { return await Promise.race([interrupted, Promise.resolve().then(operation)]); }
+  try { return await Promise.race([interrupted, Promise.resolve().then(() => {
+    signal.throwIfAborted();
+    return operation();
+  })]); }
   finally { signal.removeEventListener("abort", abort); }
 }
 
 export async function runCodingTurn(input: TurnInput, services: TurnServices): Promise<TurnOutcome> {
   const budget = { ...defaults, ...input.budget };
   for (const [name, value] of Object.entries(budget)) {
-    if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) throw new RangeError(`Invalid turn budget: ${name}`);
+    const min = services.headless && name === "toolCalls" ? 0 : 1;
+    if (!Number.isSafeInteger(value) || value < min || value > 2_147_483_647) throw new RangeError(`Invalid turn budget: ${name}`);
   }
   if (budget.timeoutMs !== undefined && budget.maxActiveMs !== undefined) throw new RangeError("Conflicting turn deadlines");
   if (budget.timeoutMs === undefined) budget.maxActiveMs ??= 1_800_000;
@@ -159,16 +172,16 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   const journalFailure = new AbortController();
   const signal = AbortSignal.any([deadline, journalFailure.signal, ...(input.signal ? [input.signal] : [])]);
   const requireActive = () => { clock.check(); signal.throwIfAborted(); };
-  const { durable } = services;
-  const turnId = durable?.resume?.turnId ?? randomUUID();
+  const { durable, headless } = services;
+  const turnId = durable?.resume?.turnId ?? input.turnId ?? randomUUID();
   const { sessionId } = input;
   const journal = [...(durable?.resume?.events ?? [])];
   const priorWork = durable?.previousWork ?? [];
   const originalStart = (priorWork.length ? priorWork : journal).find(({ type }) => type === "start")?.data;
-  const plan = services.chatOnly ? undefined : originalStart && "instruction" in originalStart
+  const plan = services.chatOnly || headless ? undefined : originalStart && "instruction" in originalStart
     ? originalStart.plan ?? workPlan(originalStart.instruction) : workPlan(input.instruction);
   const evidence = new WorkEvidence(plan, (path) => services.fingerprint?.(path, sessionId, turnId));
-  for (const event of [...priorWork, ...journal]) evidence.record(event);
+  if (!headless) for (const event of [...priorWork, ...journal]) evidence.record(event);
   let rounds = journal.filter(({ type }) => type === "model-round").length;
   let calls = journal.filter(({ type }) => type === "tool-call").length;
   let answer = "";
@@ -186,12 +199,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       }
       try { await services.store.appendEvents(sessionId, turnId, events); }
       catch (cause) {
-        const error = new JournalError("Could not append turn event", { cause });
+        const error = new JournalError(headless ? "Runtime journal failure: could not append turn event" : "Could not append turn event", { cause });
         journalFailure.abort(error);
         throw error;
       }
       journal.push(...events);
-      for (const event of events) evidence.record(event);
+      if (!headless) for (const event of events) evidence.record(event);
       // Observers have no authority over the turn or journal.
       for (const event of events) try { input.onEvent?.(structuredClone(event)); } catch { /* observer failure */ }
     });
@@ -217,9 +230,10 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (result.ok) successful++;
       else failed++;
       const tool = tools.get(key);
-      if (tool && confirmedChange(tool, result)) changes++;
-      if (tool === "run" && observedExit(result)) exits++;
+      if (!headless && tool && confirmedChange(tool, result)) changes++;
+      if (!headless && tool === "run" && observedExit(result)) exits++;
     }
+    if (headless) return `Turn incomplete (${reason}). Recorded tool results: ${successful} successful, ${failed} failed.`;
     return `Turn incomplete (${reason}). Recorded tool results: ${successful} successful, ${failed} failed. Verified file edits: ${changes} (published bytes only). Command exits recorded: ${exits}. See /summary for details.`;
   };
   const finish = async (status: TurnOutcome["status"], reason: string) => {
@@ -237,7 +251,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       // retry, but do not describe the original effects as completed work.
       reason = "final_answer_with_unknown_effects";
     }
-    const work = summarizeWork(facts, status, reason);
+    const work = headless ? undefined : summarizeWork(facts, status, reason);
     const events: RunEvent[] = [];
     if ((status === "failed" && !answer) || (status === "blocked" &&
         (reason.endsWith("_budget") || reason === "provider_idle_timeout" || reason === "stagnant_inspection"))) {
@@ -247,22 +261,38 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       events.push(make("delta", { delta }));
     }
     const snapshot = diagnostics.snapshot();
-    await append([...events, { ...make("complete", { status, reason, rounds, calls, work }), diagnostics: snapshot }]);
+    await append([...events, { ...make("complete", { status, reason, rounds, calls, work, ...(headless && { answer }) }), diagnostics: snapshot }]);
     return { turnId, status, reason, answer, rounds, calls, work, diagnostics: snapshot, ...(snapshot.usage && { usage: snapshot.usage }) };
   };
+  const pause = async (reason: string, recovery?: RecoveryRequest, status: "blocked" | "cancelled" = "blocked") => {
+    clearInterval(heartbeat);
+    const work = headless ? undefined : summarizeWork(evidence.facts(), "blocked", reason, true);
+    await emit("execution-checkpoint", headless ? { runtimePause: { status, reason, answer, rounds, calls } } : { work: work!, pauseReason: reason });
+    const snapshot = diagnostics.snapshot();
+    return { turnId, status, reason, answer, rounds, calls, work, recovery, diagnostics: snapshot,
+      ...(headless && snapshot.usage && { usage: snapshot.usage }) };
+  };
   const stopped = () => input.signal?.aborted
-    ? finish("cancelled", "cancelled")
+    ? headless ? pause("cancelled", undefined, "cancelled") : finish("cancelled", "cancelled")
     : finish("blocked", budget.timeoutMs === undefined ? "active_time_budget" : "time_budget");
+  const previousApproval = (request: Omit<Approval, "preview">) => journal.findLast(({ type, callId, data }) =>
+    type === "approval" && callId === request.callId && data && "request" in data &&
+    JSON.stringify(stable(data.request)) === JSON.stringify(stable(request)))?.data;
+  const reserve = async (kind: "model" | "tool" | "verification", callId?: string) => {
+    if (headless?.reserve && !await interruptible(signal, () => headless.reserve!(kind, signal, callId))) {
+      throw new Pause("global_budget");
+    }
+    requireActive();
+  };
   const authorize = async (decision: Decision, scope: Omit<Approval, "sessionId" | "turnId" | "preview">,
     preview?: InternalRequest) => {
     if (decision === "deny") return false;
     const request = { sessionId, turnId, ...scope };
-    const previous = journal.findLast(({ type, callId, data }) => type === "approval" && callId === request.callId &&
-      data && "request" in data && JSON.stringify(stable(data.request)) === JSON.stringify(stable(request)))?.data;
+    const previous = previousApproval(request);
     if (previous && "decision" in previous && request.callId && previous.decision !== "pending") {
       return previous.decision === "allow";
     }
-    if (decision === "allow") return true;
+    if (decision === "allow" && !(headless && previous && "decision" in previous && previous.decision === "pending")) return true;
     if (!previous || !("decision" in previous) || previous.decision !== "pending") {
       await emit("approval", { request, decision: "pending" }, request.callId);
     }
@@ -274,7 +304,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (approval === "allow") response = "allow";
     } catch (error) {
       if (error instanceof Pause) throw error;
-      await emit("approval", { request, decision: response }, request.callId);
+      if (!headless || !input.signal?.aborted) await emit("approval", { request, decision: response }, request.callId);
       throw error;
     }
     await emit("approval", { request, decision: response }, request.callId);
@@ -284,13 +314,14 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   checkModelBudget(services.modelBudget);
   if (!durable?.resume) await emit("start", { instruction: input.instruction, workspace: services.workspace, profile: services.profile,
     provider: services.provider.id, model: input.model, destination: String(services.providerTarget.destination), budget: { ...budget },
-    handoffFrom: durable?.handoffFrom, continuedFrom: durable?.continuedFrom, route: services.route, ...(plan && { plan }) });
+    handoffFrom: durable?.handoffFrom, continuedFrom: durable?.continuedFrom, route: services.route, ...(plan && { plan }),
+    ...(headless && { runtime: { version: 1, resources: headless.resources, verifyRequired: headless.verifyRequired } }) });
   const toolMap = (tools: readonly CodingTool[]) => new Map(tools.map((tool) => [tool.definition.name, tool]));
   const definitions = (tools: readonly CodingTool[]) =>
     tools.map(({ definition: { name, description, inputSchema } }) => ({ name, description, inputSchema }));
-  const tracker = new ProgressTracker();
+  const tracker = new ProgressTracker(!!headless);
   let recoveringListing = false;
-  const progress = new ToolProgress(originalStart && "instruction" in originalStart ? originalStart.instruction : input.instruction);
+  const progress = new ToolProgress(originalStart && "instruction" in originalStart ? originalStart.instruction : input.instruction, !!headless);
   const seenCallIds = new Set(journal.flatMap(({ type, callId }) => type === "tool-call" && callId ? [callId] : []));
   const isSkipped = (target: Record<string, unknown>) => journal.some(({ type, data }) =>
     type === "recovery" && data && "resolution" in data && data.resolution === "skip" && commandKey(data.target) === commandKey(target));
@@ -300,13 +331,16 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     return { type: "tool-call", name: data.toolName, callId: event.callId, argumentsRaw: data.argumentsRaw, index: data.index };
   };
   const track = (call: Call, result: ToolResult, target: Record<string, unknown>, checkEvidence?: CheckEvidence, replay = false) => {
-    const targetKey = Object.keys(target).length ? call.name === "run" ? commandKey(target) : JSON.stringify(stable(target)) : "";
+    const targetKey = Object.keys(target).length ? !headless && call.name === "run" ? commandKey(target) : JSON.stringify(stable(target)) : "";
     const outstanding = progress.pendingCount;
     const check = evidence.check(call.name, call.argumentsRaw);
     // An observed nonzero exit from a different command cannot satisfy an
     // explicit requirement, but it need not block an independently passing check.
     if (!(plan?.checks.length && call.name === "run" && !check && !result.ok && observedExit(result))) {
-      progress.record(call, result, target, JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
+      let input: unknown = call.argumentsRaw;
+      if (headless) try { input = stable(JSON.parse(call.argumentsRaw)); } catch { /* malformed input */ }
+      progress.record(call, result, target, headless ? JSON.stringify([call.name, input])
+        : JSON.stringify([call.name, targetKey, targetKey ? "" : call.argumentsRaw]));
     }
     if (progress.pendingCount < outstanding) tracker.recovered();
     if (!replay) {
@@ -327,6 +361,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     const callId = call.callId!;
     let result: ToolResult;
     let executionStarted: number | undefined;
+    let intentCommitted = false;
     let outputWrites = Promise.resolve();
     let target: Record<string, unknown> = {};
     let checkEvidence: CheckEvidence | undefined;
@@ -336,7 +371,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (!tool) throw new ToolError("unknown_tool", `Unknown tool: ${call.name}`);
       let args: unknown;
       try { args = JSON.parse(call.argumentsRaw); }
-      catch { throw new ToolError("malformed_arguments", `Expected a JSON object. ${argumentHint(call.name)}`); }
+      catch { throw new ToolError("malformed_arguments", `Expected a JSON object.${headless ? "" : ` ${argumentHint(call.name)}`}`); }
       let validate = validators.get(tool.definition);
       if (!validate) {
         validate = ajv.compile(tool.definition.inputSchema);
@@ -345,48 +380,80 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         ajv.removeSchema(tool.definition.inputSchema);
         validators.set(tool.definition, validate);
       }
-      if (!validate(args)) throw new ToolError("invalid_arguments", `${ajv.errorsText(validate.errors)}. ${argumentHint(call.name)}`);
-      if (call.name === "read" || call.name === "search") {
+      if (!validate(args) || (headless && (!args || typeof args !== "object" || Array.isArray(args)))) {
+        throw new ToolError("invalid_arguments", `${ajv.errorsText(validate.errors)}. ${headless ? "Use the declared object schema." : argumentHint(call.name)}`);
+      }
+      if (!headless && (call.name === "read" || call.name === "search")) {
         target = { path: (args as { path?: string }).path ?? "." };
       }
-      const prepared = tool.prepare(args as Record<string, unknown>);
+      const prepared = tool.prepare(args as Record<string, unknown>, callId);
       target = prepared.target;
       const request = { sessionId, turnId, ...prepared.request };
-      if ((call.name === "patch" || call.name === "write") && progress.uncertainWrite(target.path)) {
+      const approval = { ...request, callId, target };
+      const effectful = headless && prepared.effect !== "read";
+      if (effectful && journal.some(({ type, data }) => type === "recovery" && data && "resolution" in data && data.resolution === "skip")) {
+        result = { ok: false, code: "outcome_unknown", message: "Writes and external effects are disabled after an unknown outcome in this turn." };
+      } else if (!headless && (call.name === "patch" || call.name === "write") && progress.uncertainWrite(target.path)) {
         result = { ok: false, code: "patch_outcome_unknown", message: "Prior write could not be verified. Stop and inspect the file." };
-      } else if (call.name === "run" && isSkipped(target)) {
+      } else if (!headless && call.name === "run" && isSkipped(target)) {
         result = { ...target, ok: false, code: "recovery_skip", exitCode: null, signal: null,
           message: "The user chose not to repeat this command with an unknown outcome." };
-      } else if (evidence.uncertainTarget(call.name, target) && !journal.some(({ type, data }) =>
+      } else if (!headless && evidence.uncertainTarget(call.name, target) && !journal.some(({ type, data }) =>
         type === "recovery" && data && "retryCallId" in data && data.retryCallId === callId)) {
         result = { ...target, ok: false, code: "outcome_unknown", message: "Inspect the prior effects before attempting this operation again." };
-      } else if (!await authorize(services.decide(request), { ...request, callId, target })) {
-        result = { ...target, ...(call.name === "run" ? { exitCode: null, signal: null } : {}),
+      } else if (!await authorize(services.decide(headless ? approval : request), approval)) {
+        result = { ...(!headless && target), ...(!headless && call.name === "run" ? { exitCode: null, signal: null } : {}),
           ok: false, code: "denied", message: "Host policy denied this operation" };
       } else {
+        if (headless) await reserve("tool", callId);
         requireActive();
-        const intent = prepared.plan?.();
+        const intent = headless ? { effect: prepared.effect } : prepared.plan?.();
         await emit("tool-intent", { toolName: call.name, target, intent }, callId);
+        intentCommitted = true;
         requireActive();
         const inputs = check && evidence.snapshot(check);
-        executionStarted = performance.now();
-        const run = call.name === "run";
+        const run = !headless && call.name === "run";
         const timeout = executionClock(run ? budget.commandTimeoutMs : budget.toolTimeoutMs, false);
         if (++activeTools === 1) diagnostics.transition("tool");
         ready?.();
         try {
           const toolSignal = AbortSignal.any([signal, timeout.signal]);
-          result = await (prepared.executeParallel ? prepared.executeParallel(toolSignal) :
-            prepared.execute(toolSignal, (channel, text) => {
-            outputWrites = outputWrites.then(() => emit("tool-output", { channel, text }, callId));
-            void outputWrites.catch(() => undefined);
-          }));
+          if (headless) {
+            result = await interruptible(toolSignal, async () => {
+              // Policy may have changed during approval, reservation or journal IO.
+              const decision = services.decide(approval);
+              const recorded = previousApproval(approval);
+              if (decision === "deny" || (decision === "pending" && !(recorded && "decision" in recorded && recorded.decision === "allow"))) {
+                return { ok: false, code: "denied", message: "Current host policy no longer permits this operation" };
+              }
+              executionStarted = performance.now();
+              const observed = await prepared.execute(toolSignal, () => undefined);
+              timeout.check();
+              clock.check();
+              toolSignal.throwIfAborted();
+              if (observed.outcome === "unknown" || (effectful && !observed.ok && observed.outcome !== "known")) {
+                throw new ToolError("outcome_unknown", "Tool did not confirm the outcome of an effect");
+              }
+              return observed;
+            });
+          } else {
+            executionStarted = performance.now();
+            result = await (prepared.executeParallel ? prepared.executeParallel(toolSignal) :
+              prepared.execute(toolSignal, (channel, text) => {
+                outputWrites = outputWrites.then(() => emit("tool-output", { channel, text }, callId));
+                void outputWrites.catch(() => undefined);
+              }));
+          }
         } catch (error) {
           if (journalFailure.signal.aborted) throw journalFailure.signal.reason;
+          if (effectful && executionStarted !== undefined) {
+            if (input.signal?.aborted) throw new Pause("cancelled");
+            throw new Pause("tool_outcome_unknown", { turnId, callId, target });
+          }
           if (!timeout.signal.aborted || signal.aborted) throw error;
           // A mutation that throws on abort cannot be treated as a verified result.
-          if (["patch", "write"].includes(call.name)) {
-            result = durable ? durable.reconcilePatch(target, intent)
+          if (!headless && ["patch", "write"].includes(call.name)) {
+            result = durable?.reconcilePatch ? durable.reconcilePatch(target, intent)
               : { ...target, ok: false, code: "patch_outcome_unknown" };
           } else result = { ...target, ok: false, code: run ? "command_timeout" : "tool_timeout" };
         } finally { timeout.stop(); if (--activeTools === 0) diagnostics.transition("host"); }
@@ -397,6 +464,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       }
     } catch (error) {
       if (error instanceof JournalError || error instanceof Pause) throw error;
+      if (headless && input.signal?.aborted && !intentCommitted) throw new Pause("cancelled");
       result = error instanceof ToolError
         ? { ...target, ok: false, code: error.code, message: error.message }
         : { ...target, ok: false, code: signal.aborted ? "cancelled" : "tool_error",
@@ -437,7 +505,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         results.add(callId);
         const call = recorded.get(callId);
         if (call) {
-          const full = call.name === "search" && data.outputRef ? await durable!.output(data.outputRef.id) : null;
+           const full = !headless && call.name === "search" && data.outputRef ? await durable!.output(data.outputRef.id) : null;
           const result = parseToolResult(full ?? data.result);
           if (result) repeated = track(call, result, data.target ?? {}, data.checkEvidence, true) || repeated;
         }
@@ -454,7 +522,23 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (!call) throw new JournalError("Recorded tool intent has no call");
       const { target } = data;
       let result: ToolResult;
-      if (call.name === "run") {
+      if (headless) {
+        if (data.intent?.effect !== "read") {
+          if (!journal.some((event) => event.type === "recovery" && event.callId === callId)) {
+            await emit("recovery", { target, resolution: "outcome_unknown" }, callId);
+          }
+          if (headless.acknowledgeUnknownEffect !== callId) throw new Pause("tool_outcome_unknown", { turnId, callId, target });
+          result = { ok: false, code: "outcome_unknown", message: "Previous effect is unconfirmed; the host acknowledged it without replay." };
+          repeated = track(call, result, target) || repeated;
+          settleReconciled();
+          await append([make("recovery", { target, resolution: "skip" }, callId), make("tool-result", resultData(result, target), callId)]);
+        } else {
+          result = { ok: false, code: "interrupted_tool", message: "Read result was not recorded before interruption." };
+          repeated = track(call, result, target) || repeated;
+          settleReconciled();
+          await emit("tool-result", resultData(result, target), callId);
+        }
+      } else if (call.name === "run") {
         const recovery = { turnId, callId, target };
         if (!journal.some((event) => event.type === "recovery" && event.callId === callId)) {
           await emit("recovery", { target, resolution: "outcome_unknown" }, callId);
@@ -488,7 +572,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
           retries.set(callId, retry.callId);
         }
       } else {
-        result = call.name === "patch" || call.name === "write" ? durable!.reconcilePatch(target, data.intent)
+         result = (call.name === "patch" || call.name === "write") && durable?.reconcilePatch ? durable.reconcilePatch(target, data.intent)
           : { ...target, ok: false, code: "interrupted_tool", message: "Tool result not recorded before interruption." };
          repeated = track(call, result, target) || repeated;
          settleReconciled();
@@ -505,6 +589,29 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     }
     return false;
   };
+  const settleCandidate = async () => {
+    if (headless) {
+      requireActive();
+      if (journal.some(({ type, data }) => type === "recovery" && data && "resolution" in data && data.resolution === "skip")) {
+        return finish("blocked", "unconfirmed_tool_effects");
+      }
+      if (headless.verify || headless.verifyRequired) {
+        const saved = journal.findLast(({ data }) => data && "runtimeVerification" in data)?.data;
+        if (saved && "runtimeVerification" in saved) {
+          if (!saved.runtimeVerification.ok) return finish("failed", "verification_failed");
+        } else {
+          if (!headless.verify) throw new Pause("verifier_required");
+          await reserve("verification");
+          const verification = await interruptible(signal, () => headless.verify!(answer, journal, signal));
+          requireActive();
+          await emit("execution-checkpoint", { runtimeVerification: verification });
+          requireActive();
+          if (!verification.ok) return finish("failed", "verification_failed");
+        }
+      }
+    }
+    return progress.blocked ? finish("blocked", "unresolved_tool_failures") : finish("completed", "final_answer");
+  };
   let checkpointPending = false;
   if (durable) heartbeat = setInterval(() => {
     if (checkpointPending || diagnostics.phase === "approval" || signal.aborted) return;
@@ -512,12 +619,18 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     void emit("execution-checkpoint").catch(() => undefined).finally(() => { checkpointPending = false; });
   }, 1000).unref();
   try {
+    if (headless && durable?.resume) await emit("execution-checkpoint", { runtimeResumed: true });
     input.signal?.throwIfAborted();
      if (durable?.resume) {
        if (await restore(services.providerDecision !== "deny")) return await finish("blocked", "repeated_tool_failure");
        if (recoveringListing && !tracker.freshRead) counts.pendingStop ??= "stagnant_inspection";
+     }
+     requireActive();
+    const candidate = headless && journal.findLast(({ data }) => data && "runtimeCandidate" in data)?.data;
+    if (candidate && "runtimeCandidate" in candidate) {
+      answer = candidate.runtimeCandidate;
+      return await settleCandidate();
     }
-    requireActive();
 
     if (services.providerDecision === "deny") return await finish("blocked", "provider_denied");
 
@@ -530,19 +643,19 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       unappliedSteering += steering.length;
       if (steering.length) await append(steering.map((message) => make("steering", { message })));
       requireActive();
-      const history = durable ? await durable.history() : journal;
+       const history = durable?.history ? await durable.history() : journal;
       const available = services.tools();
       const preview = definitions(available);
         const stagnantRounds = counts.stagnantRounds;
         const stagnant = tracker.mixedInspectionLoop || stagnantRounds >= budget.maxStagnantRounds;
-       const otherStop = counts.pendingStop ?? (calls >= budget.toolCalls ? "tool_call_budget" : rounds + 1 === budget.modelRounds ? "model_round_budget" :
+        const otherStop = counts.pendingStop ?? (!headless && calls >= budget.toolCalls ? "tool_call_budget" : !headless && rounds + 1 === budget.modelRounds ? "model_round_budget" :
            budget.maxActiveMs && rounds > 0 && clock.remainingMs <= Math.min(20_000, budget.maxActiveMs / 10)
              ? "active_time_budget" : undefined);
         const recoverListing = !otherStop && stagnant && tracker.repeatedRootListing && !counts.rootListingRecoveryAttempted &&
          preview.some(({ name }) => name === "read");
        const finalReason = otherStop ?? (stagnant && !recoverListing ? "stagnant_inspection" : undefined);
-       const guidance = finalReason
-         ? "\nExecution must stop. Summarize recorded findings, changes, verification and unfinished work. Do not call tools or claim unverified success."
+        const guidance = finalReason
+          ? "\nExecution must stop. Summarize recorded findings, changes, verification and unfinished work. Do not call tools or claim unverified success."
          : recoverListing ? "\nRecovery from repeated workspace listings. Use paths from the existing search results and read a source file directly relevant to the user's task. Do not list the workspace again. Only read is available in this round."
           : stagnantRounds >= 3
             ? "\nThe current strategy still produces no new evidence. Choose a different strategy now, or explain what is missing."
@@ -554,8 +667,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         const checks = plan?.checks.length ? evidence.facts().checks : [];
         const checkGuidance = checks.some(({ status }) => status !== "not_run")
           ? `\nDeclared checks (in request order): ${checks.map(({ status }) => status).join(", ")}. Reuse passing checks only for the recorded file state.` : "";
-        const context = buildContext(input.model, finalReason ? [] : recoverListing ? preview.filter(({ name }) => name === "read") : preview,
-          history, contextBudget, services.inspector, guidance + checkGuidance, services.chatOnly);
+        const offered = finalReason || (headless && calls >= budget.toolCalls) ? [] : recoverListing ? preview.filter(({ name }) => name === "read") : preview;
+        const context = headless ? buildHeadlessContext(input.model, offered, history, contextBudget, input.instruction, guidance)
+          : buildContext(input.model, offered, history, contextBudget, services.inspector, guidance + checkGuidance, services.chatOnly);
        if (!context) {
          await emit("error", { code: "context_budget",
            message: `Required instructions and recorded facts do not fit with the tool catalog and response reserve (${contextBudget.contextTokens - contextBudget.reserveTokens} input budget). Choose a model with a larger effective context and try again.` });
@@ -572,12 +686,13 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       }
       const contextHash = services.providerDecision === "pending"
         ? createHash("sha256").update(JSON.stringify(request)).digest("hex") : undefined;
-      if (!await authorize(services.providerDecision, { reason: "Send this request to the configured model destination",
+       if (!await authorize(services.providerDecision, { reason: "Send this request to the configured model destination",
         target: { ...services.providerTarget, model: input.model, contextHash } }, request)) {
         return await finish("blocked", "provider_denied");
       }
-      requireActive();
-       if (recoverListing) counts.rootListingRecoveryAttempted = true;
+       if (headless) await reserve("model");
+       requireActive();
+        if (recoverListing) counts.rootListingRecoveryAttempted = true;
        recoveringListing = recoverListing;
         tracker.beginRound();
        await emit("model-round", { round: ++rounds });
@@ -587,7 +702,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
        if (JSON.stringify(preview) !== JSON.stringify(definitions(services.tools()))) {
          return await finish("blocked", "tool_catalog_changed");
        }
-       const requestContext = { ...context.estimate, ...context.evidence,
+        const requestContext = { ...context.estimate, ...context.evidence,
          budget: contextBudget.contextTokens, reserve: contextBudget.reserveTokens };
       const tools = toolMap(available);
       answer = "";
@@ -675,7 +790,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
           contextRejected = true;
           break;
         }
-        if (!receivedResponse && services.providerDecision === "allow") delay = providerRetryDelay(error, timedOut, attempt);
+         if (!headless && !receivedResponse && services.providerDecision === "allow") delay = providerRetryDelay(error, timedOut, attempt);
         if (delay !== undefined && delay >= clock.remainingMs) delay = undefined;
         if (delay !== undefined) idle.abort();
         else if (timedOut) streamStop = "provider_idle_timeout";
@@ -706,8 +821,9 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
       if (streamStop) return await finish("blocked", streamStop);
       if (finalError) await emit("error", { code: "partial_summary_unavailable", message: "The model did not finish the final summary." });
       if (finalReason) return await finish("blocked", finalReason);
-       if (counts.pendingStop) {
-        await emit("execution-checkpoint");
+        if (counts.pendingStop) {
+         if (headless) return await finish("blocked", counts.pendingStop);
+         await emit("execution-checkpoint");
         continue; // Never dispatch an over-budget batch, even in part.
        }
        if (recoverListing && (!pending.length || pending.some(({ name }) => name !== "read"))) {
@@ -715,14 +831,13 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
          await emit("execution-checkpoint");
          continue;
        }
-      if (pending.length === 0) {
+       if (pending.length === 0) {
         if (!answer.trim()) {
           answer = "";
           return await finish("blocked", "empty_response");
         }
-        return progress.blocked
-          ? await finish("blocked", "unresolved_tool_failures")
-          : await finish("completed", "final_answer");
+         if (headless) await emit("execution-checkpoint", { runtimeCandidate: answer });
+         return await settleCandidate();
       }
       // Reject replay/ambiguous identifiers before dispatching any call in the batch.
       for (const call of pending) {
@@ -730,8 +845,8 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         if (!call.callId || seenCallIds.has(call.callId)) throw new ToolError("duplicate_call_id", "Duplicate or empty tool call ID");
         seenCallIds.add(call.callId);
       }
-      await append(pending.map(recordCall));
-      calls += pending.length;
+       await append(pending.map(recordCall));
+       calls += pending.length;
       for (let index = 0; index < pending.length;) {
         let end = index + 1;
         if (tools.get(pending[index].name)?.parallelInspection) {
@@ -755,15 +870,12 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     return await finish("blocked", "model_round_budget");
   } catch (error) {
     if (error instanceof Pause) {
-      clearInterval(heartbeat);
-      const work = summarizeWork(evidence.facts(), "blocked", error.reason, true);
-      await emit("execution-checkpoint", { work, pauseReason: error.reason });
-      return { turnId, status: "blocked", reason: error.reason, answer, rounds, calls, work,
-        recovery: error.recovery, diagnostics: diagnostics.snapshot() };
+      if (headless && input.signal?.aborted) return await pause("cancelled", error.recovery, "cancelled");
+      return await pause(error.reason, error.recovery);
     }
     // A durable turn with an unjournaled result must remain resumable.
-    if (durable && (error instanceof JournalError || journal.some(({ type, callId }) => type === "tool-intent" &&
-      !journal.some((event) => event.type === "tool-result" && event.callId === callId)))) throw error;
+    if (durable && (error instanceof JournalError || (!headless && journal.some(({ type, callId }) => type === "tool-intent" &&
+      !journal.some((event) => event.type === "tool-result" && event.callId === callId))))) throw error;
     if (journalFailure.signal.aborted) {
       if (durable) throw journalFailure.signal.reason;
       return { turnId, status: "failed", reason: "journal_error", answer, rounds, calls, diagnostics: diagnostics.snapshot() };
@@ -771,7 +883,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     if (signal.aborted && !(error instanceof JournalError)) return await stopped();
     const code = error instanceof ToolError ? error.code : error instanceof JournalError ? "journal_error" : "turn_error";
     await emit("error", { code, message: error instanceof ToolError || error instanceof JournalError
-      ? error.message.slice(0, 2048) : "Coding turn failed" });
+      ? error.message.slice(0, 2048) : headless ? "Runtime turn failed" : "Coding turn failed" });
     return await finish("failed", code);
   } finally {
     clearInterval(heartbeat);

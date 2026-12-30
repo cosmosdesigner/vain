@@ -4,12 +4,6 @@ import { SplashProvider } from "./splash-provider.js";
 import { OpenAILogin } from "./openai-login.js";
 import { readRoundTrip } from "./diagnostic.js";
 
-const request = {
-  model: "fixture-model",
-  messages: [{ role: "user" as const, content: "Read the fixture and return its marker." }],
-  tools: [{ type: "function" as const, function: { name: "read", description: "Read a file", parameters: { type: "object" } } }],
-};
-
 async function main() {
   for (const [name, provider] of [
     ["ollama", new OllamaProvider()],

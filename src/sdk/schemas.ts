@@ -2,13 +2,6 @@
  * Vain · Versioned JSON Schemas for runtime validation
  */
 
-import type {
-  ExtensionManifest,
-  ToolDefinition,
-  Message,
-  PolicyDecisionRequest,
-} from "./index.js";
-
 /** Manifest schema with $id, $schema and constraints. */
 export const MANIFEST_SCHEMA = {
   $id: "vain-extension-manifest-1.0",
@@ -180,6 +173,16 @@ export const RUN_EVENT_SCHEMA = {
           rounds: { type: "integer", minimum: 0 }, calls: { type: "integer", minimum: 0 }, work: workSummary,
         } },
         { required: ["work", "pauseReason"], properties: { work: workSummary, pauseReason: { type: "string" } } },
+        { required: ["runtimePause"], properties: { runtimePause: {
+          type: "object", required: ["status", "reason", "answer", "rounds", "calls"],
+          properties: { status: { enum: ["blocked", "cancelled"] }, reason: { type: "string" }, answer: { type: "string" },
+            rounds: { type: "integer", minimum: 0 }, calls: { type: "integer", minimum: 0 } },
+        } } },
+        { required: ["runtimeResumed"], properties: { runtimeResumed: { const: true } } },
+        { required: ["runtimeCandidate"], properties: { runtimeCandidate: { type: "string" } } },
+        { required: ["runtimeVerification"], properties: { runtimeVerification: {
+          type: "object", required: ["ok"], properties: { ok: { type: "boolean" }, reason: { type: "string" } },
+        } } },
       ],
     },
   },

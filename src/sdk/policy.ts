@@ -2,7 +2,7 @@
  * Vain · Policy decision interface for capability grants and tool invocations
  */
 
-import type { Decision, PolicyDecisionRequest, ExtensionCapability } from "./index.js";
+import type { Decision, PolicyDecisionRequest } from "./index.js";
 
 /** Extension policy for capability granting. */
 export interface ExtensionPolicy {

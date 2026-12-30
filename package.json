@@ -8,8 +8,27 @@
   "bin": {
     "vain": "build/terminal/cli.js"
   },
+  "exports": {
+    "./runtime/v1": {
+      "types": "./build/runtime/v1.d.ts",
+      "import": "./build/runtime/v1.js"
+    },
+    "./build/providers": { "require": "./build/providers/index.js" },
+    "./build/sdk": { "require": "./build/sdk/index.js" },
+    "./build/product-index": { "require": "./build/product-index.json" },
+    "./build/addon-catalog": { "require": "./build/addon-catalog.json" },
+    "./package": { "require": "./package.json" },
+    "./manual": { "require": "./manual.json" },
+    "./vain.config.example": { "require": "./vain.config.example.json" },
+    "./build/*.js": "./build/*.js",
+    "./build/*.json": "./build/*.json",
+    "./build/*.d.ts": "./build/*.d.ts",
+    "./build/*": { "require": "./build/*.js", "default": "./build/*" },
+    "./*": "./*"
+  },
   "files": [
     "build/**/*.js",
+    "build/**/*.d.ts",
     "build/product-index.json",
     "build/addon-catalog.json",
     "manual.json",

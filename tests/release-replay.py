@@ -13,8 +13,8 @@ import time
 
 replay = runpy.run_path(str(Path(__file__).with_name("terminal-replay.py")))
 Terminal, NODE, FIXTURE, config = (replay[key] for key in ("Terminal", "NODE", "FIXTURE", "config"))
-ENTER, DOWN, CTRL_C, CTRL_D, CTRL_R, CTRL_Y = (
-    replay[key] for key in ("ENTER", "DOWN", "CTRL_C", "CTRL_D", "CTRL_R", "CTRL_Y"))
+ENTER, DOWN, ESC, CTRL_C, CTRL_D, CTRL_R, CTRL_Y = (
+    replay[key] for key in ("ENTER", "DOWN", "ESC", "CTRL_C", "CTRL_D", "CTRL_R", "CTRL_Y"))
 
 
 def image(workspace):
@@ -115,8 +115,8 @@ def task(binary, root, port, kind, live=None):
             t.wait("Transcript detail")
             t.wait("src/profile.ts")
             t.wait("src/notification.ts")
-            for name in ("profile", "notification"):
-                path = workspace / "src" / f"{name}.ts"
+            for consumer in ("profile", "notification"):
+                path = workspace / "src" / f"{consumer}.ts"
                 assert re.search(r"\baccount\.displayName\b", path.read_text()), f"{path.name} does not consume displayName"
         else:
             t.command("Fix the failing account consumer test; keep all data local and do not access network. Run npm test.")
@@ -160,7 +160,16 @@ def interrupt(binary, root, port):
     test.write_text(test.read_text() + '\ntest("interrupt window", async () => { '
                      'console.log("verification-started"); await new Promise((r) => setTimeout(r, 5000)); });\n')
     before = image(workspace)
-    t = Terminal(binary, workspace, state, log, ("--profile", "work"))
+    flags = ("--profile", "work")
+    cancelled_run = r'run · (?:exit -?\d+ · )?cancelled · \d+ ms · "npm" "test"'
+    cancelled_turn = re.compile(r"(?m)^· {5}cancelled · cancelled(?: · |$)")
+    idle_status = re.compile(r"(?m)^(?:╰─ )?idle[ \t]+·")
+    saved_session = re.compile(r"(?m)^[ \t]*Saved · current · [^\n]*cancelled · ([0-9a-f-]{36})$")
+
+    def cancelled_and_idle(screen):
+        return cancelled_turn.search(screen) and idle_status.search(screen)
+
+    t = Terminal(binary, workspace, state, log, flags)
     try:
         t.ready()
         started = time.perf_counter()
@@ -174,21 +183,29 @@ def interrupt(binary, root, port):
         # Require the child's stdout while the command is still running, not just an intent.
         first = wait_active(t, lambda screen: "run · running" in screen and "verification-started" in screen, 12)
         t.send(CTRL_C)
-        t.wait("cancelled · cancelled")
+        # The process may report a numeric exit or a signal; the result code must be cancelled.
+        t.wait(re.compile(rf"(?m)^{cancelled_run}").search)
+        t.send(ESC)
+        # Inspect the completion row and the explicit state, not the composer hint.
+        t.wait(cancelled_and_idle)
+        t.send(CTRL_R)
+        t.wait(saved_session.search)
+        session_id = saved_session.search(t.screen.text())[1]
         t.close()
     finally:
         t.dispose()
-    t = Terminal(binary, workspace, state, log)
+    t = Terminal(binary, workspace, state, log, flags)
     try:
         t.ready()
-        select(t, "Saved", r"[0-9a-f-]{36}")
-        t.wait("cancelled · cancelled")
+        select(t, "Saved", re.escape(session_id))
+        t.wait(cancelled_and_idle)
+        t.wait(re.compile(rf"(?m)^tool  {cancelled_run}").search)
         t.command("Rerun the tests and report the result. Stay local-only.")
         approve_npm_test(t)
         wait_active(t, "completed · final_answer", 15)
         t.send(CTRL_D)
         t.wait("Tools · loaded transcript")
-        t.wait("exit 0")
+        t.wait(re.compile(r'(?m)^› run · exit 0 · \d+ ms · "npm" "test"').search)
         assert "verification-started" in verify(workspace, 0)
         outcome("interrupt-fixture", started, first, before, workspace, [], profile="work",
                 first_run="cancelled", first_run_stdout="verification-started",

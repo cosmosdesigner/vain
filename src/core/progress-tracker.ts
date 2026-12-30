@@ -24,6 +24,7 @@ function remember<T>(history: Map<string, T>, key: string, value: T) {
 
 /** Turn-local evidence only. No raw arguments, outputs or paths are retained. */
 export class ProgressTracker {
+  constructor(private readonly headless = false) {}
   private readonly observations = new Map<string, true>();
   private readonly failures = new Map<string, number>();
   private readonly editedPaths = new Map<string, number>();
@@ -70,7 +71,10 @@ export class ProgressTracker {
     verification?: unknown) {
     let repeatedInspection = false;
     let failureCount = 0;
-    if (confirmedChange(tool, result)) {
+    if (this.headless) {
+      if (result.ok) this.observe([tool, stable(result)]);
+      else this.evaluated = true;
+    } else if (confirmedChange(tool, result)) {
       remember(this.editedPaths, fingerprint(pathKey(result.path)), ++this.workspaceRevision);
       this.recovered();
       this.clearInspectionWindow();
@@ -111,7 +115,7 @@ export class ProgressTracker {
       try { input = stable(JSON.parse(argumentsRaw)); } catch { /* malformed input */ }
       // An observed failing check after a correction is a new verification,
       // unlike a repeated policy denial or an invalid invocation.
-      const state = tool === "run" && observedExit(result) ? [this.workspaceRevision, verification] : null;
+      const state = !this.headless && tool === "run" && observedExit(result) ? [this.workspaceRevision, verification] : null;
       const key = fingerprint([tool, input, result.code, state]);
       failureCount = (this.failures.get(key) ?? 0) + 1;
       remember(this.failures, key, failureCount);

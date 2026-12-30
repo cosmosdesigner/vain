@@ -375,6 +375,8 @@ workspace on completion.
 - [Daily interface and configuration](daily-interface.md)
 - [Installable add-ons and SDK](add-ons.md)
 - [Release, install, upgrade and rollback](release.md)
+- [Experimental headless runtime](release.md#experimental-headless-runtime)
+- [Runtime pilot](runtime-pilot.md)
 - [Acceptance matrix](acceptance-matrix.md)
 
 ## License

@@ -21,7 +21,7 @@ export class HostComposition implements ExtensionHost {
   private policyListeners: Array<(request: PolicyDecisionRequest) => Decision> = [];
   private registry: SdkToolRegistry = new InMemoryToolRegistry();
 
-  constructor(private providers: ReadonlyArray<StreamProvider>, private policy: ExtensionPolicy, private sessionStore: SdkSessionStore = new InMemorySessionStore()) {}
+  constructor(providers: ReadonlyArray<StreamProvider>, policy: ExtensionPolicy, sessionStore: SdkSessionStore = new InMemorySessionStore()) {}
 
   async activateExtension(manifest: ExtensionManifest): Promise<[ExtensionHostServices]> {
     if (manifest.sdkVersion !== 1) {
@@ -75,12 +75,6 @@ export class HostComposition implements ExtensionHost {
     listener(asyncIter);
     
     return { dispose: () => { cancelled = true; } };
-  }
-
-  private evaluatePolicy(request: PolicyDecisionRequest): Decision {
-    if (this.policyListeners.length === 0) return "pending";
-    const decisions = this.policyListeners.map((fn) => fn(request));
-    return decisions.every((d) => d === "allow") ? "allow" : "deny";
   }
 }
 
