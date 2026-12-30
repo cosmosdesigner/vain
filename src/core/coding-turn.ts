@@ -14,7 +14,7 @@ import { argumentHint, ToolProgress } from "./tool-recovery.js";
 import { executionClock } from "./execution-budget.js";
 import { turnDiagnostics } from "./turn-diagnostics.js";
 import { summarizeWork, WorkEvidence, workPlan } from "./work-verification.js";
-import { commandKey, observedExit, parseToolResult } from "./tool-effects.js";
+import { commandKey, confirmedChange, observedExit, parseToolResult } from "./tool-effects.js";
 import { ProgressTracker, stable } from "./progress-tracker.js";
 
 type Call = Extract<StreamEvent, { type: "tool-call" }>;
@@ -92,6 +92,7 @@ interface TurnServices {
   provider: StreamProvider;
   providerTarget: Record<string, unknown>;
   providerDecision: Decision;
+  prepareInference?: (signal: AbortSignal) => Promise<void>;
   workspace: string;
   fingerprint?(path: string, sessionId: string, turnId: string): string | undefined;
   profile: string;
@@ -205,14 +206,19 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
   };
   const factualSummary = (reason: string) => {
     let successful = 0, failed = 0, changes = 0, exits = 0;
-    for (const event of journal) {
-      if (event.type !== "tool-result" || !event.data || !("result" in event.data)) continue;
-      let result: ToolResult;
-      try { result = JSON.parse(event.data.result) as ToolResult; } catch { continue; }
-      if (result?.ok === true) successful++;
-      else if (result?.ok === false) failed++;
-      if (result?.ok === true && result.verified === true && result.changed === true) changes++;
-      if (typeof result?.exitCode === "number") exits++;
+    const tools = new Map<string, string>();
+    for (const { type, data, turnId, callId } of [...priorWork, ...journal]) {
+      if (!data || !callId) continue;
+      const key = JSON.stringify([turnId, callId]);
+      if (type === "tool-call" && "argumentsRaw" in data) tools.set(key, data.toolName);
+      if (type !== "tool-result" || !("result" in data)) continue;
+      const result = parseToolResult(data.result);
+      if (!result) continue;
+      if (result.ok) successful++;
+      else failed++;
+      const tool = tools.get(key);
+      if (tool && confirmedChange(tool, result)) changes++;
+      if (tool === "run" && observedExit(result)) exits++;
     }
     return `Turn incomplete (${reason}). Recorded tool results: ${successful} successful, ${failed} failed. Verified file edits: ${changes} (published bytes only). Command exits recorded: ${exits}. See /summary for details.`;
   };
@@ -222,6 +228,14 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     if ((status === "completed" || reason === "unresolved_tool_failures") && facts.checks.some(({ status }) => status !== "passed")) {
       status = "blocked";
       reason = "required_check_incomplete";
+    }
+    if (status === "completed" && evidence.hasUnacknowledgedEffects) {
+      status = "blocked";
+      reason = "unconfirmed_tool_effects";
+    } else if (status === "completed" && facts.unknownEffects) {
+      // Preserve the completed conversation contract for a separately approved
+      // retry, but do not describe the original effects as completed work.
+      reason = "final_answer_with_unknown_effects";
     }
     const work = summarizeWork(facts, status, reason);
     const events: RunEvent[] = [];
@@ -276,7 +290,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
     tools.map(({ definition: { name, description, inputSchema } }) => ({ name, description, inputSchema }));
   const tracker = new ProgressTracker();
   let recoveringListing = false;
-  const progress = new ToolProgress(input.instruction);
+  const progress = new ToolProgress(originalStart && "instruction" in originalStart ? originalStart.instruction : input.instruction);
   const seenCallIds = new Set(journal.flatMap(({ type, callId }) => type === "tool-call" && callId ? [callId] : []));
   const isSkipped = (target: Record<string, unknown>) => journal.some(({ type, data }) =>
     type === "recovery" && data && "resolution" in data && data.resolution === "skip" && commandKey(data.target) === commandKey(target));
@@ -447,8 +461,14 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         }
         const recoverySignal = budget.timeoutMs === undefined
           ? AbortSignal.any([journalFailure.signal, ...(input.signal ? [input.signal] : [])]) : signal;
-        const response = await waitForHuman(() =>
-          interruptible(recoverySignal, () => durable?.resume?.recoverCommand?.(structuredClone(recovery), recoverySignal)));
+        let response: "skip" | "retry" | undefined;
+        try {
+          response = await waitForHuman(() =>
+            interruptible(recoverySignal, () => durable?.resume?.recoverCommand?.(structuredClone(recovery), recoverySignal)));
+        } catch (error) {
+          if (input.signal?.aborted && !journalFailure.signal.aborted) throw new Pause("command_outcome_unknown", recovery);
+          throw error;
+        }
         if (response !== "skip" && response !== "retry") throw new Pause("command_outcome_unknown", recovery);
         if (response === "retry" && !dispatchAllowed) throw new Pause("recovery_retry_denied", recovery);
         clock.check();
@@ -546,6 +566,10 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
         await emit("compaction", context.checkpoint);
       }
       const { request } = context;
+      if (services.prepareInference) {
+        await interruptible(signal, () => services.prepareInference!(signal));
+        requireActive();
+      }
       const contextHash = services.providerDecision === "pending"
         ? createHash("sha256").update(JSON.stringify(request)).digest("hex") : undefined;
       if (!await authorize(services.providerDecision, { reason: "Send this request to the configured model destination",
@@ -630,7 +654,7 @@ async function executeTurn(input: TurnInput, services: TurnServices, budget: Tur
           if (event.type === "delta") {
             if (answer.length + event.content.length > maxText) { streamStop = "model_output_budget"; break; }
             answer += event.content;
-            await emit("delta", { delta: event.content });
+            if (event.content) await emit("delta", { delta: event.content });
           }
           if (event.type === "tool-call") {
             if (finalReason) continue;

@@ -43,7 +43,8 @@ test("a fresh workspace selects an installed Ollama model without a config or pr
     const payload = JSON.parse(init.body);
     assert.equal(payload.model, "local-model:latest");
     assert.equal(payload.options.num_ctx, 8192);
-    assert.deepEqual(payload.tools.map(({ function: tool }) => tool.name), ["read", "search", "patch", "write", "mkdir", "run"]);
+    assert.deepEqual(payload.tools.map(({ function: tool }) => tool.name), ["read", "search"],
+      "the inferred Ask mode does not advertise write or command tools");
     return frames({ message: { content: "Local answer." }, done: false }, { done: true, done_reason: "stop" });
   });
 

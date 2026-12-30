@@ -111,7 +111,7 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
         let spawnError: string | undefined;
         let cleanupError: string | undefined;
         let cancelled = false;
-        let exited = false;
+         let closed = false;
         let exitCode: number | null = null;
         let exitSignal: NodeJS.Signals | null = null;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -131,7 +131,7 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
             killGroup("SIGKILL");
             child.stdout.destroy();
             child.stderr.destroy();
-            if (exited) finish();
+             if (closed) finish();
           }, 300);
         };
         let finished = false;
@@ -166,13 +166,13 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
           spawnError = `Could not launch command (${error.code ?? "unknown error"})`;
         });
         child.once("exit", (status, sig) => {
-          exited = true;
-          exitCode = status;
+           exitCode = status;
           exitSignal = sig;
           // A repository script must not leave unattended children holding pipes.
           if (!cancelled) killGroup("SIGKILL");
         });
-        child.once("close", (status, sig) => {
+         child.once("close", (status, sig) => {
+           closed = true;
           exitCode = spawnError ? null : status;
           exitSignal = spawnError ? null : sig;
           finish();

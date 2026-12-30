@@ -1,6 +1,8 @@
-import { lstat, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { providerHttpError } from "../core/provider-retry.js";
-import { chmod } from "node:fs/promises";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { dirname } from "node:path";
+import { fetchProvider, isContextOverflow, providerHttpError } from "../core/provider-retry.js";
+import { ToolError } from "../core/tool-error.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -12,7 +14,29 @@ const TOKEN_ENDPOINT = "https://auth.openai.com/api/accounts/oauth/token";
 const API_ENDPOINT = "https://api.openai.com/v1";
 const SHARING_SCOPE = "chatgpt.tokens.use.direct";
 const credentialPath = () => `${process.env.HOME ?? "."}/.config/vain/chatgpt.json`;
-export class ChatGPTDiscoveryError extends Error {}
+export class ChatGPTDiscoveryError extends ToolError {
+  constructor(message: string, code = "chatgpt_discovery_failed") { super(code, message); }
+}
+
+export type ChatGPTSessionStatus = "signed-out" | "expired" | "account-changed" |
+  "plan-incompatible" | "credential-unavailable" | "connected";
+
+const sessionMessages = {
+  "signed-out": "No active ChatGPT session. Connect the account in /models.",
+  expired: "ChatGPT session expired. Connect the account again in /models.",
+  "account-changed": "ChatGPT account changed. Restart Vain after reconnecting and review outbound consent again.",
+  "plan-incompatible": "ChatGPT plan permission is not granted. Connect an eligible account in /models.",
+  "credential-unavailable": "Could not read the ChatGPT login. Check the local credential store or reconnect in /models.",
+} satisfies Record<Exclude<ChatGPTSessionStatus, "connected">, string>;
+const sessionError = (status: keyof typeof sessionMessages) =>
+  new ChatGPTDiscoveryError(sessionMessages[status], `chatgpt_${status.replaceAll("-", "_")}`);
+
+function requestError(status: number, operation: string): ChatGPTDiscoveryError {
+  if (status === 401) return sessionError("expired");
+  if (status === 429) return new ChatGPTDiscoveryError(`ChatGPT rate limit (HTTP 429) during ${operation}. Try again later.`, "rate_limit");
+  if (status === 403) return new ChatGPTDiscoveryError(`ChatGPT denied ${operation} (HTTP 403). Check plan and model access.`, "chatgpt_plan_incompatible");
+  return new ChatGPTDiscoveryError(`OpenAI ${operation} failed (HTTP ${status}).`);
+}
 
 /** Presence only: never opens a credential file or contacts OpenAI. */
 export async function localLoginStatus() {
@@ -37,6 +61,27 @@ export interface CredentialStore {
   clear(): Promise<void>;
 }
 
+function validCredentials(record: unknown): record is Credentials {
+  if (!record || typeof record !== "object") return false;
+  const c = record as Credentials;
+  return [c.hostId, c.clientId, c.accessToken, c.refreshToken, c.idToken]
+    .every((field) => typeof field === "string" && field.length > 0) &&
+    Number.isFinite(c.expiresAt) && Array.isArray(c.scopes) && c.scopes.every((scope) => typeof scope === "string");
+}
+
+function idClaims(idToken: string): { nonce?: unknown; sub?: unknown } | undefined {
+  try { return JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8")) ?? undefined; }
+  catch { return undefined; }
+}
+
+// These tokens come from the trusted token endpoint. The subject is a change
+// detector, not independent JWT signature validation or a user-visible identifier.
+function accountKey(credentials: Credentials): string {
+  const subject = idClaims(credentials.idToken ?? "")?.sub;
+  return JSON.stringify([credentials.clientId, typeof subject === "string" && subject ?
+    ["sub", subject] : ["legacy-token", credentials.idToken]]);
+}
+
 class KeychainStore implements CredentialStore {
   constructor(private readonly hostId: string) {}
 
@@ -50,10 +95,7 @@ class KeychainStore implements CredentialStore {
       const value = await (await this.entry()).getPassword();
       if (value === null) return undefined;
       const record = JSON.parse(value) as Credentials;
-      if (record.hostId !== this.hostId || !Array.isArray(record.scopes) ||
-          !Number.isFinite(record.expiresAt) ||
-          ![record.clientId, record.accessToken, record.refreshToken, record.idToken]
-            .every((field) => typeof field === "string" && field.length > 0)) throw new Error();
+      if (!validCredentials(record) || record.hostId !== this.hostId) throw new Error();
       return record;
     } catch { throw new Error("Cannot read the Vain login from macOS Keychain."); }
   }
@@ -74,16 +116,39 @@ export class FileCredentialStore implements CredentialStore {
   constructor(private readonly file: string) {}
   
   async load() {
-    try { return JSON.parse(await readFile(this.file, "utf8")) as Credentials; } catch { return undefined; }
+    try {
+      const handle = await open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o077 || info.size > 64 * 1024) throw new Error();
+        const record: unknown = JSON.parse(await handle.readFile("utf8"));
+        if (!validCredentials(record)) throw new Error();
+        return record;
+      } finally { await handle.close(); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error("Cannot read the owner-only Vain login.");
+    }
   }
   
   async save(credentials: Credentials) {
-    await mkdir(new URL(".", `file://${this.file}`).pathname, { recursive: true, mode: 0o700 });
-    await writeFile(this.file, JSON.stringify(credentials), { mode: 0o600 });
-    await chmod(this.file, 0o600);
+    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+    const temporary = `${this.file}.${randomUUID()}.tmp`;
+    const handle = await open(temporary, "wx", 0o600);
+    try {
+      try { await handle.writeFile(JSON.stringify(credentials)); }
+      finally { await handle.close(); }
+      await rename(temporary, this.file);
+    }
+    finally { await unlink(temporary).catch(() => undefined); }
   }
   
-  async clear() { try { await unlink(this.file); } catch { /* already absent */ } }
+  async clear() {
+    try { await unlink(this.file); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Cannot remove the owner-only Vain login.");
+    }
+  }
 }
 
 export function pkceChallenge(verifier: string): string {
@@ -93,8 +158,11 @@ export function pkceChallenge(verifier: string): string {
 export class OpenAILogin {
   readonly id = "openai-responses";
   readonly hostId: string;
-  private credentials?: Credentials;
   private renewing?: Promise<boolean>;
+  private boundAccount?: string;
+  private generation = 0;
+  private signingOut = false;
+  private loggingIn = false;
   private readonly verifiedTools = new Map<string, string>();
   private readonly guardedTools = new Set<string>();
   private pending?: { state: string; verifier: string; redirectUri: string; nonce: string };
@@ -123,6 +191,10 @@ export class OpenAILogin {
 
   /** Run the official Sign in with ChatGPT loopback flow. */
   async login(signal: AbortSignal = new AbortController().signal): Promise<boolean> {
+    signal.throwIfAborted();
+    if (this.loggingIn || this.signingOut) throw new Error("ChatGPT sign-in or sign-out already in progress.");
+    this.loggingIn = true;
+    signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
     const redirectPath = "/auth/callback";
     let expectedState: string | undefined;
     let port = 0;
@@ -131,6 +203,7 @@ export class OpenAILogin {
     const callback = new Promise<{ code: string; clientId: string }>((resolve, reject) => {
       resolveCallback = resolve; rejectCallback = reject;
     });
+    void callback.catch(() => undefined); // Cancellation can arrive before the browser opens.
     const server = createServer((request, response) => {
       try {
         const url = new URL(request.url ?? "/", `http://127.0.0.1:${port}`);
@@ -169,49 +242,54 @@ export class OpenAILogin {
           resolve();
         });
       });
+      signal.throwIfAborted();
       const redirectUri = `http://127.0.0.1:${port}${redirectPath}`;
       const authorization = await this.authorizationUrl(redirectUri);
       const url = new URL(authorization.url);
       expectedState = authorization.state;
+      signal.throwIfAborted();
       const open = await new Promise<boolean>((resolve) => {
-        const child = spawn("open", [url.toString()], { stdio: "ignore", shell: false });
+        const child = spawn("open", [url.toString()], { stdio: "ignore", shell: false, signal });
         child.once("error", () => resolve(false));
         child.once("exit", (code) => resolve(code === 0));
       });
+      signal.throwIfAborted();
       if (!open) console.error(`Abra este URL no browser:\n${url}`);
       const result = await callback;
       signal.throwIfAborted();
       return await this.exchangeCode(result.code, result.clientId, redirectUri, authorization.state, authorization.verifier, signal);
     } finally {
+      this.loggingIn = false;
+      this.pending = undefined;
       signal.removeEventListener("abort", abort);
       close();
     }
   }
 
   async exchangeCode(code: string, clientId: string, redirectUri: string, state: string, verifier: string, signal?: AbortSignal): Promise<boolean> {
-    if (!this.pending || this.pending.state !== state || this.pending.verifier !== verifier || this.pending.redirectUri !== redirectUri) {
+    const pending = this.pending;
+    if (!pending || pending.state !== state || pending.verifier !== verifier || pending.redirectUri !== redirectUri || this.signingOut) {
       throw new Error("OAuth state or PKCE verification failed");
     }
+    this.pending = undefined;
+    const generation = this.generation;
     signal?.throwIfAborted();
-    const response = await this.transport(TOKEN_ENDPOINT, {
+    const response = await fetchProvider(this.transport, TOKEN_ENDPOINT, {
       method: "POST", redirect: "error",
       signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code, code_verifier: verifier, redirect_uri: redirectUri, resource: API_ENDPOINT }),
     });
-    if (!response.ok) throw new Error(`OpenAI token exchange failed (${response.status})`);
-    const token = await response.json() as { id_token?: string; access_token?: string; refresh_token?: string; expires_in?: number; scope?: string };
-    const pending = this.pending;
-    const encodedPayload = String(token.id_token ?? "").split(".")[1];
-    let payload: { nonce?: string } | undefined;
-    try {
-      payload = JSON.parse(Buffer.from(encodedPayload ?? "", "base64url").toString("utf8")) as { nonce?: string };
-    } catch {
-      throw new Error("OAuth ID token validation failed");
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw requestError(response.status, "token exchange");
     }
+    const token = await response.json().catch(() => undefined) as { id_token?: string } | undefined;
+    const payload = typeof token?.id_token === "string" ? idClaims(token.id_token) : undefined;
+    if (typeof payload?.sub !== "string" || !payload.sub) throw new Error("OAuth ID token validation failed");
     if (payload?.nonce !== pending.nonce) throw new Error("OAuth nonce verification failed");
     signal?.throwIfAborted();
-    this.pending = undefined;
+    if (generation !== this.generation) throw sessionError("account-changed");
     return this.saveTokens(clientId, token);
   }
 
@@ -221,9 +299,9 @@ export class OpenAILogin {
     const refreshToken = token.refresh_token ?? previous?.refreshToken;
     const idToken = token.id_token ?? previous?.idToken;
     const lifetime = token.expires_in ?? 3600;
-    if (typeof token.access_token !== "string" || !token.access_token ||
+    if (!clientId || typeof token.access_token !== "string" || !token.access_token ||
         typeof refreshToken !== "string" || !refreshToken || typeof idToken !== "string" || !idToken ||
-        typeof lifetime !== "number" || !Number.isFinite(lifetime) || lifetime <= 0 ||
+        typeof lifetime !== "number" || !Number.isFinite(Date.now() + lifetime * 1000) || lifetime <= 0 ||
         (token.scope !== undefined && typeof token.scope !== "string")) {
       throw new Error("Invalid OpenAI token response");
     }
@@ -232,21 +310,44 @@ export class OpenAILogin {
       idToken, expiresAt: Date.now() + lifetime * 1000,
       scopes: typeof token.scope === "string" ? token.scope.split(" ").filter(Boolean) : previous?.scopes ?? [],
     };
+    if (this.signingOut) throw sessionError("signed-out");
+    if (previous && accountKey(previous) !== accountKey(credentials)) throw sessionError("account-changed");
     await this.store.save(credentials);
-    this.credentials = credentials;
+    if (!previous) {
+      // Reconnecting may replace the stored account, but must not overwrite
+      // this client's binding while any earlier consent could still be active.
+      this.generation++;
+      this.boundAccount ??= accountKey(credentials);
+      this.clearToolVerification();
+    }
     return credentials.scopes.includes(SHARING_SCOPE);
   }
 
-  async discover(fetcher: typeof fetch = this.transport, requireSession = false): Promise<{ id: string; name: string; runtime: "openai"; template: string; supportsTools: boolean; supportsStreaming: boolean }[]> {
-    const credentials = await this.activeSession();
+  async discover(fetcher: typeof fetch = this.transport, requireSession = false, signal?: AbortSignal,
+    allowRefresh = requireSession): Promise<{ id: string; name: string; runtime: "openai"; template: string; supportsTools: boolean; supportsStreaming: boolean }[]> {
+    let credentials: Credentials | undefined;
+    try { credentials = await this.activeSession(signal, allowRefresh); }
+    catch (error) {
+      if (!requireSession && error instanceof ChatGPTDiscoveryError) return [];
+      throw error;
+    }
+    signal?.throwIfAborted();
     if (!credentials?.scopes.includes(SHARING_SCOPE)) {
-      if (requireSession) throw new ChatGPTDiscoveryError("No active ChatGPT session with plan access. Connect the account again.");
+      if (requireSession) throw sessionError(credentials ? "plan-incompatible" : "signed-out");
       return [];
     }
-    const response = await fetcher(`${API_ENDPOINT}/models`, { redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}` } });
-    if (!response.ok) throw new ChatGPTDiscoveryError(`OpenAI model discovery failed (HTTP ${response.status}).`);
+    const account = this.bindAccount(credentials);
+    const response = await fetchProvider(fetcher, `${API_ENDPOINT}/models`, {
+      signal, redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}` },
+    });
+    signal?.throwIfAborted();
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw requestError(response.status, "model discovery");
+    }
     const invalid = new ChatGPTDiscoveryError("OpenAI returned an invalid model catalogue.");
     const body = await response.json().catch(() => { throw invalid; }) as { models?: unknown; data?: unknown };
+    signal?.throwIfAborted();
     // ChatGPT plan OAuth uses a visibility-filtered catalogue, unlike the standard API.
     const plan = body?.models !== undefined;
     const entries: unknown = plan ? body.models : body?.data;
@@ -260,7 +361,7 @@ export class OpenAILogin {
       const name: unknown = plan ? entry.display_name : entry.name;
       if (!validText(id)) throw invalid;
       return [{ id, name: validText(name) ? name : id, runtime: "openai" as const,
-        template: "responses", supportsTools: !!credentials.clientId && this.verifiedTools.get(id) === credentials.clientId,
+        template: "responses", supportsTools: this.verifiedTools.get(id) === account,
         supportsStreaming: true }];
     });
   }
@@ -270,14 +371,21 @@ export class OpenAILogin {
     else this.guardedTools.delete(model);
   }
   clearToolVerification() { this.verifiedTools.clear(); }
-  async hasToolVerification(model: string) {
+  async hasToolVerification(model: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const verified = this.verifiedTools.get(model);
-    return !!verified && (await this.activeSession())?.clientId === verified;
+    if (!verified) return false;
+    const credentials = await this.activeSession(signal, false);
+    signal?.throwIfAborted();
+    return !!credentials && accountKey(credentials) === verified;
   }
 
   async verifyTools(model: string, signal: AbortSignal) {
-    const credentials = await this.activeSession();
-    if (!credentials?.clientId || !credentials.scopes.includes(SHARING_SCOPE)) throw new Error("Connect ChatGPT with plan access first.");
+    signal.throwIfAborted();
+    const credentials = await this.activeSession(signal);
+    if (!credentials) throw sessionError("signed-out");
+    const account = this.bindAccount(credentials);
+    this.verifiedTools.delete(model);
     const name = "vain_check";
     const marker = "vain_probe_ok";
     const instruction = "Call the vain_check function with an empty object, then reply with exactly the returned value.";
@@ -285,12 +393,14 @@ export class OpenAILogin {
     const tools = [{ name, description: "Return a synthetic compatibility marker; no external effects.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false } }] as const;
     const probe = async (withTools: boolean) => {
+      const current = await this.activeSession(signal);
+      if (!current || accountKey(current) !== account) throw sessionError("account-changed");
       const calls: Extract<StreamEvent, { type: "tool-call" }>[] = [];
       let completed = false, text = "";
       for await (const event of this.streamWithSession({ model, messages, tools: withTools ? [...tools] : [] },
-        credentials, signal, this.transport)) {
+        current, signal, this.transport)) {
         if (event.type === "error") {
-          const code = typeof event.code === "string" && /^[a-z0-9_]{1,64}$/.test(event.code) ? event.code : "stream_error";
+          const code = event.code ?? "stream_error";
           throw new Error(`ChatGPT tool test did not complete (${code}).`);
         }
         if (event.type === "tool-call") calls.push(event);
@@ -310,20 +420,24 @@ export class OpenAILogin {
     const result = await probe(false);
     if (result.calls.length || result.text.trim() !== marker) throw new Error("ChatGPT did not confirm the synthetic function result.");
     signal.throwIfAborted();
-    this.verifiedTools.set(model, credentials.clientId);
+    const current = await this.activeSession(signal, false);
+    if (!current || accountKey(current) !== account) throw sessionError("account-changed");
+    this.verifiedTools.set(model, account);
   }
 
   async *stream(config: InternalRequest, signal?: AbortSignal, fetcher: typeof fetch = this.transport,
     onActivity?: () => void): AsyncIterable<StreamEvent> {
     signal?.throwIfAborted();
     if (!config.model?.trim()) throw new Error("Select an eligible OpenAI model first");
-    const credentials = await this.activeSession();
+    const credentials = await this.activeSession(signal);
     signal?.throwIfAborted();
-    if (!credentials?.scopes.includes(SHARING_SCOPE)) throw new Error("ChatGPT plan permission is not granted");
+    if (!credentials) throw sessionError("signed-out");
+    if (!credentials.scopes.includes(SHARING_SCOPE)) throw sessionError("plan-incompatible");
     if (this.guardedTools.has(config.model) &&
-      (!credentials.clientId || this.verifiedTools.get(config.model) !== credentials.clientId)) {
+      this.verifiedTools.get(config.model) !== accountKey(credentials)) {
       throw new Error("Validate this model's tools for the connected account in /models.");
     }
+    this.bindAccount(credentials);
     yield* this.streamWithSession(config, credentials, signal, fetcher, onActivity);
   }
 
@@ -338,7 +452,7 @@ export class OpenAILogin {
     }
     const inputMessages = config.messages;
 
-    const response = await fetcher(`${API_ENDPOINT}/responses`, {
+    const response = await fetchProvider(fetcher, `${API_ENDPOINT}/responses`, {
       method: "POST", signal, redirect: "error", headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({
         model: config.model,
@@ -356,7 +470,13 @@ export class OpenAILogin {
       }),
     });
     
-    if (!response.ok) throw await providerHttpError(response, "OpenAI Responses");
+    if (!response.ok) {
+      if ([401, 403, 429].includes(response.status)) {
+        void response.body?.cancel().catch(() => undefined);
+        throw requestError(response.status, "inference");
+      }
+      throw await providerHttpError(response, "OpenAI Responses");
+    }
     if (!response.body) throw new Error("OpenAI returned no stream");
     onActivity?.();
     
@@ -366,7 +486,9 @@ export class OpenAILogin {
       if (!line.startsWith("data:")) continue;
       const value = line.slice(5).trim();
       if (value === "[DONE]") break;
-      const event = JSON.parse(value);
+      let event;
+      try { event = JSON.parse(value); } catch { throw new ToolError("invalid_stream", "Invalid OpenAI stream frame."); }
+      if (!event || typeof event.type !== "string") throw new ToolError("invalid_stream", "Invalid OpenAI stream frame.");
       if (typeof event.type === "string" && event.type.startsWith("response.")) onActivity?.();
       if (event.type === "response.output_text.delta") {
         if (typeof event.delta !== "string") throw new Error("Invalid OpenAI text delta");
@@ -403,54 +525,140 @@ export class OpenAILogin {
       }
       if (event.type === "response.completed") {
         if ((event.response?.status && event.response.status !== "completed") ||
-            [...calls.values()].some((call) => !call.name.trim() || !call.callId.trim() || !call.argumentsRaw.trim())) {
+            [...calls.values()].some((call) => !call.name.trim() || !call.callId.trim() || !call.argumentsRaw.trim()) ||
+            new Set([...calls.values()].map(({ callId }) => callId)).size !== calls.size) {
           yield { type: "error", message: "Incomplete OpenAI response", code: "incomplete" };
           return;
         }
         for (const call of calls.values()) yield { type: "tool-call", ...call };
         const usage = event.response?.usage;
-        yield { type: "complete", ...(usage && { usage: { input: usage.input_tokens, output: usage.output_tokens } }) };
+        yield { type: "complete", ...(usage && [usage.input_tokens, usage.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0)
+          ? { usage: { input: usage.input_tokens, output: usage.output_tokens } } : {}) };
         return;
       }
       if (["response.failed", "response.incomplete", "error"].includes(event.type)) {
-        yield { type: "error", message: event.type, code: event.response?.error?.code ?? "incomplete" };
+        const code = event.response?.error?.code ?? event.code;
+        if (code === "rate_limit_exceeded") {
+          yield { type: "error", message: "ChatGPT rate limit during inference. Try again later.", code: "rate_limit" };
+        } else {
+          yield { type: "error", message: event.type, code: isContextOverflow(code) ? "context_length_exceeded" : "incomplete" };
+        }
         return;
       }
     }
     yield { type: "error", message: "truncated OpenAI stream", code: "truncated" };
   }
 
-  private async activeSession() {
+  /** Local credential status only; no refresh, discovery, or account identifier. */
+  async sessionStatus(): Promise<ChatGPTSessionStatus> {
+    try {
+      const current = await this.session();
+      if (!current) return "signed-out";
+      if (!current.scopes.includes(SHARING_SCOPE)) return "plan-incompatible";
+      return current.expiresAt <= Date.now() ? "expired" : "connected";
+    } catch (error) {
+      return error instanceof ChatGPTDiscoveryError && error.code === "chatgpt_account_changed"
+        ? "account-changed" : "credential-unavailable";
+    }
+  }
+
+  /** Bind the current account before asking for outbound consent (no network). */
+  async prepareInference(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const current = await this.session();
-    if (!current?.scopes.includes(SHARING_SCOPE)) return undefined;
+    signal?.throwIfAborted();
+    if (!current) throw sessionError("signed-out");
+    if (!current.scopes.includes(SHARING_SCOPE)) throw sessionError("plan-incompatible");
+    this.bindAccount(current);
+  }
+
+  private bindAccount(current: Credentials) {
+    const account = accountKey(current);
+    if (this.boundAccount !== undefined && this.boundAccount !== account) throw sessionError("account-changed");
+    return this.boundAccount ??= account;
+  }
+
+  private async activeSession(signal?: AbortSignal, allowRefresh = true) {
+    signal?.throwIfAborted();
+    const current = await this.session();
+    signal?.throwIfAborted();
+    if (!current) return undefined;
+    if (!current.scopes.includes(SHARING_SCOPE)) throw sessionError("plan-incompatible");
+    this.bindAccount(current);
     if (current.expiresAt <= Date.now()) {
-      if (!await this.refresh()) return undefined;
-      return this.credentials;
+      if (!allowRefresh || !await this.refresh(signal)) throw sessionError("expired");
+      const renewed = await this.session();
+      signal?.throwIfAborted();
+      if (!renewed || renewed.expiresAt <= Date.now()) throw sessionError("expired");
+      if (!renewed.scopes.includes(SHARING_SCOPE)) throw sessionError("plan-incompatible");
+      return renewed;
     }
     return current;
   }
 
-  refresh(): Promise<boolean> {
-    return this.renewing ??= this.renew().finally(() => { this.renewing = undefined; });
+  async refresh(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const pending = this.renewing ??= this.renew(signal).finally(() => { this.renewing = undefined; });
+    if (!signal) return pending;
+    return new Promise<boolean>((resolve, reject) => {
+      const cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      void pending.then((refreshed) => {
+        signal.removeEventListener("abort", cancel);
+        if (signal.aborted) cancel();
+        else resolve(refreshed);
+      }, (error) => {
+        signal.removeEventListener("abort", cancel);
+        reject(error);
+      });
+      if (signal.aborted) cancel();
+    });
   }
 
-  private async renew(): Promise<boolean> {
+  private async renew(parent?: AbortSignal): Promise<boolean> {
     const current = await this.session();
     if (!current?.refreshToken || !current.scopes.includes(SHARING_SCOPE)) return false;
-    const response = await this.transport(TOKEN_ENDPOINT, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+    this.bindAccount(current);
+    const signal = AbortSignal.any([...(parent ? [parent] : []), AbortSignal.timeout(10_000)]);
+    signal.throwIfAborted();
+    const response = await fetchProvider(this.transport, TOKEN_ENDPOINT, {
+      method: "POST", redirect: "error", signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "refresh_token", client_id: current.clientId, refresh_token: current.refreshToken, resource: API_ENDPOINT }),
     });
-    if (!response.ok) return false;
-    return this.saveTokens(current.clientId, await response.json(), current);
+    signal.throwIfAborted();
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      if (response.status === 400 || response.status === 401) return false;
+      throw requestError(response.status, "session renewal");
+    }
+    const data: unknown = await response.json().catch(() => undefined);
+    const latest = await this.session();
+    signal.throwIfAborted();
+    if (!latest || accountKey(latest) !== accountKey(current)) throw sessionError("account-changed");
+    if (latest.refreshToken !== current.refreshToken) return latest.expiresAt > Date.now();
+    if (!await this.saveTokens(current.clientId, data, current)) throw sessionError("plan-incompatible");
+    return true;
   }
 
   async logout(): Promise<void> {
+    if (this.loggingIn || this.signingOut) throw new Error("ChatGPT sign-in or sign-out already in progress.");
+    this.signingOut = true;
+    this.pending = undefined;
+    this.generation++;
+    this.clearToolVerification();
+    try { await this.revokeSession(); }
+    finally { this.signingOut = false; }
+    // Keep the account binding: a new record written by another process is
+    // not authorization to send this client's workspace data to that account.
+  }
+
+  private async revokeSession() {
     await this.renewing?.catch(() => false);
     const credentials = await this.store.load();
-    this.credentials = undefined;
-    if (credentials?.hostId !== this.hostId) return;
+    if (credentials?.hostId !== this.hostId ||
+        (this.boundAccount !== undefined && this.boundAccount !== accountKey(credentials))) return;
+    this.bindAccount(credentials);
     if (credentials?.refreshToken) {
       try {
         const signal = AbortSignal.timeout(5000);
@@ -467,12 +675,23 @@ export class OpenAILogin {
       }
     }
     // The fallback file is shared; another profile may have signed in during revocation.
-    if (this.store instanceof FileCredentialStore && (await this.store.load())?.hostId !== this.hostId) return;
+    const latest = await this.store.load();
+    if (!latest || latest.hostId !== this.hostId || accountKey(latest) !== accountKey(credentials) ||
+        latest.refreshToken !== credentials.refreshToken) return;
     await this.store.clear();
   }
 
   private async session() {
-    const credentials = this.store instanceof KeychainStore ? await this.store.load() : this.credentials ??= await this.store.load();
-    return credentials?.hostId === this.hostId ? credentials : undefined;
+    if (this.signingOut || this.loggingIn) return undefined;
+    const generation = this.generation;
+    let credentials: Credentials | undefined;
+    try { credentials = await this.store.load(); }
+    catch { throw sessionError("credential-unavailable"); }
+    if (generation !== this.generation) throw sessionError("account-changed");
+    if (!credentials) return undefined;
+    if (!validCredentials(credentials)) throw sessionError("credential-unavailable");
+    if (credentials.hostId !== this.hostId ||
+        (this.boundAccount !== undefined && this.boundAccount !== accountKey(credentials))) throw sessionError("account-changed");
+    return credentials;
   }
 }

@@ -10,7 +10,7 @@ import { SplashProvider } from "../providers/splash-provider.js";
 import { OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
 import type { StreamProvider } from "../providers/internal-types.js";
-import type { Decision, ExtensionPolicy, RunEvent, SessionStore } from "../sdk/index.js";
+import type { DailyMode, Decision, ExtensionPolicy, RunEvent, SessionStore } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { InMemorySessionStore, InMemoryToolRegistry } from "./composition.js";
 import { SqliteSessionStore } from "./sqlite-session-store.js";
@@ -19,6 +19,7 @@ import type { CommandMode } from "./workspace-command.js";
 import type { Addons } from "./addons.js";
 import { inspectionTool } from "../core/questions.js";
 import type { Inspector } from "../sdk/inspection.js";
+import { isDailyMode, storedDailyBinding, withDailyMode } from "./daily-mode.js";
 
 export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
   | { kind: "local"; commands?: "restricted" | "disabled" }
@@ -40,6 +41,7 @@ export function providerPolicy(provider: StreamProvider, profile: Profile): { de
 }
 
 type Selection = { provider: StreamProvider; budget: ModelBudget; reason?: string; inspector?: Inspector; chatOnly?: true };
+export type HostTurnInput = TurnInput & { mode?: DailyMode; modeLocalOnly?: true };
 
 function sourceOf(history: readonly RunEvent[]) {
   const started = new Set(history.filter(({ type }) => type === "model-round").map(({ turnId }) => turnId));
@@ -92,7 +94,9 @@ export async function createCodingApplication(options: {
     if (sqlite) throw new Error(`Configure the effective context budget for model ${JSON.stringify(model)}`);
     return { contextTokens: 32768, reserveTokens: 2048 }; // Legacy, non-durable callers.
   };
-  const services = (model: string, selection?: Selection, instruction = "") => {
+  const services = (model: string, selection?: Selection, instruction = "", dailyMode: DailyMode = "code") => {
+    if (!isDailyMode(dailyMode)) throw new Error("Invalid daily mode.");
+    const inspectionOnly = dailyMode !== "code";
     const inspect = selection?.inspector && inspectionTool(selection.inspector, instruction);
     const provider = selection?.provider ?? options.provider;
     const { target, decision } = providerPolicy(provider, profile);
@@ -101,13 +105,18 @@ export async function createCodingApplication(options: {
       fingerprint: (path: string, sessionId: string, turnId: string) => workspace.fingerprint(path, (filename) => !profile.grants ||
         validateCapability({ sessionId, turnId, capabilityType: "read", pathPattern: filename }, profile.grants) === "allow"),
       store, provider, providerTarget: target, providerDecision: decision,
+      prepareInference: decision === "pending" && provider instanceof OpenAILogin
+        ? (signal: AbortSignal) => provider.prepareInference(signal) : undefined,
       modelBudget: selection?.budget ?? modelBudget(model),
       route: selection?.reason,
       inspector: selection?.inspector,
       chatOnly: selection?.chatOnly,
-       tools: () => selection?.chatOnly ? [] : [...registry.getTools().map(({ name }) => byName.get(name)!), ...(options.addons?.tools() ?? []),
-        ...(inspect ? [inspect] : [])],
+       tools: () => selection?.chatOnly ? [] : [...registry.getTools().filter(({ capabilityType }) =>
+         !inspectionOnly || capabilityType === "read" || capabilityType === "search").map(({ name }) => byName.get(name)!),
+         ...(options.addons?.tools(dailyMode) ?? []),
+         ...(inspect ? [inspect] : [])],
       decide(request: Parameters<typeof validateCapability>[0]): Decision {
+        if (inspectionOnly && (request.capabilityType === "run" || request.capabilityType === "write")) return "deny";
         if (request.capabilityType === "run" && mode === "disabled") return "deny";
         // Add-on effects are checked separately at the broker with the actual path and grant.
         if (request.capabilityType && profile.grants && validateCapability(request, profile.grants) !== "allow") return "deny";
@@ -128,23 +137,44 @@ export async function createCodingApplication(options: {
     output: (ref: string) => requireStore().readOutput(sessionId, ref),
     reconcilePatch: workspace.reconcilePatch.bind(workspace),
   });
-  const begin = (input: TurnInput, handoff: boolean | "auto", selection?: Selection, parent?: string) => exclusive(async () => {
-    const configured = services(input.model, selection, input.instruction);
+  const startTurn = (input: HostTurnInput, dailyMode: DailyMode, configured: ReturnType<typeof services> &
+    { durable?: NonNullable<Parameters<typeof runCodingTurn>[1]["durable"]> }) => {
+    if (input.mode === undefined && !configured.durable?.continuedFrom) return runCodingTurn(input, configured);
+    // Keep the journal binding at the host boundary; only this host can select it.
+    const scopedStore: SessionStore = {
+      appendEvents: (sessionId, turnId, events) => store.appendEvents(sessionId, turnId,
+        events.map(event => withDailyMode(event, dailyMode, input.modeLocalOnly))),
+      readSession: store.readSession.bind(store),
+      listResumable: store.listResumable.bind(store),
+    };
+    return runCodingTurn({ ...input, onEvent: event => input.onEvent?.(withDailyMode(event, dailyMode, input.modeLocalOnly)) },
+      { ...configured, store: scopedStore });
+  };
+  const begin = (input: HostTurnInput, handoff: boolean | "auto", selection?: Selection, parent?: string) => exclusive(async () => {
+    if (input.mode !== undefined && !isDailyMode(input.mode)) throw new Error("Invalid daily mode.");
+    if (input.modeLocalOnly !== undefined && (input.modeLocalOnly !== true || input.mode !== "ask")) throw new Error("Invalid local-only mode.");
     if (!sqlite) {
       if (handoff) requireStore();
-      return runCodingTurn(input, configured);
+      const configured = services(input.model, selection, input.instruction, input.mode);
+      if (input.modeLocalOnly && configured.providerDecision !== "allow") throw new Error("This turn requires a local backend.");
+      return startTurn(input, input.mode ?? "code", configured);
     }
     return sqlite.withWriter(input.sessionId, handoff !== true && !parent, async () => {
       const history = await sqlite.readHistory(input.sessionId);
       const latest = history.at(-1);
       if (latest && latest.type !== "complete") throw new Error("Resume the active turn before starting another");
       if (parent && continuationParent(history) !== parent) throw new Error("The partial turn changed before continuation.");
+      const binding = parent ? storedDailyBinding(history, parent) : { mode: input.mode ?? "code", modeLocalOnly: input.modeLocalOnly };
+      const dailyMode = binding.mode;
+      if (parent && input.mode !== undefined && input.mode !== dailyMode) throw new Error("Continuation must use the original mode.");
+      const configured = services(input.model, selection, input.instruction, dailyMode);
+      if (binding.modeLocalOnly && configured.providerDecision !== "allow") throw new Error("This turn requires a local backend.");
       const previous = sourceOf(history);
       const changing = previous && (previous.provider !== configured.provider.id || previous.model !== input.model ||
         (previous.destination !== undefined && previous.destination !== configured.providerTarget.destination));
       if (changing && !handoff) throw new Error("Use handoff to transfer context to a different provider or model");
       if (handoff === true && !previous) throw new Error("No source model conversation to hand off");
-      return runCodingTurn(input, { ...configured, durable: { ...durable(input.sessionId),
+      return startTurn({ ...input, modeLocalOnly: binding.modeLocalOnly }, dailyMode, { ...configured, durable: { ...durable(input.sessionId),
         continuedFrom: parent,
         previousWork: continuationEvidence(history, parent),
         handoffFrom: (handoff === true || changing) && previous ? { provider: previous.provider, model: previous.model } : undefined,
@@ -153,16 +183,16 @@ export async function createCodingApplication(options: {
   });
   return {
     store,
-    runTurn: (input: TurnInput) => begin(input, false),
-    handoff: (input: TurnInput) => begin(input, true),
-    runRoutedTurn: (input: TurnInput, selection: Selection) => begin(input, "auto", selection),
-    continueTurn: (input: TurnInput, selection: Selection, parent: string) => begin(input, "auto", selection, parent),
+    runTurn: (input: HostTurnInput) => begin(input, false),
+    handoff: (input: HostTurnInput) => begin(input, true),
+    runRoutedTurn: (input: HostTurnInput, selection: Selection) => begin(input, "auto", selection),
+    continueTurn: (input: HostTurnInput, selection: Selection, parent: string) => begin(input, "auto", selection, parent),
     routingHistory: async (id: string) => {
       const events = await requireStore().readHistory(id);
       return { events, previous: sourceOf(events), active: !!events.length && events.at(-1)?.type !== "complete" };
     },
-    contextRemaining(input: Pick<TurnInput, "sessionId" | "instruction" | "model">, history: readonly RunEvent[], selection: Selection) {
-      const s = services(input.model, selection, input.instruction);
+    contextRemaining(input: Pick<HostTurnInput, "sessionId" | "instruction" | "model" | "mode">, history: readonly RunEvent[], selection: Selection) {
+      const s = services(input.model, selection, input.instruction, input.mode);
       const previous = sourceOf(history);
       const changing = previous && (previous.provider !== s.provider.id || previous.model !== input.model ||
         (previous.destination !== undefined && previous.destination !== s.providerTarget.destination));
@@ -196,15 +226,18 @@ export async function createCodingApplication(options: {
         if (!start || !("instruction" in start) || start.workspace !== workspace.root || start.profile !== profile.kind) {
           throw new Error("Invalid stored turn binding");
         }
-        const configured = services(start.model, selection, start.instruction);
+        const { mode: dailyMode, modeLocalOnly } = storedDailyBinding(events, turnId);
+        const configured = services(start.model, selection, start.instruction, dailyMode);
+        if (modeLocalOnly && configured.providerDecision !== "allow") throw new Error("This turn requires a local backend.");
         if (start.provider !== configured.provider.id || (start.destination !== undefined &&
           start.destination !== configured.providerTarget.destination)) {
           throw new Error("Resume using the original provider destination and model");
         }
         return runCodingTurn({ ...input, instruction: start.instruction, model: start.model, budget: start.budget }, {
           ...configured,
-          durable: { ...durable(input.sessionId), previousWork: continuationEvidence(history, start.continuedFrom),
-            resume: { turnId, events, recoverCommand: input.recoverCommand } },
+           durable: { ...durable(input.sessionId), previousWork: continuationEvidence(history, start.continuedFrom),
+             ...(dailyMode !== "code" && { reconcilePatch: () => ({ ok: false, code: "mode_denied" }) }),
+             resume: { turnId, events, recoverCommand: dailyMode === "code" ? input.recoverCommand : () => "skip" as const } },
         });
       });
     }),

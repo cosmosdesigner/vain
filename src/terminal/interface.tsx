@@ -2,7 +2,8 @@ import { Box, Static, Text, useApp, useInput, usePaste, useStdout, useWindowSize
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { basename } from "node:path";
 import { answerLines, filePreviewLines, wrapProse, type AnswerLine } from "./answer.js";
-import { edit, emptyDraft, printable, wrap, type Draft } from "./editor.js";
+import { edit, emptyDraft, maxDraft, printable, PromptHistory, wrap, type Draft } from "./editor.js";
+import { redactDisclosure } from "../core/questions.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
 import type { Conversation, Sheet } from "./conversation.js";
 import { diagnosticLines, rowTitle, workLabel, workLines, type Row } from "./transcript.js";
@@ -24,6 +25,9 @@ const help = `# Conversation
 - Enter — send or queue a message.
 - Ctrl+J / Alt+Enter — add a line. Bracketed paste keeps line breaks.
 - Arrows, Home, End, Delete — edit your draft.
+- Up on the first input line / Down on the last — recall prompts and restore the draft.
+- Tab — complete a unique slash command; use /actions to browse.
+- @path or @"with spaces" — reference a locally validated workspace file.
 - PgUp / PgDn — browse. End — jump to the latest message while browsing.
 - Wheel or drag — scroll when the terminal supports pointer events.
 - /go — restart a paused queue. /drop — remove its oldest message.
@@ -38,6 +42,8 @@ const help = `# Conversation
 - /sessions or Ctrl+R — open a saved conversation.
  - /resume — continue an unfinished turn.
  - /continue — start a new turn from a partial result.
+ - /recover — inspect the reason and choose a recovery action.
+ - /mode — choose Ask, Plan, Code, Review or infer the mode for new submissions.
 
 # Approvals
 - Ctrl+O — show approval details.
@@ -50,6 +56,9 @@ const help = `# Conversation
  - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
  - /tools or Ctrl+D — inspect tool results. /changes — inspect edits.
   - /summary — inspect the latest turn's recorded changes and command results.
+  - /diff — open the latest recorded edit; Enter returns to the changes list.
+  - /verify — open the first failed required check, if recorded.
+  - /scripts [CWD] — discover package scripts without running them.
   - /context — show estimated context and reported usage for the latest recorded request.
  - /show PATH — show a local text file here. /show --from LINE PATH — continue.
 - /addons — manage add-ons.
@@ -65,6 +74,7 @@ const resetView = (previous: SheetView, sheet?: Sheet): SheetView => ({
 type PrintedAnswer = Pick<Row, "id" | "text" | "filePreview">;
 const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
 const safe = (text: string) => printable(text);
+const commands = [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"];
 
 const wordmark = [
   "█     █   ▄███▄   █████  █▄   █",
@@ -131,6 +141,9 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const promptHistory = useRef(new PromptHistory());
+  const draftProfile = c.client?.kind ?? c.requestedProfile ?? "local";
+  useEffect(() => { promptHistory.current = new PromptHistory(); }, [draftProfile]);
   const [position, setPosition] = useState<Position>({});
   const [operationFocus, setOperationFocus] = useState<string>();
   const operationFocusRef = useRef<string | undefined>(undefined);
@@ -192,11 +205,12 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const recentOperations = details || (c.state === "idle" && !c.showFailedOperation) ? []
     : c.transcript.operations(c.operationTurn, 4, c.state === "idle");
   const activity = c.state === "interrupting" ? "Interrupting…" : c.timing ? c.activity : "";
-  const feedbackLines = details ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "",
+  const feedbackLines = details || c.sheet ? [] : [c.paused && c.queued.length ? "Queue paused. Use /go to continue." : "",
     activity ? cut(activity, width) : "", c.feedback]
     .filter(Boolean).flatMap((text) => safe(text).split("\n").flatMap((line) => wrapProse(line, width)))
     .slice(0, Math.min(3, Math.max(1, contentHeight - composer.length - 4)));
-  const operationCapacity = Math.max(0, contentHeight - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
+  const operationCapacity = c.sheet && contentHeight < 12 ? 0 :
+    Math.max(0, contentHeight - composer.length - feedbackLines.length - 5 - Number(Boolean(c.decision)));
   const operations = operationCapacity ? recentOperations.slice(-operationCapacity) : [];
   const operationHeight = operations.length ? operations.length + 1 : 0;
   const summary = c.state === "idle" ? c.transcript.latestTurn() : undefined;
@@ -207,8 +221,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const cardSpace = contentHeight - composer.length - feedbackLines.length - operationHeight - 5;
   const showRecovery = summary && summary.status !== "completed";
   const cardDetails = summary ? [
-    ...(showRecovery ? ["/summary · /details · /models"] : []),
-    ...(summary.files.length ? [`Files: ${summary.files.slice(0, 3).join(", ")}${summary.files.length > 3 ? " …" : ""}`] : []),
+    ...(showRecovery ? ["/recover · /verify · /summary"] : []),
+    ...(summary.files.length ? [`/diff · Files: ${summary.files.slice(0, 3).join(", ")}${summary.files.length > 3 ? " …" : ""}`] : []),
     ...(summary.commands.length ? [`Command: ${summary.commands.at(-1)}${summary.commands.length > 1 ? ` (+${summary.commands.length - 1} more)` : ""}`] : []),
   ].slice(0, Math.max(0, cardSpace - 2)) : [];
   const cardHeight = summary && !c.sheet && !details && cardSpace >= 2 ? 2 + cardDetails.length : 0;
@@ -223,8 +237,11 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     const timer = setInterval(() => tick((value) => value + 1), 250);
     return () => clearInterval(timer);
   }, [ticking]);
-  const bodyHeight = Math.max(1, contentHeight - composer.length -
-    (details ? 4 : 2 + feedbackLines.length + operationHeight + cardHeight) - Number(Boolean(c.decision)));
+  const statusVisible = scrollback || height >= 6;
+  const headerVisible = scrollback || height >= 3;
+  const approvalVisible = Boolean(c.decision) && (scrollback || height >= 2);
+  const bodyHeight = Math.max(0, contentHeight - composer.length - Number(headerVisible) - Number(statusVisible) - Number(approvalVisible) -
+    (details && !c.sheet ? 2 : feedbackLines.length + operationHeight + cardHeight));
   const historyCount = Math.max(1, Math.floor(bodyHeight / 2));
   const rows = c.transcript.rows;
   const partialAnswer = c.before === undefined ? undefined : c.transcript.leadingDeltaId;
@@ -281,7 +298,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     ? sheet.markdown ? answerLines(sheet.detail(), width)
       : wrap(safe(sheet.detail()), width).map(({ before }) => ({ text: before, style: "prose" as const }))
     : [], [sheet, version, width]);
-  const selectHeight = Math.max(1, bodyHeight - 2);
+  const selectHeight = Math.max(1, bodyHeight - (bodyHeight >= 3 ? 2 : Number(bodyHeight === 2)));
   const choiceIndex = Math.max(0, Math.min(view.index, (choices?.length ?? 0) - 1));
   const choiceTop = Math.max(0, choiceIndex - selectHeight + 1);
   const maxDetail = Math.max(0, detail.length - selectHeight);
@@ -311,11 +328,12 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   };
   const command = (text: string) => {
     const [name, arg, ...extra] = text.trim().split(/\s+/);
-     if (extra.length && name !== "/show" && name !== "/steer") throw new Error("Too many slash-command arguments. See /help.");
+     if (extra.length && name !== "/show" && name !== "/steer" && name !== "/scripts") throw new Error("Too many slash-command arguments. See /help.");
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/actions": return openActions();
       case "/context": return c.showDetail("Model context", () => c.transcript.contextReport());
+      case "/mode": return c.modes(arg);
       case "/summary": {
         const latest = c.transcript.latestTurn();
         const paused = c.transcript.pausedWork();
@@ -340,17 +358,21 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
       case "/resume": return c.resume();
+      case "/recover": return c.recovery();
        case "/continue": return c.continuePartial();
        case "/steer": return c.steer(text.trim().slice(name.length));
       case "/tools": return c.tools(false);
       case "/changes": return c.tools(true);
+      case "/diff": return c.latestDiff();
+      case "/verify": return c.verification();
+      case "/scripts": return c.scripts(text.trim().slice(name.length).trim() || ".");
       case "/show": return c.showFile(text.trim().slice(name.length).trim()).then(() => {});
       case "/addons": return c.addons();
       case "/addon": if (arg) return c.addons(arg); throw new Error("Use /addon ID.COMMAND.");
       case "/go": return c.go();
       case "/drop": return c.drop();
       case "/config": return c.showDetail("Configuration", () =>
-        `${c.config?.file ?? "Config did not load"}\nWorkspace: ${c.workspace}\nMode: ${c.client?.kind ?? "loading"}\n${c.notice}\nUse /models to find local or configured models; startup does not contact providers.`);
+        `${c.config?.file ?? "Config did not load"}\nWorkspace: ${c.workspace}\nProfile: ${c.client?.kind ?? "loading"}\nTurn mode: ${c.mode ?? "infer"}\n${c.notice}\nUse /models to find local or configured models; startup does not contact providers.`);
       case "/profile": if (!arg) return c.profiles(); if (arg === "personal" || arg === "work") return c.bind(arg); throw new Error("Use /profile, /profile personal or /profile work.");
       case "/quit": return quit();
       default: throw new Error("Unknown Vain command. See /help.");
@@ -370,13 +392,25 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   };
   // Keep draft edits local to React. Functional updates preserve batched key/paste events.
   const draftRef = useRef(draft);
-  const changeDraft = (action: Parameters<typeof edit>[1], text?: string) => {
-    const next = edit(draftRef.current, action, text);
+  const replaceDraft = (next: Draft) => {
     draftRef.current = next;
     setDraft(next);
   };
-  const clearDraft = () => { draftRef.current = emptyDraft; setDraft(emptyDraft); };
+  const changeDraft = (action: Parameters<typeof edit>[1], text?: string) => {
+    const current = draftRef.current;
+    if (action === "insert" && text && current.text.length + printable(text).length > maxDraft) {
+      c.report(new Error(`Draft limit: ${maxDraft} characters. Input was not inserted.`));
+      return;
+    }
+    if (action === "up" || action === "down") {
+      const next = edit(current, action);
+      return replaceDraft(next === current ? promptHistory.current.move(current, action === "up" ? -1 : 1) : next);
+    }
+    replaceDraft(edit(current, action, text));
+  };
+  const clearDraft = () => { promptHistory.current.reset(); replaceDraft(emptyDraft); };
   const editPrompt = (text: string, backspace = false) => {
+    if (promptInput.current.sheet !== c.sheet) promptInput.current = { sheet: c.sheet, value: "" };
     const old = promptInput.current.value;
     const value = backspace ? Array.from(old).slice(0, -1).join("") : (old + printable(text).replace(/[\r\n]/g, "")).slice(0, 4096);
     promptInput.current.value = value;
@@ -390,8 +424,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   usePaste((text) => {
     if (c.sheet && "choices" in c.sheet) {
       chooseInput((previous) => ({ ...previous, index: 0, filter: (previous.filter + safe(text).replace(/\s+/g, " ")).slice(0, 100) }));
-    } else if (prompt) editPrompt(text);
-    else if (!c.sheet) changeDraft("insert", text);
+    } else if (c.sheet && "prompt" in c.sheet) editPrompt(text);
+    else changeDraft("insert", text);
   });
   const receive = (input: string, key: Key) => {
     if (shutdown.current || key.eventType === "release") return;
@@ -437,7 +471,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         case "o": return c.inspectDecision();
         case "y": if (c.decision) c.decision.yes(); return;
         case "n": if (c.decision) c.decision.no(); return;
-        case "j": if (!choices && !prompt) changeDraft("insert", "\n"); return;
+        case "j": if (!c.sheet || "detail" in c.sheet) changeDraft("insert", "\n"); return;
       }
     }
     if (key.escape) {
@@ -459,21 +493,28 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       else if (input && !key.ctrl && !key.meta) chooseInput((v) => ({ ...v, index: 0, filter: (v.filter + safe(input)).slice(0, 100) }));
       return;
     }
-    if (prompt) {
-      if (key.return) return run(() => prompt(promptInput.current.value));
+    if (c.sheet && "prompt" in c.sheet) {
+      const submit = c.sheet.prompt;
+      if (key.return) return run(() => submit(promptInput.current.sheet === c.sheet ? promptInput.current.value : ""));
       if (key.backspace) return editPrompt("", true);
       if (input && !key.ctrl && !key.meta) editPrompt(input);
       return;
     }
-    if (sheet && "detail" in sheet && sheet.back && key.return) return sheet.back();
-    if (sheet && "detail" in sheet && (key.pageUp || key.pageDown || key.upArrow || key.downArrow)) {
+    if (c.sheet && "detail" in c.sheet && c.sheet.back && key.return) return c.sheet.back();
+    if (c.sheet && "detail" in c.sheet && (key.pageUp || key.pageDown || key.upArrow || key.downArrow)) {
       const by = key.pageUp ? -selectHeight : key.pageDown ? selectHeight : key.upArrow ? -1 : 1;
-      setView((v) => ({ ...v, offset: Math.max(0, Math.min(maxDetail, detailTop + by)) }));
+      chooseInput((v) => ({ ...v, offset: Math.max(0, Math.min(maxDetail, Math.min(v.offset, maxDetail) + by)) }));
       return;
     }
     if (key.pageUp || key.pageDown) return page(key.pageUp ? -1 : 1);
     if (!details && key.end && position.top && !sheet) { setPosition({}); return; }
     if (key.tab && !sheet) {
+      const current = draftRef.current;
+      const matched = /^\/[a-z]*$/.test(current.text) && current.cursor === current.text.length &&
+        commands.filter(item => item.startsWith(current.text));
+      if (matched && matched.length === 1 && matched[0] !== current.text) {
+        return replaceDraft({ text: matched[0], cursor: matched[0].length });
+      }
       if (details) setPosition(position.selected ? { top: position.top } : { top: rows[top]?.id, selected: rows[top]?.id });
       else focusOperation(operationIndex >= 0 ? undefined : operations.at(-1)?.id);
       return;
@@ -504,7 +545,10 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       if (value.startsWith("/") && !value.includes("\n")) {
         clearDraft();
         run(() => command(value));
-      } else if (c.send(value)) clearDraft();
+      } else if (c.send(value)) {
+        if (!redactDisclosure(value)) promptHistory.current.remember(value);
+        clearDraft();
+      }
       return;
     }
     if (key.return || input === "\n") { changeDraft("insert", "\n"); return; }
@@ -517,14 +561,13 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   useInput(receive);
   const now = performance.now();
 
-   const mode = c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto";
+   const mode = [c.activeMode ?? c.mode ?? "infer", c.pin ? `pin:${c.pinLabel ?? c.pin}` : "Auto"].join(" · ");
    const route = [c.model, c.provider].filter(Boolean).join(" ");
    const routeStatus = `${mode}${route ? `  ·  ${route}` : ""}${details && c.remaining !== undefined ? `  ·  ~${c.remaining} context at route` : ""}`;
    const approval = c.decision?.title === "Previous command outcome unknown" ? "Ctrl+Y request retry · Ctrl+N skip"
      : c.decision?.trustRoute ? "Ctrl+Y trust model in this conversation · Ctrl+N deny" : "Ctrl+Y allow once · Ctrl+N deny";
    const hint = divider && !c.decision && /^\/[a-z]*$/.test(draft.text)
-     ? [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"]
-       .filter(cmd => cmd.startsWith(draft.text)).join("  ")
+     ? commands.filter(cmd => cmd.startsWith(draft.text)).join("  ")
      : "";
    const label = hint.length > width - 6 ? `${hint.slice(0, width - 8).trimEnd()} …` :
      hint || (c.decision ? "Approval required" : c.state !== "idle" ? "Enter to queue · /steer to guide" :
@@ -538,22 +581,22 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         <Text>{" "}</Text>
        </Box>}
     </Static>}
-    <Text bold color={theme.accent}><Text color={theme.signal}>●─ </Text>{cut(header, width - 3)}</Text>
-    {(sheet || details || !scrollback) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
+    {headerVisible && <Text bold color={theme.accent}><Text color={theme.signal}>●─ </Text>{cut(header, width - 3)}</Text>}
+    {(scrollback ? sheet || details : bodyHeight > 0) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
       {showWelcome ? <WelcomePanel width={width} height={bodyHeight} /> : sheet ? <>
-         <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>
+         {(scrollback || bodyHeight >= 2) && <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>}
          {choices ? <>
-           <Text color={theme.muted}>{cut(`${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>
+           {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>{cut(`${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>}
            {choices.slice(choiceTop, choiceTop + selectHeight).map(({ label }, i) =>
              <Text key={choiceTop + i} bold={choiceTop + i === choiceIndex}
                color={choiceTop + i === choiceIndex ? theme.signal : undefined}
                inverse={choiceTop + i === choiceIndex}>{cut(`${choiceTop + i === choiceIndex ? glyph.selected : " "} ${label}`, width)}</Text>)}
            {!choices.length && <Text color={theme.muted}>No matches.</Text>}
          </> : prompt ? <>
-           <Text color={theme.muted}>Enter submit  ·  Esc back</Text>
+           {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>Enter submit  ·  Esc back</Text>}
            <Text><Text color={theme.accent}>{glyph.prompt} </Text>{cut(promptInput.current.value.slice(-Math.max(1, width - 3)), width - 2)}</Text>
          </> : <>
-           <Text color={theme.muted}>{cut(`Esc back  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>
+           {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>{cut(`${"back" in sheet && sheet.back ? "Enter back" : "Esc back"}  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>}
           {detail.slice(detailTop, detailTop + selectHeight).map((line, i) => <MarkdownLine key={i} line={line} />)}
        </>}
        </> : details ? (rows.length
@@ -579,15 +622,15 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
             : `${summaryCounts}  ·  /summary`, width)}</Text>
          {cardDetails.map((line) => <Text key={line} color={theme.muted}>{cut(line, width)}</Text>)}
        </>}
-       {details ? <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
+        {details ? height >= 5 && !sheet && <Text color={theme.muted}>{cut(`${position.top ? "↑ history  ·  " : ""}${c.notice}`, width)}</Text>
        : feedbackLines.map((line, i) => <Text key={i} color={theme.muted}>{line || " "}</Text>)}
-     {c.decision && <Text bold color={theme.warning}>{cut(`${glyph.warning} ${approval}  ·  Ctrl+O details  ·  ${c.decision.title}`, width)}</Text>}
+      {approvalVisible && c.decision && <Text bold color={theme.warning}>{cut(`${glyph.warning} ${approval}  ·  Ctrl+O details  ·  ${c.decision.title}`, width)}</Text>}
      {divider && <Text color={theme.muted}>╭─ <Text color={hint ? theme.signal : undefined}>{label}</Text> {"─".repeat(width - label.length - 4)}</Text>}
      {composer.map((line, index) => <Text key={firstComposer + index}><Text bold color={theme.accent}>{index === 0 ? `${glyph.prompt}  ` : "│  "}</Text>
         {line.before}<Text inverse={!choices && !prompt && !position.selected && focusedOperation < 0}>{line.caret}</Text>{line.after}</Text>)}
-      <Text color={c.paused && c.queued.length ? theme.warning : theme.muted}>
+      {statusVisible && <Text color={c.paused && c.queued.length ? theme.warning : theme.muted}>
         {divider && <Text color={c.state === "idle" ? theme.signal : theme.warning}>╰─ </Text>}
         {cut(statusLine(c.state, c.queued.length, c.paused, routeStatus), width - (divider ? 3 : 0))}
-      </Text>
+      </Text>}
   </Box>;
 }

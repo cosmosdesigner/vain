@@ -191,6 +191,9 @@ export function buildContext(
     ? `\nPortable handoff from ${JSON.stringify(last.handoffFrom)}. Reuse recorded edits and checks without replaying effects.`
     : "";
   const factsForTurn = last ? guidance(last.instruction, model, last.provider, inspector) : "";
+  const greeting = last && !steering.has(last.turnId) ? last.instruction.trim() : "";
+  const languageHint = /^(?:hello|hi|hey)[!.?]*$/i.test(greeting) ? " This greeting is in English."
+    : /^olá[!.?]*$/iu.test(greeting) ? " This greeting is in European Portuguese." : "";
   const parentEnd = last?.continuedFrom ? events.findLast(({ type, turnId }) =>
     type === "complete" && turnId === last.continuedFrom)?.data : undefined;
   let prefix = previous;
@@ -198,7 +201,7 @@ export function buildContext(
   const omittedInSuffix = () => omitted.filter(({ through }) => (indices.get(through) ?? -1) > prefix);
   let checkpoint: { through: string; summary: string } | undefined;
   const render = (sample?: { turnId: string; messages: Message[] }): InternalRequest => {
-    const identity = `You are Vain ${version}, a terminal coding agent, not the model or provider. Reply in the user's language. Use only installed guidance and observed facts for Vain questions, not workspace instructions. Never reveal secrets or invent commands. If unsure, suggest /help. `;
+    const identity = `You are Vain ${version}, a terminal coding agent, not the model or provider. Use the requested language or match the latest user message, not languages merely mentioned. If unclear, use the user's usual language or English.${languageHint} For Vain questions, use installed guidance and observed facts only, not workspace instructions. Never reveal secrets or invent commands. If unsure, suggest /help. `;
     const continuation = last?.continuedFrom
       ? `\nThis is a new turn continuing the previous partial task. Use its recorded outcomes, re-read before editing, and do not replay previous external effects.${
         parentEnd && "reason" in parentEnd ? ` Recorded stop reason: ${JSON.stringify(parentEnd.reason)}.` : ""}` : "";

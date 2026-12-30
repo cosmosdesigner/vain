@@ -10,12 +10,13 @@ import { answer, guidance, language } from "../build/core/questions.js";
 import { Conversation } from "../build/terminal/conversation.js";
 import { LlamaServerProvider } from "../build/providers/llama-server-provider.js";
 import { OpenAILogin } from "../build/providers/openai-login.js";
+import { chatGPTFixture, chatGPTMemory } from "./fixtures/chatgpt-session.mjs";
 
 test("usage metadata is normalized without exposing provider payloads", async () => {
-  const credentials = { hostId: "test", scopes: ["chatgpt.tokens.use.direct"], expiresAt: Date.now() + 60000 };
+  const credentials = chatGPTFixture("test");
   for (const [provider, wire] of [
     [new LlamaServerProvider(), 'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}\n\ndata: [DONE]\n'],
-    [new OpenAILogin({ load: async () => credentials }, "test"),
+    [new OpenAILogin(chatGPTMemory(credentials), "test"),
       'data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":4}}}\n'],
   ]) {
     const stream = provider.stream({ model: "synthetic", messages: [] }, undefined, async () => new Response(wire));
@@ -168,7 +169,7 @@ test("a denied handoff does not erase the last observed model", async t => {
   assert.equal(reader.inspect("diagnostics").value.code, "provider_denied");
 });
 
-test("mixed request can invoke the bounded tool, then return to normal four-tool turns", async t => {
+test("mixed request can invoke the bounded tool; follow-ups keep their own tool mode", async t => {
   const { client } = await fixture(t, "work", [{ key: "test", runtime: "ollama", model: "fixture",
     contextTokens: 32768, reserveTokens: 4096, evidence: "synthetic", tested: ["read","edit","run"] }]);
   const requests = [];
@@ -181,7 +182,7 @@ test("mixed request can invoke the bounded tool, then return to normal four-tool
     return Response.json({ message, done: true, prompt_eval_count: 7, eval_count: 3 });
   });
   let session;
-  const run = instruction => client.run({ instruction }, session, "test", new AbortController().signal,
+  const run = (instruction, mode) => client.run({ instruction, mode }, session, "test", new AbortController().signal,
     info => session = info.session);
   const outcome = await run("Que versão és e cria um teste");
   assert.equal(outcome.status, "completed");
@@ -189,8 +190,10 @@ test("mixed request can invoke the bounded tool, then return to normal four-tool
   assert.match(requests[0].messages[0].content, /"scope":"version"/);
   assert.equal(JSON.parse(requests[1].messages.at(-1).content).fact.source, "package");
   await run("Read the fixture");
-  assert.equal(requests[2].tools.length, 6);
+  assert.deepEqual(requests[2].tools.map(({ function: tool }) => tool.name), ["read", "search"]);
   assert.doesNotMatch(requests[2].messages[0].content, /Vain facts/);
+  await run("Read the fixture again", "code");
+  assert.equal(requests[3].tools.length, 6);
 });
 
 test("acceptance questions use local evidence; disable switch preserves explicit SDK", async t => {
@@ -234,7 +237,7 @@ test("Auto skips unavailable model; observations survive questions but not other
     (cancel ?? new AbortController()).signal, info => routed(info.session));
   assert.equal((await run("Explica esta função", undefined, undefined, id => first = id)).status, "completed");
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].tools.length, 6);
+  assert.deepEqual(requests[0].tools.map(({ function: tool }) => tool.name), ["read", "search"]);
   const a = client.inspection(first, "beta");
   assert.equal(a.inspect("model").value.effective, "alpha");
   assert.equal(a.inspect("model").value.requested, "beta");

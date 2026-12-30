@@ -22,6 +22,10 @@ const lineSchema = { type: "integer", minimum: 1, maximum: fileLimit + 1 };
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const fail = (code: string, message: string): never => { throw new ToolError(code, message); };
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
+const packageManagers = new Map([
+  ["npm", ["package-lock.json", "npm-shrinkwrap.json"]], ["pnpm", ["pnpm-lock.yaml"]],
+  ["yarn", ["yarn.lock"]], ["bun", ["bun.lock", "bun.lockb"]],
+]);
 
 export class Workspace {
   readonly root: string;
@@ -126,6 +130,46 @@ export class Workspace {
     }
     return { ok: true, path, hash: file.hash, startLine, endLine: end, totalLines: lines.length,
       truncated: end < Math.min(endLine, lines.length) || end < lines.length, content };
+  }
+
+  fileTarget(path: string) {
+    const filename = this.locate(path);
+    if (!lstatSync(filename).isFile()) fail("not_regular_file", "Expected a regular workspace file.");
+    return filename;
+  }
+
+  scriptTarget(path: string) {
+    const directory = this.locate(path);
+    if (!lstatSync(directory).isDirectory()) fail("invalid_cwd", "Script cwd is not a directory.");
+    const cwd = relative(this.root, directory).split(sep).join("/") || ".";
+    const manifest = cwd === "." ? "package.json" : `${cwd}/package.json`;
+    return { cwd, manifest, filename: this.fileTarget(manifest) };
+  }
+
+  scripts(path: string) {
+    const { cwd, manifest, filename } = this.scriptTarget(path);
+    let data: { scripts?: unknown; packageManager?: unknown };
+    try { data = JSON.parse(this.text(filename).content); }
+    catch (error) {
+      if (error instanceof ToolError) throw error;
+      return fail("script_manifest_invalid", "Could not read a valid package.json.");
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) fail("script_manifest_invalid", "Expected a package.json object.");
+    const declared = typeof data.packageManager === "string" ? /^([a-z]+)@.+$/u.exec(data.packageManager)?.[1] : undefined;
+    // Infer only from metadata in this package directory. Never run a package manager on discovery.
+    const matches = data.packageManager === undefined ? [...packageManagers].filter(([, locks]) =>
+      locks.some(lock => {
+        try { this.fileTarget(cwd === "." ? lock : `${cwd}/${lock}`); return true; }
+        catch (error) { if (error instanceof ToolError) return false; throw error; }
+      })).map(([manager]) => manager) : [];
+    const manager = typeof declared === "string" && packageManagers.has(declared) ? declared :
+      matches.length === 1 ? matches[0] : undefined;
+    const names = Object.entries(data.scripts && typeof data.scripts === "object" && !Array.isArray(data.scripts)
+      ? data.scripts : {}).filter(([name, body]) => /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/u.test(name) && typeof body === "string")
+      .map(([name]) => name).sort();
+    return { ok: true, cwd, manifest, manager, scripts: names.slice(0, 40).map(name => ({
+      name, ...(manager && { command: manager, args: ["run", name], cwd }),
+    })), truncated: names.length > 40 };
   }
 
   fingerprint(path: string, allowed: (filename: string) => boolean): string | undefined {
@@ -324,10 +368,17 @@ export class Workspace {
       },
       {
         parallelInspection: true,
-        definition: { name: "search", description: 'List files with {} or find literal text with {"query":"example"}. Defaults to workspace root.',
-          capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 } }, []) },
-        prepare: (input) => {
-          const { path = ".", query } = input as { path?: string; query?: string };
+         definition: { name: "search", description: 'List files with {}, find literal text with {"query":"example"}, or discover package scripts without executing them with {"scripts":true,"path":"package-directory"}. Defaults to workspace root.',
+           capabilityType: "search", inputSchema: schema({ path: pathSchema, query: { type: "string", minLength: 1, maxLength: 256 },
+             scripts: { type: "boolean" } }, []) },
+         prepare: (input) => {
+           const { path = ".", query, scripts } = input as { path?: string; query?: string; scripts?: boolean };
+           if (scripts) {
+             if (query !== undefined) fail("invalid_arguments", "Use either script discovery or a text query.");
+             const { cwd, manifest, filename } = this.scriptTarget(path);
+             return { request: { capabilityType: "read", pathPattern: filename }, target: { path: manifest, cwd },
+               execute: async () => this.scripts(cwd) };
+           }
           return { request: { capabilityType: "search", pathPattern: this.locate(path) }, target: { path },
              execute: async () => this.search(path, query),
              executeParallel: (signal) => this.inspectInWorker("search", { path, query }, signal) };

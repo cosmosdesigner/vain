@@ -587,6 +587,27 @@ function assertPaired(request) {
   assert.equal(new Set(calls.map(({ toolCallId }) => toolCallId)).size, calls.length);
 }
 
+test("reply language follows the current request, including short greetings", () => {
+  const start = (turnId, instruction) => ({ id: `${turnId}-start`, turnId, type: "start", data: { instruction } });
+  const history = [start("prior", "Hi"), { id: "prior-delta", turnId: "prior", type: "delta", data: { delta: "你好！" } },
+    { id: "prior-end", turnId: "prior", type: "complete", data: { reason: "final_answer" } }];
+  for (const chatOnly of [false, true]) {
+    const system = (instruction, steer) => {
+      const events = [...history, start("current", instruction)];
+      if (steer) events.push({ id: "steer", turnId: "current", type: "steering", data: { message: steer } });
+      const { request } = buildContext("fixture", [], events, { contextTokens: 8192, reserveTokens: 1024 }, undefined, "", chatOnly);
+      assert.ok(request.messages.some(({ role, content }) => role === "assistant" && content === "你好！"));
+      return request.messages[0].content;
+    };
+    assert.match(system("hello"), /This greeting is in English/);
+    assert.match(system(" Olá! "), /This greeting is in European Portuguese/);
+    assert.match(system("Respondeste em chinês ou japonês?"), /not languages merely mentioned/);
+    assert.match(system("Answer in Japanese"), /Use the requested language/);
+    assert.doesNotMatch(system("Answer in Japanese"), /This greeting/);
+    assert.doesNotMatch(system("hello", "Responde em português."), /This greeting/);
+  }
+});
+
 test("small and expanded catalogs retain the newest fitting pair at the exact serialized boundary", async (t) => {
   const paths = await fixture(t);
   const core = new Workspace(paths.workspace).tools("personal").map(({ definition: { name, description, inputSchema } }) =>
@@ -724,7 +745,8 @@ test("compaction near the destination limit preserves task, edit and failed veri
       return new Response('data: {"choices":[{"delta":{"content":"Recorded the actual outcome."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n');
     });
   };
-  const destinationBudget = { contextTokens: 6000, reserveTokens: 700 };
+  // Leave room for the language policy while still requiring compacted handoff context.
+  const destinationBudget = { contextTokens: 6100, reserveTokens: 700 };
   const dest = await open(paths, local, undefined, { fixture: destinationBudget });
   t.after(() => dest.close());
   await assert.rejects(() => dest.runTurn({ sessionId: "session", model: "fixture", instruction }), /Use handoff/);

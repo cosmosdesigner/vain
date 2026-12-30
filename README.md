@@ -137,9 +137,11 @@ a different private state directory.
 ## OpenAI sign-in (optional)
 
 OpenAI is an optional remote backend. In the TUI, bind the workspace to
-`personal` or `work`, then use `/chatgpt` to enable remote inference and enter or
-generate a stable host ID. Changes apply immediately. To sign in, open `/models`
-and select **Ligar conta ChatGPT**.
+`personal`, then use `/chatgpt` to enable remote inference and enter or generate
+a stable host ID. Changes apply immediately. To sign in, open `/models` and
+select **Ligar conta ChatGPT**. Keep `work` local-only for the daily pilot;
+although it supports explicit remote configuration, no cloud test is required
+for either `work` or the unbound `local` profile.
 
 After sign-in, choose a discovered model marked **add for chat (no tools)**.
 Enter a context budget, or press Enter to use 8,192 tokens as a starting budget
@@ -177,8 +179,9 @@ in the active profile in `config.json`. For example:
       "model": "MODEL_ID",
       "contextTokens": 32768,
       "reserveTokens": 4096,
-      "tested": ["read"],
-      "evidence": "Record the source and date of your capability check."
+      "chatOnly": true,
+      "tested": [],
+      "evidence": "User-set context budget; no task capabilities tested."
     }
   ]
 }
@@ -202,13 +205,43 @@ delete the legacy file. Run `vain logout` with the original profile before
 changing its host ID. `doctor` does not unlock Keychain or verify the stored session.
 Outside macOS, the file fallback stores only one login at a time; signing in
 with another host ID replaces that login.
-Expired sessions refresh on demand. Account discovery alone does not establish
-Responses or tool support. `/models` reports if discovery fails or returns no models.
+An expired session may renew on explicit `/models` discovery or an approved
+request. Automatic routing does not renew credentials; if it cannot find the
+remote model, reopen `/models` to see the account state. Discovery is not proof
+of Responses or tool compatibility. An account change blocks outbound inference
+in the existing Vain client, including chat-only requests. Reconnect if needed,
+restart Vain and review consent again. A rate limit is not a request to switch
+models; retry manually later. Usage is available if the provider reports valid
+input/output counts.
 
-The first request to a remote destination still shows the destination and
-outbound context for consent. Cloud inference is disabled by default.
-Credentials are stored separately from `config.json`; do not copy them into
-the repository or share them.
+At the default permission tier, review the destination and the actual outbound
+request before each send: prompts, selected history, system instructions, tool
+definitions and any included tool results. The login and model listing use
+account metadata, not workspace content. Cloud inference is disabled by default.
+Credentials are separate from configuration, journals and diagnostic output; do
+not copy them into the repository or share them. Offline fixtures do not validate
+a live ChatGPT account, plan, browser callback or production Keychain behavior.
+
+### Model evidence and route changes
+
+Treat an installed or listed model as **discovered**. A successful response or
+synthetic function round trip establishes **protocol compatibility** for the
+operation tested, not coding ability. **Task validation** is operator evidence for
+specific capabilities (`read`, `edit`, `run`). Auto filters by those capabilities
+and effective context, then prefers a usable local model (keeping the previous
+eligible local route where possible). A pin never falls back to another model.
+
+When recording a real evaluation in the catalog's `evidence` field or a linked
+sanitized report, record the date, Vain and runtime versions, model ID/digest,
+template, profile, effective context and response reserve, `think` setting (if
+applicable), fixture, results and any failures. Record time to first output and
+generation rate separately when measured. Start with an already installed Ollama
+model; measure llama-server and Splash separately. Do not copy fixture results
+into a production catalog or interpret user-set context as a verified limit.
+
+Transport failures do not move an active turn to another destination or
+replay tools. If failures recur, review `/models` and choose a different route
+explicitly at the next turn boundary. No model is downloaded automatically.
 
 ## Permission tiers
 

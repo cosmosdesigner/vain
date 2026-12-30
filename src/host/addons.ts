@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import * as AjvNamespace from "ajv";
 import type { CodingTool, ToolResult } from "../core/coding-turn.js";
-import type { ExtensionPolicy, PortableContribution } from "../sdk/index.js";
+import type { DailyMode, ExtensionPolicy, PortableContribution } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { AddonLock, scopes, type LockedAddon } from "./addon-lock.js";
 import { addonError, bundledPackages, fields, inspectPackage, object, relativePath, sha256, text } from "./addon-package.js";
@@ -171,9 +171,10 @@ export class Addons {
     return { ...plan, automatic };
   }
 
-  tools(): CodingTool[] {
+  tools(mode: DailyMode = "code"): CodingTool[] {
     return this.lock.list().filter(({ enabled }) => enabled).flatMap(({ package: pkg }) =>
-      pkg.manifest.contributions.tools.map((definition) => ({
+      pkg.manifest.contributions.tools.filter(({ name }) => mode === "code" ||
+        !pkg.manifest.services?.processes?.some(op => op.contribution === name)).map((definition) => ({
         definition,
         prepare: (args) => {
           const item = required(pkg.manifest.id, this.lock.get(pkg.manifest.id));
@@ -184,25 +185,28 @@ export class Addons {
             request: plan?.automatic ? {} : plan?.request ?? {},
             target: { addon: pkg.manifest.id, tool: definition.name, digest: pkg.digest,
               ...(plan && { ...plan.target, metadata, revision: item.revision }) },
-            execute: (signal) => this.invoke(pkg.manifest.id, "tools", definition.name, args, signal, item.revision),
+            execute: (signal) => this.invoke(pkg.manifest.id, "tools", definition.name, args, signal, item.revision, mode),
           };
         },
       })));
   }
 
   async command(id: string, name: string, input: unknown, signal: AbortSignal = new AbortController().signal,
-    confirm?: (target: Record<string, unknown>) => Promise<boolean>) {
+    confirm?: (target: Record<string, unknown>) => Promise<boolean>, mode: DailyMode = "code") {
     const item = required(id, this.lock.get(id));
+    if (mode !== "code" && item.package.manifest.services?.processes?.some(op => op.contribution === name)) {
+      return addonError("mode_denied", "This mode does not allow add-on processes.");
+    }
     const plan = this.processPlan(item, name);
     if (plan && !plan.automatic && !await confirm?.({ addon: id, digest: item.package.digest, ...plan.target,
       metadata: item.package.manifest.services?.processes?.find(op => op.contribution === name)?.metadata })) {
       return addonError("denied", "Explicit process approval required");
     }
-    return this.invoke(id, "commands", name, input, signal, item.revision);
+    return this.invoke(id, "commands", name, input, signal, item.revision, mode);
   }
 
   private async invoke(id: string, kind: "tools" | "commands", name: string,
-    args: unknown, signal: AbortSignal, revision: string): Promise<ToolResult> {
+    args: unknown, signal: AbortSignal, revision: string, mode: DailyMode): Promise<ToolResult> {
     const item = required(id, this.lock.get(id));
     const active = () => {
       signal.throwIfAborted();
@@ -222,6 +226,9 @@ export class Addons {
     if (this.busy) return addonError("addon_busy", "This client already has an active add-on invocation");
     this.busy = true;
     try {
+      if (mode !== "code" && item.package.manifest.services?.processes?.some(op => op.contribution === name)) {
+        return addonError("mode_denied", "This mode does not allow add-on processes.");
+      }
       const plan = this.processPlan(item, name);
       const processResult = plan && await plan.execute(AbortSignal.any([signal, AbortSignal.timeout(5000)]), () => {});
       active();
@@ -234,6 +241,9 @@ export class Addons {
         broker: (request) => {
           const latest = active();
           const { path, op, key } = request;
+          if (mode !== "code" && (op === "set" || op === "process")) {
+            return addonError("mode_denied", "This mode allows only add-on inspection services.");
+          }
           if (op === "process" && fields(request, ["op"]) && processResult) {
             const { ok, stdout, stderr, exitCode, truncated } = processResult;
             return { ok, stdout, stderr, exitCode, truncated };

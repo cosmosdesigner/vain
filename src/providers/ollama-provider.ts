@@ -1,5 +1,5 @@
 import type { InternalRequest, StreamEvent } from "./internal-types.js";
-import { isContextOverflow, providerHttpError } from "../core/provider-retry.js";
+import { fetchProvider, isContextOverflow, providerHttpError } from "../core/provider-retry.js";
 import { chatHistory } from "./chat-history.js";
 import { streamLines } from "./stream-lines.js";
 
@@ -29,7 +29,7 @@ export class OllamaProvider {
   private readonly onLoadMs?: (ms: number) => void;
   
   async discover(fetcher: FetchLike = this.transport) {
-    const response = await fetcher(new URL("/api/tags", this.baseUrl));
+    const response = await fetcher(new URL("/api/tags", this.baseUrl), { redirect: "error" });
     if (!response.ok) throw new Error(`Ollama unavailable (${response.status})`);
     const body = (await response.json()) as { models?: OllamaTag[] };
     return (body.models ?? []).flatMap(({ name, digest, size, remote_model, remote_host }) =>
@@ -46,7 +46,7 @@ export class OllamaProvider {
 
   async *stream(request: InternalRequest, signal?: AbortSignal, fetcher: FetchLike = this.transport,
     onActivity?: () => void): AsyncIterable<StreamEvent> {
-    const response = await fetcher(new URL("/api/chat", this.baseUrl), {
+    const response = await fetchProvider(fetcher, new URL("/api/chat", this.baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal, redirect: "error",

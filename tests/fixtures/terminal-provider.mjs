@@ -53,7 +53,10 @@ if (process.argv[2] === "seed") {
       const last = messages.findLast(({ role }) => role === "user").content;
       const continuationFixture = last === "Edit the partial continuation fixture.";
       if (!continuationFixture || tools?.length) {
-        assert.deepEqual(tools.map(({ function: { name } }) => name), ["read", "search", "patch", "write", "mkdir", "run"]);
+        const inspection = /^(?:Read|Inspect|Summarize|Where is) /u.test(last) ||
+          last === "User guidance for this turn:\nUse the README evidence only.";
+        assert.deepEqual(tools.map(({ function: { name } }) => name), inspection ? ["read", "search"] :
+          ["read", "search", "patch", "write", "mkdir", "run"]);
       }
       const allCalls = messages.flatMap(({ tool_calls }) => tool_calls ?? []);
       assert.equal(allCalls.length, messages.filter(({ role }) => role === "tool").length);
@@ -121,7 +124,7 @@ if (process.argv[2] === "seed") {
         if (round === 2) return call([run("npm", ["test"])]);
         assert.equal(JSON.parse(messages.at(-1).content).exitCode, 0);
         write({ message: { content: "Repair verified by npm test." } });
-      } else if (last.startsWith("Start the tests") || last.startsWith("Rerun the tests")) {
+       } else if (last.startsWith("Run the tests") || last.startsWith("Rerun the tests")) {
         if (round === 0) return call([run("npm", ["test"])]);
         assert.equal(JSON.parse(messages.at(-1).content).exitCode, 0);
         write({ message: { content: "Resumed verification passed." } });
@@ -165,7 +168,11 @@ if (process.argv[2] === "seed") {
         }, 24);
         res.on("close", () => clearInterval(timer));
         return;
-      } else write({ message: { content: "Queued reply verified." } });
+       } else if (last.startsWith("Read streaming draft\n")) {
+         write({ message: { content: "Streaming draft received." } });
+       } else if (last.startsWith("Read approval draft\n")) {
+         write({ message: { content: "Approval draft received." } });
+       } else write({ message: { content: "Queued reply verified." } });
       finish();
     } catch (error) {
       console.error(error);

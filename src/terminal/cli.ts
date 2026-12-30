@@ -25,11 +25,21 @@ async function main() {
     }
     const login = new OpenAILogin(undefined, profile?.openAIHostId);
     if (process.argv[2] === "login") {
-      const granted = await login.login();
-      if (!granted) throw new Error("ChatGPT plan access was not granted; no models are available.");
-      const models = await login.discover();
-      if (!models.length) throw new Error("ChatGPT account connected, but no models are available.");
-      console.log(`Conta ChatGPT ligada. ${models.length} modelo(s) disponível(eis).`);
+      const cancellation = new AbortController();
+      const cancel = () => cancellation.abort(new Error("ChatGPT sign-in cancelled."));
+      process.once("SIGINT", cancel);
+      process.once("SIGTERM", cancel);
+      try {
+        const granted = await login.login(cancellation.signal);
+        if (!granted) throw new Error("ChatGPT plan access was not granted; no models are available.");
+        const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(8000)]);
+        const models = await login.discover(undefined, true, signal);
+        if (!models.length) throw new Error("ChatGPT account connected, but no models are available.");
+        console.log(`Conta ChatGPT ligada. ${models.length} modelo(s) disponível(eis).`);
+      } finally {
+        process.removeListener("SIGINT", cancel);
+        process.removeListener("SIGTERM", cancel);
+      }
     } else {
       await login.logout();
       console.log("Ligação ChatGPT terminada localmente.");

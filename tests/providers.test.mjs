@@ -7,6 +7,7 @@ import { LlamaServerProvider } from "../build/providers/llama-server-provider.js
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
 import { SplashProvider } from "../build/providers/splash-provider.js";
 import { FileCredentialStore, OpenAILogin, pkceChallenge } from "../build/providers/openai-login.js";
+import { chatGPTFixture, chatGPTMemory } from "./fixtures/chatgpt-session.mjs";
 
 function stream(parts) {
   return new ReadableStream({
@@ -138,11 +139,7 @@ test("PKCE and owner-only credential persistence do not expose secrets in diagno
 });
 
 test("OpenAI aggregates function calls before completion and preserves call id", async () => {
-  const login = new OpenAILogin({
-    load: async () => undefined,
-    save: async () => {},
-    clear: async () => {},
-  }, "urn:uuid:test");
+  const login = new OpenAILogin(chatGPTMemory(), "urn:uuid:test");
   await login.saveTokens("client", {
     access_token: "access", refresh_token: "refresh", id_token: "id",
     expires_in: 3600, scope: "chatgpt.tokens.use.direct",
@@ -170,10 +167,10 @@ test("OpenAI aggregates function calls before completion and preserves call id",
   assert.equal(events[0].argumentsRaw, '{"path":"src/account.ts"}');
 });
 
-test("OpenAI stream blocks a changed account before sending even without tool declarations", async (t) => {
-  let account = "account-one";
+test("OpenAI stream blocks a changed account before sending even without tool declarations", async () => {
+  const store = chatGPTMemory(chatGPTFixture("test", "account-one"));
   const sent = [];
-  const login = new OpenAILogin({ load: async () => undefined }, "test", async (_input, init) => {
+  const login = new OpenAILogin(store, "test", async (_input, init) => {
     const body = JSON.parse(init.body);
     sent.push(body);
     const event = body.tools ? { type: "response.output_item.done", item: {
@@ -181,17 +178,14 @@ test("OpenAI stream blocks a changed account before sending even without tool de
     } } : { type: "response.output_text.delta", delta: "vain_probe_ok" };
     return new Response(`data: ${JSON.stringify(event)}\n\ndata: {"type":"response.completed"}\n\n`);
   });
-  t.mock.method(login, "activeSession", async () => ({
-    clientId: account, scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
-  }));
   const signal = new AbortController().signal;
   await login.verifyTools("fixture", signal);
   login.requireToolVerification("fixture", true);
   assert.equal(sent.length, 2);
-  account = "account-two";
+  store.value = chatGPTFixture("test", "account-two");
   await assert.rejects(async () => {
     for await (const _event of login.stream({ model: "fixture", messages: [] }, signal)) { /* no events */ }
-  }, /Validate this model/);
+  }, { code: "chatgpt_account_changed" });
   assert.equal(sent.length, 2);
 });
 

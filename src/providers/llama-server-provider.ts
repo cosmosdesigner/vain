@@ -1,5 +1,5 @@
 import type { InternalRequest, StreamEvent } from "./internal-types.js";
-import { isContextOverflow, providerHttpError } from "../core/provider-retry.js";
+import { fetchProvider, isContextOverflow, providerHttpError } from "../core/provider-retry.js";
 import { chatHistory } from "./chat-history.js";
 import { streamLines } from "./stream-lines.js";
 
@@ -43,7 +43,7 @@ export class LlamaServerProvider {
     if (request.systemPrompt && !messages.some(({ role }) => role === "system")) {
       messages.unshift({ role: "system", content: request.systemPrompt });
     }
-    const response = await fetcher(new URL("/v1/chat/completions", this.baseUrl), {
+    const response = await fetchProvider(fetcher, new URL("/v1/chat/completions", this.baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal, redirect: "error",

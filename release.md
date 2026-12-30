@@ -63,9 +63,30 @@ capabilities are evidence recorded by the operator, not retested by doctor.
 The restricted command probe runs `/usr/bin/true` through the real runner;
 it is not a full sandbox enforcement test. Login status is local presence only:
 `local-record-present-unverified` does not prove a valid token, matching account,
-plan permission or inference access. This release adds no browser login or
-Keychain integration. Exit 1 means incompatible runtime, invalid/unreadable
-state or a conflicting binding; offline providers are reported in JSON.
+plan permission or inference access; `keychain-not-probed` means `doctor` did not
+open Keychain. Exit 1 means incompatible runtime, invalid/unreadable state or a
+conflicting binding; offline providers are reported in JSON.
+
+### Optional ChatGPT validation
+
+Keep the `local` and `work` pilot local-only. If testing ChatGPT in `personal`,
+enable remote inference in `/chatgpt` with a stable host ID, then connect from
+`/models` (or use `vain login --profile personal`). Browser sign-in uses a
+loopback callback. macOS stores the login in Keychain keyed by host ID; older
+file-based logins are not imported. Outside macOS the owner-only file fallback
+holds one login at a time. Never include a login record, token or account
+identifier in release artifacts or diagnostics.
+
+With explicit authorization and only synthetic data, check login, discovery,
+pinned chat, outbound preview and denial, the no-effects `/models` function
+test, renewal, cancellation and logout. Verify that a different account blocks
+the current client, and restart/review the destination and outbound context
+before approving any send. Record expired, plan-incompatible and rate-limited
+results as such; they are not passes. Record usage only when the API reports it.
+A discovered model, a function round trip and a task-validated model are
+different evidence levels. Offline fixtures do not validate live account access,
+Keychain, model competence or real performance. This optional live check is not
+a gate for local use.
 
 ## Upgrade, back up, restore and roll back
 

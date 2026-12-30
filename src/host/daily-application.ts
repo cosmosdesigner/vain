@@ -1,4 +1,5 @@
-import { selectRoute, taskCapabilities, type Candidate, type CatalogModel } from "../core/routing.js";
+import { inferDailyMode, modelEvidenceLevel, selectRoute, taskCapabilities, type Candidate, type CatalogModel, type ModelEvidenceLevel } from "../core/routing.js";
+import { providerFailureKind, providerSwitchSuggestion, type ProviderFailureKind } from "../core/provider-retry.js";
 import { continuationObjective, continuationParent } from "../core/continuation.js";
 import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
 import { OllamaProvider } from "../providers/ollama-provider.js";
@@ -6,12 +7,16 @@ import { LlamaServerProvider } from "../providers/llama-server-provider.js";
 import { SplashProvider } from "../providers/splash-provider.js";
 import { ChatGPTDiscoveryError, OpenAILogin } from "../providers/openai-login.js";
 import { ScriptedProvider } from "../providers/scripted-provider.js";
-import { createCodingApplication, providerPolicy, type Profile } from "./coding-application.js";
+import { createCodingApplication, providerPolicy, type HostTurnInput, type Profile } from "./coding-application.js";
 import { openDailyConfig, type ChatGPTSettings, type ProfileKind } from "./daily-config.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
 import { accessSync, constants } from "node:fs";
 import { createHash } from "node:crypto";
+import type { DailyMode } from "../sdk/index.js";
+import { validateCapability } from "../sdk/policy.js";
+import { isDailyMode, storedDailyBinding } from "./daily-mode.js";
+import { workspaceReferences } from "./workspace-references.js";
 
 export type Metrics = {
   startupRequests: number; discoveryRequests: number; routingInferenceCalls: number; turnInferenceCalls: number;
@@ -21,9 +26,15 @@ export const metrics: Metrics = { startupRequests: 0, discoveryRequests: 0, rout
   headersMs: [], firstOutputMs: [], ollamaLoadMs: [] };
 type Provider = OllamaProvider | LlamaServerProvider | SplashProvider | OpenAILogin;
 type Entry = Candidate & { provider: Provider };
-type ModelOption = { model: CatalogModel; displayName?: string; reason?: string; select?: () => void; configureChat?: (contextTokens: number) => Promise<void>;
+type ModelOption = { model: CatalogModel; evidenceLevel: ModelEvidenceLevel; displayName?: string; reason?: string;
+  select?: () => void; configureChat?: (contextTokens: number) => Promise<void>;
   setFunctionTools?: (enable: boolean, signal: AbortSignal) => Promise<void> };
+type DailyTurnOutcome = TurnOutcome & { routeSuggestion?: string };
 const localModelContext = 8192;
+function routeIdentity({ backend, destination, model }: Entry) {
+  return JSON.stringify([backend, destination, model.key, model.model, model.digest,
+    model.contextTokens, model.reserveTokens, model.think]);
+}
 
 export async function openDailyApplication(workspace: string, directory: string, initialProfile?: ProfileKind) {
   const state = await openDailyConfig(directory, workspace);
@@ -62,8 +73,14 @@ export async function openDailyApplication(workspace: string, directory: string,
     let configured = state.config.models;
     let localTrial: CatalogModel | undefined;
     const assertBinding = () => kind === "local" ? state.assertUnbound() : undefined;
+    const authorizeRead = (path: string, sessionId = "") => {
+      if (profile.grants && validateCapability({ sessionId, turnId: "", capabilityType: "read", pathPattern: path },
+        profile.grants) !== "allow") throw new ToolError("capability_denied", "This profile does not allow reading the workspace path.");
+    };
     const observations = new Map<string, Observation>();
     const inferences = new Map<string, Observation>();
+    const lastRouteFailure = new Map<string, { route: string; turnId: string; failure: ProviderFailureKind }>();
+    const observedProtocol = new Set<string>();
     const tools: KnowledgeState["tools"] = () => {
       const mode = profile.commands ?? (kind === "work" ? "restricted" : "personal");
       const builtins = new Workspace(workspace).tools(mode).map(({ definition }) => {
@@ -162,27 +179,31 @@ export async function openDailyApplication(workspace: string, directory: string,
     function checkAvailability(signal: AbortSignal) {
       const probes = new Map<string, Promise<Awaited<ReturnType<Provider["discover"]>>>>();
       return async (entry: Entry) => {
-        if (entry.model.functionTools && entry.provider instanceof OpenAILogin) {
-          if (!await entry.provider.hasToolVerification(entry.model.model).catch(() => false)) {
+        signal.throwIfAborted();
+        try {
+          const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
+          if (entry.model.functionTools && entry.provider instanceof OpenAILogin &&
+              !await entry.provider.hasToolVerification(entry.model.model, probeSignal)) {
             return "validate function tools for the connected account in /models";
           }
-        }
-        const key = `${entry.backend}:${entry.destination}`;
-        if (!probes.has(key)) {
-          const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
-          // Use a transport for metadata only. No prompts, inference or redirects.
-          probes.set(key, entry.provider.discover((input, init) => {
-            probeSignal.throwIfAborted();
-            if (init?.method !== undefined && init.method !== "GET") {
-              metrics.routingInferenceCalls++;
-              throw new Error("Routing discovery accepts GET metadata only");
-            }
-            metrics.discoveryRequests++;
-            return fetch(input, { ...init, signal: probeSignal, redirect: "error" });
-          }));
-        }
-        try {
+          const key = `${entry.backend}:${entry.destination}`;
+          if (!probes.has(key)) {
+            // Routing discovery is metadata only; even an expired session must not cause a token POST.
+            const metadata: typeof fetch = (input, init) => {
+              probeSignal.throwIfAborted();
+              if (init?.method !== undefined && init.method !== "GET") {
+                metrics.routingInferenceCalls++;
+                throw new Error("Routing discovery accepts GET metadata only");
+              }
+              metrics.discoveryRequests++;
+              return fetch(input, { ...init, signal: probeSignal, redirect: "error" });
+            };
+            const provider = entry.provider;
+            probes.set(key, provider instanceof OpenAILogin
+              ? provider.discover(metadata, true, probeSignal, false) : provider.discover(metadata));
+          }
           const models = await probes.get(key)!;
+          signal.throwIfAborted();
           const model = models.find(({ id }) => id === entry.model.model);
           if (!model) return entry.model.runtime === "openai" ? "login required or model not eligible" : "model not installed/served";
           if (kind === "local" && entry.model.runtime === "ollama" &&
@@ -192,7 +213,10 @@ export async function openDailyApplication(workspace: string, directory: string,
             return "model digest changed; retest capabilities";
           }
           return undefined;
-        } catch { return "endpoint unavailable"; }
+        } catch (error) {
+          signal.throwIfAborted();
+          return error instanceof ChatGPTDiscoveryError ? error.message : "endpoint unavailable";
+        }
       };
     }
     const selection = (entry: Entry, session?: string, pin?: string, reason?: string) =>
@@ -214,12 +238,14 @@ export async function openDailyApplication(workspace: string, directory: string,
         }
         input.onEvent?.(event);
       } };
-      return { hooks, record(outcome: TurnOutcome) {
+       return { hooks, record(outcome: TurnOutcome): DailyTurnOutcome {
         const codes = ["cancelled", "time_budget", "active_time_budget", "provider_idle_timeout", "stagnant_inspection",
           "provider_denied", "context_budget", "tool_catalog_changed",
           "model_output_budget", "tool_call_budget", "tool_argument_budget", "unresolved_tool_failures",
           "repeated_tool_failure", "model_round_budget", "empty_response", "truncated", "incomplete",
-           "invalid_stream", "provider_error", "ollama_request_rejected", "ollama_http_error", "journal_error", "turn_error"];
+            "invalid_stream", "provider_error", "ollama_request_rejected", "ollama_http_error", "journal_error", "turn_error",
+            "provider_unavailable", "provider_connection_failure", "provider_http_error", "rate_limit", "chatgpt_signed_out",
+            "chatgpt_expired", "chatgpt_account_changed", "chatgpt_plan_incompatible", "chatgpt_credential_unavailable"];
         const observation: Observation = {
           observedAt, durationMs: Math.round(performance.now() - start), status: outcome.status,
           code: outcome.status === "completed" ? undefined : codes.includes(outcome.reason) ? outcome.reason : "unclassified",
@@ -227,9 +253,18 @@ export async function openDailyApplication(workspace: string, directory: string,
           rule, skipped, limit: entry.model.contextTokens, reserve: entry.model.reserveTokens, remaining,
           tools: [...tools], usage: outcome.usage,
         };
-        observations.set(input.sessionId, observation);
-        if (requested) inferences.set(input.sessionId, observation);
-        return outcome;
+         observations.set(input.sessionId, observation);
+         if (requested) inferences.set(input.sessionId, observation);
+         const route = routeIdentity(entry);
+         if (requested && outcome.status === "completed") observedProtocol.add(route);
+         const failure = requested && (outcome.status === "failed" || outcome.status === "blocked")
+           ? providerFailureKind(outcome.reason) : undefined;
+         const previous = lastRouteFailure.get(input.sessionId);
+         if (failure) lastRouteFailure.set(input.sessionId, { route, turnId: outcome.turnId, failure });
+         else lastRouteFailure.delete(input.sessionId);
+         const routeSuggestion = failure && previous?.route === route && previous.turnId !== outcome.turnId
+           ? providerSwitchSuggestion([previous.failure, failure]) : undefined;
+         return routeSuggestion ? { ...outcome, routeSuggestion } : outcome;
       } };
     };
     return {
@@ -249,11 +284,21 @@ export async function openDailyApplication(workspace: string, directory: string,
          if (!path || path.length > 1024 || !Number.isSafeInteger(startLine) || startLine < 1) {
            throw new Error("Use a workspace-relative file path and a positive starting line.");
          }
-         try { return new Workspace(workspace).read(path, startLine); }
+         try {
+           const work = new Workspace(workspace);
+           authorizeRead(work.fileTarget(path));
+           return work.read(path, startLine);
+         }
          catch (error) {
            if (error instanceof ToolError) throw error;
            throw new Error("Could not read the workspace file.");
          }
+        },
+       async scripts(cwd = ".") {
+         await assertBinding();
+         const work = new Workspace(workspace);
+         authorizeRead(work.scriptTarget(cwd).filename);
+         return work.scripts(cwd);
        },
       addons,
       get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
@@ -265,8 +310,8 @@ export async function openDailyApplication(workspace: string, directory: string,
          await assertBinding();
         if (openai) {
            try {
-             updateDiscovery(await openai.discover((input, init) => fetch(input, { ...init,
-               signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), redirect: "error" }), true));
+              const discoverySignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+              updateDiscovery(await openai.discover(transport, true, discoverySignal));
            } catch (error) {
              signal.throwIfAborted();
              updateDiscovery([]);
@@ -280,19 +325,24 @@ export async function openDailyApplication(workspace: string, directory: string,
             const setFunctionTools = kind !== "local" && openai && hostId && (model.chatOnly || model.functionTools)
               ? async (enable: boolean, signal: AbortSignal) => {
                 if (enable) {
-                  await openai.verifyTools(model.model, AbortSignal.any([signal, AbortSignal.timeout(45_000)]));
-                  if (!await openai.hasToolVerification(model.model)) throw new Error("ChatGPT account changed during validation.");
+                   const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+                   await openai.verifyTools(model.model, probeSignal);
+                   if (!await openai.hasToolVerification(model.model, probeSignal)) throw new Error("ChatGPT account changed during validation.");
                 }
                 signal.throwIfAborted();
                 const next = await state.setChatGPTModelMode(kind, hostId, model, enable);
                 configured = state.config.models = next.models;
                 populated = undefined;
               } : undefined;
-            return { model, displayName: model.runtime === "openai" ? displayNames.get(model.model) : undefined,
-              reason: entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured", setFunctionTools };
-         }));
-          if (kind !== "local") return [...known, ...discoveredOpenAI.map((model) => ({
-            model, displayName: displayNames.get(model.model), async configureChat(contextTokens: number) {
+             const reason = entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured";
+             return { model, displayName: model.runtime === "openai" ? displayNames.get(model.model) : undefined,
+               evidenceLevel: model.functionTools && reason ? "discovered"
+                 : modelEvidenceLevel(model, !reason && !!entry && observedProtocol.has(routeIdentity(entry))),
+               reason, setFunctionTools };
+          }));
+           signal.throwIfAborted();
+           if (kind !== "local") return [...known, ...discoveredOpenAI.map((model) => ({
+             model, evidenceLevel: modelEvidenceLevel(model), displayName: displayNames.get(model.model), async configureChat(contextTokens: number) {
               const next = await state.saveChatGPTModel(kind, { ...model, contextTokens, reserveTokens: 1024,
                 chatOnly: true, evidence: "Account discovery; user-set context budget; no tool capabilities tested" });
               configured = next.models;
@@ -317,7 +367,9 @@ export async function openDailyApplication(workspace: string, directory: string,
            }
            const model: CatalogModel = { key, runtime: "ollama", model: item.id, digest: item.digest,
              contextTokens: localModelContext, reserveTokens: 1024, tested: [], evidence: "Installed locally; not evaluated" };
-           options.set(key, { model, select() { localTrial = model; populated = undefined; } });
+            const previousTrial = byKey.get(key);
+            options.set(key, { model, evidenceLevel: modelEvidenceLevel(model, !!previousTrial && observedProtocol.has(routeIdentity(previousTrial))),
+              select() { localTrial = model; populated = undefined; } });
          }
          if (!known.length && !options.size) {
            throw new Error(list ? "No installed local Ollama model found. Install one in Ollama, then reopen /models."
@@ -329,40 +381,68 @@ export async function openDailyApplication(workspace: string, directory: string,
         if (!openai) {
           throw new Error("ChatGPT login requires allowRemoteInference and openAIHostId in the active profile.");
         }
-         openai.clearToolVerification();
+          openai.clearToolVerification();
+          observedProtocol.clear();
+          lastRouteFailure.clear();
          const granted = await openai.login(signal);
         if (!granted) throw new Error("ChatGPT plan access was not granted. Enable plan usage and try again.");
         signal?.throwIfAborted();
-         const models = await openai.discover((input, init) => fetch(input, { ...init,
-           signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(8000)]), redirect: "error" }), true);
+          const discoverySignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(8000)]);
+          const models = await openai.discover(transport, true, discoverySignal);
         signal?.throwIfAborted();
         updateDiscovery(models);
         return models;
       },
-       async logout() { openai?.clearToolVerification(); await openai?.logout(); discoveredOpenAI = []; populated = undefined; },
-       async run(input: Omit<TurnInput, "model" | "sessionId">, id: string | undefined, pin: string | undefined,
+        async logout() {
+          openai?.clearToolVerification();
+          await openai?.logout();
+          observedProtocol.clear();
+          lastRouteFailure.clear();
+          discoveredOpenAI = [];
+          populated = undefined;
+        },
+         async run(input: Omit<HostTurnInput, "model" | "sessionId" | "modeLocalOnly">, id: string | undefined, pin: string | undefined,
          signal: AbortSignal, routed: (info: RouteInfo) => void, continuing = false) {
          await assertBinding();
         const application = await getApp();
          const history = id ? await application.routingHistory(id) : { events: [], active: false, previous: undefined };
          const parent = continuing ? continuationParent(history.events) : undefined;
-        if (history.active) throw new Error("Resume the active turn with /resume before sending a follow-up.");
-        const previous = history.previous;
-        const { byKey, unavailable } = catalog();
-        if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
-         const required = parent ? taskCapabilities(continuationObjective(history.events, parent)) :
-           taskCapabilities(input.instruction, previous ? taskCapabilities(previous.instruction) : []);
-        const availability = checkAvailability(signal);
-        const { item, remaining, reason, rejected } = await selectRoute({ candidates: [...byKey.values()], pin, previous, required,
-          signal, availability,
-          remaining: (item) => application.contextRemaining({
-            ...input, sessionId: id ?? "new", model: item.model.model,
-          }, history.events, selection(item, id, pin)) });
+         if (continuing && !parent) throw new Error("No partial turn to continue.");
+         if (history.active) throw new Error("Resume the active turn with /resume before sending a follow-up.");
+         const { paths, objective } = workspaceReferences(input.instruction);
+         if (paths.length) {
+           const work = new Workspace(workspace);
+           for (const path of paths) authorizeRead(work.fileTarget(path), id);
+         }
+         if (input.mode !== undefined && !isDailyMode(input.mode)) throw new Error("Invalid daily mode.");
+          const originalMode = parent ? storedDailyBinding(history.events, parent) : undefined;
+          const inferred = originalMode?.mode ?? input.mode ?? inferDailyMode(objective);
+         if (parent && input.mode !== undefined && input.mode !== inferred) throw new Error("Continuation must use the original mode.");
+          const mode = inferred === "ambiguous" ? "ask" : inferred;
+          const modeLocalOnly = inferred === "ambiguous" || originalMode?.modeLocalOnly ? true as const : undefined;
+         const previous = history.previous;
+         const { byKey, unavailable } = catalog();
+         if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
+          if (modeLocalOnly && pin && byKey.get(pin)?.remote) {
+           throw new Error("Ambiguous request with a remote pin. Choose an explicit /mode or select a local model.");
+         }
+          const required = mode !== "code" ? ["read" as const] : parent ? taskCapabilities(continuationObjective(history.events, parent)) :
+            taskCapabilities(objective, previous ? taskCapabilities(previous.instruction) : []);
+         const availability = checkAvailability(signal);
+         const { item, remaining, reason: routeReason, rejected } = await selectRoute({
+             candidates: [...byKey.values()].filter(item => !modeLocalOnly || !item.remote).map(item =>
+              observedProtocol.has(routeIdentity(item)) ? { ...item, protocolCompatible: true as const } : item), pin, previous, required,
+           signal, availability,
+           remaining: (item) => application.contextRemaining({
+             ...input, mode, sessionId: id ?? "new", model: item.model.model,
+           }, history.events, selection(item, id, pin)) });
+          const reason = modeLocalOnly ? `Ambiguous request · Ask, local only. ${routeReason}` :
+           `${mode[0].toUpperCase()}${mode.slice(1)} · ${routeReason}`;
          const session = id ?? await application.createSession();
          signal.throwIfAborted();
          await assertBinding();
-        routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining });
-        const turn = measured({ budget: state.config.turnBudget, ...input, model: item.model.model, sessionId: session, signal },
+         routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining, mode });
+          const turn = measured({ budget: state.config.turnBudget, ...input, mode, modeLocalOnly, model: item.model.model, sessionId: session, signal },
           item, reason, remaining, rejected.length);
          const selected = selection(item, session, pin, reason);
          return turn.record(parent ? await application.continueTurn(turn.hooks, selected, parent)
@@ -373,18 +453,20 @@ export async function openDailyApplication(workspace: string, directory: string,
         const application = await getApp();
         const history = await application.routingHistory(input.sessionId);
          const started = history.events.findLast(({ type }) => type === "start");
-         const start = started?.data;
-         if (!history.active || !started || !start || !("provider" in start)) throw new Error("No unfinished turn in this session.");
+          const start = started?.data;
+          if (!history.active || !started?.turnId || !start || !("provider" in start)) throw new Error("No unfinished turn in this session.");
+          const { mode, modeLocalOnly } = storedDailyBinding(history.events, started.turnId);
         const entry = [...catalog().byKey.values()].find((item) => item.backend === start.provider &&
           item.model.model === start.model && (start.destination === undefined || item.destination === start.destination));
-        if (!entry) throw new Error("Restore the original eligible backend and model in config before resuming.");
+         if (!entry) throw new Error("Restore the original eligible backend and model in config before resuming.");
+         if (modeLocalOnly && entry.remote) throw new Error("Restore the original local backend before resuming.");
         const signal = input.signal ?? new AbortController().signal;
          const unavailable = await checkAvailability(signal)(entry);
          signal.throwIfAborted();
          await assertBinding();
         if (unavailable) throw new Error(`Cannot resume ${entry.model.key}: ${unavailable}`);
          routed({ session: input.sessionId, turnId: started.turnId, model: entry.model.key, modelId: entry.model.model,
-          provider: entry.backend, reason: "Resume · original backend (not rerouted)." });
+           provider: entry.backend, reason: "Resume · original backend (not rerouted).", mode });
         const turn = measured(input, entry, "Resume · original backend");
         return turn.record(await application.resumeTurn(turn.hooks, selection(entry, input.sessionId)));
       },
@@ -392,5 +474,5 @@ export async function openDailyApplication(workspace: string, directory: string,
     };
   }
 }
-export type RouteInfo = { session: string; turnId?: string; model: string; modelId: string; provider: string; reason: string; remaining?: number };
+export type RouteInfo = { session: string; turnId?: string; model: string; modelId: string; provider: string; reason: string; remaining?: number; mode?: DailyMode };
 export type DailyClient = NonNullable<Awaited<ReturnType<typeof openDailyApplication>>["client"]>;

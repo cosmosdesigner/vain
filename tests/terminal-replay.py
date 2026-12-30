@@ -231,7 +231,7 @@ def continue_partial(binary, root, port):
         t.ready()
         t.send("Edit the partial continuation fixture.\r")
         t.wait("Turn blocked · model round budget")
-        t.wait("/details · /models")
+        t.wait("/recover")
         t.send("/continue\r")
         t.wait("Linked continuation verified.")
         t.close()
@@ -615,6 +615,28 @@ def answer_view(binary, root, port):
     path.write_text(json.dumps(trusted))
     activity = r"^Round \d+ · [0-9.]+s waiting"
     t = Terminal(binary, workspace, state, log, ("--profile", "personal"), size=(42, 18), details=False)
+
+    def sheet_offset(screen):
+        position = re.search(r"\bscroll (\d+)/\d+\b", screen)
+        return int(position[1]) if position else 0
+
+    def next_detail_page():
+        previous = sheet_offset(t.screen.text())
+        assert previous > 0, t.screen.text()
+        t.send(PGDN)
+        t.wait(lambda screen: sheet_offset(screen) > previous)
+
+    def find_in_detail(*markers, max_pages=8):
+        missing = set(markers)
+        for page in range(max_pages + 1):
+            screen = t.screen.text()
+            missing = {marker for marker in missing if marker not in screen}
+            if not missing:
+                return
+            if page < max_pages:
+                next_detail_page()
+        assert not missing, f"Missing from detail: {sorted(missing)}\n{t.screen.text()}"
+
     try:
         t.ready()
         t.send("draft")
@@ -634,19 +656,9 @@ def answer_view(binary, root, port):
         t.wait("Keys and commands")
         t.wait("• Enter — send or queue a message.")
         assert "# Conversation" not in t.screen.text()
-        t.send(PGDN)
-        t.wait("Models and sessions")
-        def sheet_offset(screen):
-            position = re.search(r"\bscroll (\d+)/\d+\b", screen)
-            return int(position[1]) if position else 0
-        assert sheet_offset(t.screen.text()) > 1
-        for _ in range(5):
-            if "Tools and diagnostics" in t.screen.text():
-                break
-            previous = sheet_offset(t.screen.text())
-            t.send(PGDN)
-            t.wait(lambda screen: sheet_offset(screen) > previous)
-        assert "Tools and diagnostics" in t.screen.text(), t.screen.text()
+        next_detail_page()
+        find_in_detail("Models and sessions")
+        find_in_detail("Tools and diagnostics")
         t.send(ESC)
         t.wait(lambda screen: "Keys and commands" not in screen)
         t.command("Read the presentation fixture")
@@ -716,16 +728,7 @@ def answer_view(binary, root, port):
         t.wait("Turn summary")
         t.wait("blocked · unresolved_tool_failures")
         t.wait("Blocked or interrupted")
-        def summary_shows_denial(screen):
-            return ("Commands:" in screen and "node --version · denied" in screen
-                    and "No command exit recorded" in screen)
-        for _ in range(4):
-            if summary_shows_denial(t.screen.text()):
-                break
-            previous = sheet_offset(t.screen.text())
-            t.send(PGDN)
-            t.wait(lambda screen: sheet_offset(screen) > previous)
-        assert summary_shows_denial(t.screen.text()), t.screen.text()
+        find_in_detail("Commands:", "node --version · denied", "No command exit recorded", max_pages=4)
         t.send(ESC)
         t.wait(lambda screen: "Turn summary" not in screen)
         t.command("Run the slow presentation fixture")

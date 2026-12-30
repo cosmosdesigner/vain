@@ -10,6 +10,7 @@ import { createCodingApplication } from "../build/host/coding-application.js";
 import { openDailyApplication } from "../build/host/daily-application.js";
 import { SqliteSessionStore } from "../build/host/sqlite-session-store.js";
 import { OpenAILogin } from "../build/providers/openai-login.js";
+import { chatGPTFixture, chatGPTMemory } from "./fixtures/chatgpt-session.mjs";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { edit, emptyDraft, printable, wrap } from "../build/terminal/editor.js";
@@ -171,6 +172,29 @@ test("work can sign in and discover OpenAI models using its own host ID", async 
   assert.equal(discover.mock.callCount(), 3);
 });
 
+test("cancelling explicit ChatGPT discovery aborts renewal without fetching the catalogue or sending inference", async (t) => {
+  const { workspace, state } = await dirs();
+  const hostId = "urn:uuid:11111111-1111-4111-8111-111111111111";
+  await writeFile(join(state, "config.json"), JSON.stringify({ models: [], profiles: {
+    personal: { allowRemoteInference: true, openAIHostId: hostId },
+  } }));
+  const { client } = await openDailyApplication(workspace, state, "personal");
+  t.after(async () => { await client.close(); await rm(dirname(state), { recursive: true, force: true }); });
+  t.mock.method(OpenAILogin.prototype, "session", async () => chatGPTFixture(hostId, undefined, { expiresAt: 0 }));
+  const controller = new AbortController();
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    calls.push(String(input));
+    assert.equal(init.method, "POST");
+    assert.equal(init.signal.aborted, false);
+    controller.abort();
+    assert.equal(init.signal.aborted, true);
+    return Response.json({ access_token: "unused-fixture-token" });
+  });
+  await assert.rejects(client.models(controller.signal), { name: "AbortError" });
+  assert.deepEqual(calls, ["https://auth.openai.com/api/accounts/oauth/token"]);
+});
+
 test("TUI ChatGPT settings persist only for the active profile and apply immediately", async (t) => {
   const { workspace, state } = await dirs();
   const file = join(state, "config.json");
@@ -222,9 +246,9 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
     work: { allowRemoteInference: true, openAIHostId: "urn:uuid:11111111-1111-4111-8111-111111111111" },
   } }));
   let connected = false;
-  const credentials = t.mock.method(OpenAILogin.prototype, "activeSession", async () => connected ? ({
-    scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
-  }) : undefined);
+  const credentials = t.mock.method(OpenAILogin.prototype, "session", async function () {
+    return connected ? chatGPTFixture(this.hostId) : undefined;
+  });
   const sent = [];
   let catalogue = new Response(null, { status: 403 });
   const transport = t.mock.method(globalThis, "fetch", async (input, init) => {
@@ -232,7 +256,7 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
     assert.equal(input, "https://api.openai.com/v1/responses");
     sent.push(JSON.parse(init.body));
     return new Response('data: {"type":"response.output_text.delta","delta":"Olá!"}\n\n' +
-      'data: {"type":"response.completed"}\n\n');
+      'data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":4}}}\n\n');
   });
   await conversation.models();
   assert.match(conversation.client.chatGPTDiscovery, /No active ChatGPT session/);
@@ -253,7 +277,7 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
   ] });
   await conversation.models();
   assert.deepEqual(conversation.sheet.choices.filter(({ label }) => label.includes("add for chat")).map(({ label }) => label),
-    ["openai · Example Chat · add for chat (no tools)", "openai · fixture-second · add for chat (no tools)"]);
+    ["openai · Example Chat · discovered · add for chat (no tools)", "openai · fixture-second · discovered · add for chat (no tools)"]);
   await conversation.sheet.choices.find(({ label }) => label.includes("add for chat")).choose();
   await conversation.sheet.prompt("");
   const pin = conversation.pin;
@@ -264,8 +288,11 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
   assert.equal(selection.model.key, pin);
   assert.equal(selection.model.chatOnly, true);
   assert.deepEqual(selection.model.tested, []);
-  await assert.rejects(client.run({ instruction: "Olá" }, undefined, undefined, signal, () => {}), /select this chat-only model explicitly/);
-  const denied = await client.run({ instruction: "Olá", approve: () => "deny" }, undefined, pin, signal, () => {});
+  assert.equal(selection.evidenceLevel, "discovered");
+  await assert.rejects(client.run({ instruction: "Olá", mode: "ask" }, undefined, undefined, signal, () => {}),
+    /select this chat-only model explicitly/);
+  await assert.rejects(client.run({ instruction: "Olá" }, undefined, pin, signal, () => {}), /Ambiguous request with a remote pin/);
+  const denied = await client.run({ instruction: "Olá", mode: "ask", approve: () => "deny" }, undefined, pin, signal, () => {});
   assert.equal(denied.reason, "provider_denied");
   assert.equal(sent.length, 0);
   let session;
@@ -280,9 +307,10 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
     }
     return result;
   };
-  const first = await client.run({ instruction: "Olá", approve }, undefined, pin, signal, (route) => { session = route.session; });
+  const first = await client.run({ instruction: "Olá", mode: "ask", approve }, undefined, pin, signal, (route) => { session = route.session; });
   assert.equal(first.answer, "Olá!");
-  const followup = await client.run({ instruction: "E agora?", approve }, session, pin, signal, () => {});
+  assert.deepEqual(first.usage, { input: 12, output: 4, reportedRounds: 1 });
+  const followup = await client.run({ instruction: "E agora?", mode: "ask", approve }, session, pin, signal, () => {});
   assert.equal(followup.answer, "Olá!");
   assert.equal(prompts, 1);
   assert.equal(sent.length, 2);
@@ -290,6 +318,9 @@ test("ChatGPT discovery, TUI configuration and text streaming without tools", as
   assert.equal(sent[0].tools, undefined);
   assert.match(sent[0].instructions, /chat-only mode/);
   assert.ok(sent[1].input.some(({ role, content }) => role === "assistant" && content === "Olá!"));
+  const [observed] = await client.models(signal);
+  assert.equal(observed.evidenceLevel, "protocol-compatible");
+  assert.deepEqual(observed.model.tested, [], "successful chat must not promote task capability");
   assert.ok(credentials.mock.callCount() > 0);
 });
 
@@ -303,9 +334,7 @@ test("ChatGPT enables the shared native and add-on tools after an account-bound 
     work: { allowRemoteInference: true, openAIHostId: "urn:uuid:11111111-1111-4111-8111-111111111111" },
   } }));
   let account = "fixture-account", invalidProbe = true;
-  t.mock.method(OpenAILogin.prototype, "activeSession", async () => ({
-    clientId: account, scopes: ["chatgpt.tokens.use.direct"], accessToken: "fixture",
-  }));
+  t.mock.method(OpenAILogin.prototype, "session", async function () { return chatGPTFixture(this.hostId, account); });
   const complete = { type: "response.completed" };
   const delta = (text) => ({ type: "response.output_text.delta", delta: text });
   const sse = (...events) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
@@ -403,9 +432,10 @@ test("ChatGPT enables the shared native and add-on tools after an account-bound 
   const [option] = await reopened.client.models(signal);
   assert.equal(option.model.functionTools, true);
   assert.deepEqual(option.model.tested, []);
+  assert.equal(option.evidenceLevel, "discovered", "a configured protocol claim must be rechecked after reopening");
   assert.match(option.reason, /validate function tools/);
   account = "other-fixture-account";
-  await assert.rejects(ui.client.run({ instruction: "Read README" }, undefined, "cloud", signal, () => {}), /validate function tools/);
+  await assert.rejects(ui.client.run({ instruction: "Read README" }, undefined, "cloud", signal, () => {}), /ChatGPT account changed/);
   await ui.models(); await manage();
   const before = outbound.length;
   await ui.sheet.choices.find(({ label }) => label === "Switch back to chat only").choose();
@@ -417,7 +447,8 @@ test("work with remote inference enabled previews handoff context before invokin
   const { workspace, state } = await dirs();
   const local = new ScriptedProvider([[{ type: "delta", content: "local answer" }, { type: "complete" }]]);
   const sent = [];
-  const cloud = new OpenAILogin({ load: async () => ({ hostId: "test", scopes: ["chatgpt.tokens.use.direct"] }) },
+  const store = chatGPTMemory(chatGPTFixture("test"));
+  const cloud = new OpenAILogin(store,
     "test", async (_input, init) => {
       sent.push(JSON.parse(init.body));
       return new Response('data: {"type":"response.output_text.delta","delta":"cloud answer"}\n\n' +
@@ -437,6 +468,14 @@ test("work with remote inference enabled previews handoff context before invokin
     } }, selection);
     assert.equal(deny.reason, "provider_denied");
     assert.equal(sent.length, 0);
+    const changed = await app.runRoutedTurn({ sessionId: await app.createSession(), model: "cloud", instruction: "Review the fixture.",
+      approve: () => {
+        store.value = chatGPTFixture("test", "unexpected-account");
+        return "allow";
+      } }, selection);
+    assert.equal(changed.reason, "chatgpt_account_changed");
+    assert.equal(sent.length, 0, "an account change during consent for the first send must not reach inference");
+    store.value = chatGPTFixture("test");
     const allow = await app.runRoutedTurn({ sessionId, model: "cloud", instruction: "Review it now.",
       approve: () => { assert.equal(sent.length, 0); return "allow"; } }, selection);
     assert.equal(allow.answer, "cloud answer");

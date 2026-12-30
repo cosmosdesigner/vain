@@ -45,6 +45,7 @@ export interface ModelCapability {
   readonly name: string;
   readonly runtime: "ollama" | "llama-server" | "splash" | "openai";
   readonly template: string;
+  /** Adapter/advertised capability; not task evidence or proof for a discovered local model. */
   readonly supportsTools: boolean;
   readonly supportsStreaming: boolean;
 }

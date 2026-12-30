@@ -1,4 +1,4 @@
-import type { RunEvent, TurnDiagnostics, WorkSummary } from "../sdk/index.js";
+import type { DailyMode, RunEvent, TurnDiagnostics, WorkPlan, WorkSummary } from "../sdk/index.js";
 import { checkLabel } from "../core/work-verification.js";
 import { printable } from "./editor.js";
 
@@ -13,6 +13,8 @@ export type Row = {
   filePreview?: FilePreview;
   completion?: Completion;
   pausedWork?: WorkSummary;
+  mode?: DailyMode;
+  plan?: WorkPlan;
   diagnostics?: TurnDiagnostics;
   steering?: boolean;
 };
@@ -95,7 +97,9 @@ export class Transcript {
     if (!data) return;
     this.beginsWithDelta ??= type === "delta";
     if (type !== "delta" && type !== "tool-output") this.delta = undefined;
-    if (type === "start" && "instruction" in data) this.rows.push({ id, kind: "you", text: data.instruction, route: data.route, turnId: event.turnId });
+    if (type === "start" && "instruction" in data) this.rows.push({
+      id, kind: "you", text: data.instruction, route: data.route, turnId: event.turnId, mode: data.mode, plan: data.plan,
+    });
     if (type === "steering" && "message" in data) this.rows.push({ id, kind: "you", steering: true, text: `/steer ${data.message}`, turnId: event.turnId });
     if (type === "delta" && "delta" in data) {
       if (!this.delta) {
@@ -155,6 +159,21 @@ export class Transcript {
       id, kind: "mark", turnId: event.turnId, completion: data, diagnostics: event.diagnostics,
       text: `${data.status} · ${data.reason}${data.work ? ` · ${workLabel(data.work)}` : ""}`,
     });
+  }
+  get lastTurnId() { return this.rows.findLast(row => row.turnId)?.turnId; }
+  changes() {
+    return this.rows.filter(row => (row.tool === "patch" || row.tool === "write") && row.text === "changed").toReversed();
+  }
+  firstFailedCheck(turnId = this.lastTurnId) {
+    if (!turnId) return;
+    const end = this.rows.findLast(row => row.turnId === turnId && (row.completion || row.pausedWork));
+    const required = (end?.completion?.work ?? end?.pausedWork)?.checks.find(check => check.status === "failed");
+    const rows = this.rows.filter(row => row.turnId === turnId && row.phase === "failed");
+    return {
+      required,
+      row: required ? rows.find(row => row.callId === required.callId) :
+        rows.find(row => row.tool === "run" && typeof json(row.result ?? "").exitCode === "number"),
+    };
   }
   contextReport(): string {
     const snapshot = this.context;
@@ -298,12 +317,17 @@ export function rowDetail(row: Row, full?: string) {
   const result = full ?? row.result;
   const value = json(result ?? "");
   const header = rowTitle(row);
-  if (row.kind !== "tool") return header;
+  if (row.kind !== "tool") return [header, ...(row.mode ? [`Mode: ${row.mode}`] : []), ...(row.plan ? [
+    `Objective: ${row.plan.objective}`, ...row.plan.constraints.map(item => `Constraint: ${item}`),
+    ...row.plan.checks.map(check => `Expected check: ${checkLabel(check)} · ${check.paths.join(", ")}`),
+  ] : [])].join("\n");
   const raw = row.argumentsRaw;
   const args = raw ? `\nArguments:\n${raw.slice(0, 4096)}${raw.length > 4096 ? "\n[arguments truncated]" : ""}` : "";
   const diff = value.diff as { before?: string; after?: string; startLine?: number } | undefined;
   if ((row.tool === "patch" || row.tool === "write") && diff && typeof diff.before === "string" && typeof diff.after === "string") {
-    return `${header}\n@@ line ${typeof diff.startLine === "number" ? diff.startLine : "?"} @@\n${diff.before.split("\n").map((x) => `− ${x}`).join("\n")}\n${diff.after.split("\n").map((x) => `+ ${x}`).join("\n")}${args}`;
+    const snippet = (text: string, marker: string) => text ? text.replace(/\r?\n$/u, "").split(/\r?\n/u).map(x => `${marker} ${x}`) : [];
+    return [header, `@@ line ${typeof diff.startLine === "number" ? diff.startLine : "?"} @@`,
+      ...snippet(diff.before, "−"), ...snippet(diff.after, "+")].join("\n") + args;
   }
   if (row.tool === "run" && (typeof value.stdout === "string" || typeof value.stderr === "string")) {
     const string = (field: unknown, fallback = "") => typeof field === "string" ? field : fallback;

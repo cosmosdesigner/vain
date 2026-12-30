@@ -1,19 +1,14 @@
 import type { CheckEvidence, ExpectedCheck, RunEvent, WorkPlan, WorkSummary } from "../sdk/index.js";
-import type { ToolResult } from "./coding-turn.js";
+import { commandKey, confirmedChange, interruptedResult, isFileEdit, isInspection, observedExit,
+  parseToolResult, pathKey, uncertainEffect } from "./tool-effects.js";
 
 type SummaryCheck = WorkSummary["checks"][number];
-const edits = new Set(["patch", "write", "mkdir"]);
-const inspections = new Set(["read", "search", "vain_inspect"]);
-const cancelled = new Set(["cancelled", "command_timeout", "tool_timeout"]);
-const unknown = new Set(["outcome_unknown", "recovery_skip", "patch_outcome_unknown", "patch_conflict",
-  "process_cleanup_failed", "tool_error", "interrupted_tool", ...cancelled]);
-const pathKey = (path: string) => path.split("/").filter((part) => part && part !== ".").join("/");
 export const checkLabel = ({ command, args }: ExpectedCheck) => [command, ...args].join(" ");
 
 /** Recognize explicit, literal user-declared checks; never infer coverage from a command name or model prose. */
 export function workPlan(instruction: string): WorkPlan | undefined {
   const checks: ExpectedCheck[] = [];
-  for (const match of instruction.matchAll(/^\s*(?:Verify|Verificar)\s+([^\n`]+?)\s+(?:with|com)\s+`([^`\n]+)`[.!]?\s*$/gim)) {
+  for (const match of instruction.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:Verify|Verificar|Verifica)[ \t]+([^\n`]+?)[ \t]+(?:with|com)[ \t]+`([^`\n]+)`[.!]?[ \t]*$/gim)) {
     const rawPaths = match[1].trim().split(/\s*,\s*/);
     const paths = [...new Set(rawPaths.map(pathKey))];
     const [command, ...args] = match[2].trim().split(/\s+/);
@@ -30,10 +25,10 @@ export function workPlan(instruction: string): WorkPlan | undefined {
     else checks.push({ paths, command, args });
   }
   // The full request remains the source of truth; these are verbatim constraint excerpts.
-  const constraints = instruction.split(/(?<=[.!?])\s+|\n+/u).map((text) => text.trim())
+  const constraints = instruction.split(/(?<=[.!?])\s+|\n+/u).map((text) => text.trim().replace(/^[-*]\s+/, ""))
     .filter((text) => /^(?:keep|do not|never|only|preserve|avoid|mant[eé]m|manter|n[aã]o|apenas|preserv\w*|evit\w*)\b/i.test(text))
     .slice(0, 8).map((text) => text.slice(0, 256));
-  if (!checks.length && !/^\s*(?:please\s+)?(?:add|change|edit|fix|implement|refactor|write|update|remove|create|run|verify|alter\w*|corrig\w*|implement\w*|cri[ae]\w*|execut\w*)\b/i.test(instruction)) {
+  if (!checks.length && !/^\s*(?:please\s+)?(?:add|change|edit|fix|implement|refactor|write|update|remove|create|run|verify|adicion\w*|alter\w*|corrig\w*|edit\w*|implement\w*|cri[ae]\w*|execut\w*|refator\w*)\b/i.test(instruction)) {
     return undefined;
   }
   return { objective: instruction, constraints, checks };
@@ -51,6 +46,7 @@ export class WorkEvidence {
   private attempts = new Map<ExpectedCheck, { status: SummaryCheck["status"]; callId: string;
     code?: string; evidence?: CheckEvidence }>();
   private uncertain = new Map<string, { tool: string; target: Record<string, unknown> }>();
+  private acknowledgedRetries = new Set<string>();
   private untrackedCommands = false;
   private knownFiles = new Map<string, string>();
 
@@ -79,24 +75,31 @@ export class WorkEvidence {
 
   uncertainTarget(tool: string, target: Record<string, unknown>) {
     return [...this.uncertain.values()].some((prior) => {
-      if (edits.has(tool) && edits.has(prior.tool) && typeof target.path === "string" && typeof prior.target.path === "string") {
+      if (isFileEdit(tool) && isFileEdit(prior.tool) && typeof target.path === "string" && typeof prior.target.path === "string") {
         return pathKey(target.path) === pathKey(prior.target.path);
       }
       if (tool !== prior.tool) return false;
       if (tool === "run") {
-        const key = ({ command, args, cwd = "." }: Record<string, unknown>) => JSON.stringify([command, args, cwd]);
-        return key(target) === key(prior.target);
+        return commandKey(target) === commandKey(prior.target);
       }
       // Unknown add-on effects are opaque, even when the next arguments differ.
-      return !inspections.has(tool);
+      return !isInspection(tool);
     });
+  }
+
+  get hasUnacknowledgedEffects() {
+    return this.intents.size > 0 || [...this.uncertain.keys()].some((key) => !this.acknowledgedRetries.has(key));
   }
 
   record({ type, data, callId, id, turnId }: RunEvent) {
     if (!data || !callId) return;
-    const key = `${turnId}:${callId}`;
+    const key = JSON.stringify([turnId, callId]);
     if (type === "tool-call" && "argumentsRaw" in data) this.calls.set(key, { tool: data.toolName, raw: data.argumentsRaw });
-    if (type === "tool-intent" && "toolName" in data && "target" in data && !inspections.has(data.toolName)) {
+    if (type === "recovery" && "resolution" in data && data.resolution === "retry" && data.retryCallId) {
+      // Requesting a separately approved retry acknowledges the original uncertainty; it does not erase it.
+      this.acknowledgedRetries.add(key);
+    }
+    if (type === "tool-intent" && "toolName" in data && "target" in data && !isInspection(data.toolName)) {
       this.intents.set(key, { tool: data.toolName, target: data.target });
     }
     if (type !== "tool-result" || !("result" in data)) return;
@@ -105,22 +108,22 @@ export class WorkEvidence {
     const call = this.calls.get(key);
     const tool = call?.tool ?? intent?.tool;
     if (!tool) return;
-    const result = argsOf(data.result) as ToolResult;
-    if (intent && (unknown.has(result.code ?? "") || typeof result.signal === "string")) this.uncertain.set(key, intent);
-    if (edits.has(tool) && result.ok && result.changed === true && result.verified === true && typeof result.path === "string") {
+    const result = parseToolResult(data.result);
+    const uncertain = !!intent && uncertainEffect(tool, result);
+    if (intent && uncertain) this.uncertain.set(key, intent);
+    if (result && confirmedChange(tool, result)) {
       const path = pathKey(result.path);
       this.edits.set(path, { id, hash: typeof result.afterHash === "string" ? result.afterHash : undefined });
       this.knownFiles.set(path, result.path);
     }
     const check = call && this.check(tool, call.raw);
     if (check) {
-      const status = result.ok && result.exitCode === 0 && result.signal == null
-        ? data.checkEvidence?.stable ? "passed" : "stale"
-        : cancelled.has(result.code ?? "") ? "cancelled"
-          : result.code === "nonzero_exit" && typeof result.exitCode === "number" && result.exitCode !== 0 && result.signal == null ? "failed"
-            : unknown.has(result.code ?? "") || typeof result.signal === "string" ? "unknown" : "unavailable";
-      this.attempts.set(check, { status, callId, code: result.code, evidence: data.checkEvidence });
-    } else if (intent?.tool === "run" && intent.target.mode !== "restricted" && typeof result.exitCode === "number") {
+      const status = intent && result && observedExit(result)
+        ? !result.ok ? "failed" : data.checkEvidence?.stable ? "passed" : "stale"
+        : interruptedResult(result?.code) ? "cancelled"
+          : uncertain || result?.code === "recovery_skip" || result?.code === "outcome_unknown" ? "unknown" : "unavailable";
+      this.attempts.set(check, { status, callId, code: result?.code, evidence: data.checkEvidence });
+    } else if (intent?.tool === "run" && intent.target.mode !== "restricted" && result && observedExit(result)) {
       this.untrackedCommands = true;
       // A general command may touch arbitrary dependencies. Its exit is not check evidence.
       for (const attempt of this.attempts.values()) if (attempt.status === "passed") attempt.status = "stale";
@@ -164,7 +167,7 @@ export function summarizeWork(facts: ReturnType<WorkEvidence["facts"]>, status: 
           ? "Review the recorded edits and checks, then use /continue for unfinished work."
           : "Review the recorded operations, then run relevant checks or use /continue for unfinished work."
           : reason === "context_budget" ? "Choose a model with a larger effective context in /models."
-            : reason.endsWith("_budget") || ["provider_idle_timeout", "stagnant_inspection"].includes(reason)
+            : reason.endsWith("_budget") || ["provider_idle_timeout", "stagnant_inspection", "cancelled"].includes(reason)
               ? "Review the recorded work, then use /continue for the remaining steps."
           : status !== "completed" ? "Review the last operation in /summary before deciding what to retry."
                 : state === "changed_unverified" ? "Run a relevant check covering the changed files." : undefined;

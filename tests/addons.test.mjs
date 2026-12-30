@@ -76,17 +76,19 @@ test("archive lifecycle via vain and actual outgoing Ollama tool definitions", a
   }] }));
   const { client } = await openDailyApplication(workspace, state, "personal");
   t.after(() => client.close());
-  const turn = async () => {
+  const turn = async mode => {
     const signal = AbortSignal.timeout(6000);
     const index = outgoing.length;
-    const result = await client.run({ instruction: "Read a workspace file." }, undefined, "fixture", signal, () => {});
+    const result = await client.run({ instruction: "Read a workspace file.", mode }, undefined, "fixture", signal, () => {});
     assert.equal(result.status, "completed");
     return outgoing.slice(index);
   };
   const names = ({ tools }) => tools.map(({ function: def }) => def.name);
   assert.deepEqual(checked(cli(["list"])), []);
   const [fresh] = await turn();
-  assert.deepEqual(names(fresh), core);
+  assert.deepEqual(names(fresh), ["read", "search"]);
+  const [codeCatalog] = await turn("code");
+  assert.deepEqual(names(codeCatalog), core);
   assert.equal(client.runnerStarts, 0);
   await assert.rejects(access(join(state, "addons-personal.lock.sqlite")), { code: "ENOENT" });
 
@@ -96,7 +98,7 @@ test("archive lifecycle via vain and actual outgoing Ollama tool definitions", a
   assert.deepEqual(JSON.parse(review.stdout).requested, ["notes"]);
   assert.deepEqual(checked(cli(["list"])), []);
   assert.deepEqual(checked(cli(["install", archive, "--digest", digest, "--grants", "deny"])).grants, []);
-  const [installed] = await turn();
+  const [installed] = await turn("code");
   assert.deepEqual(names(installed), [...core, "line_count"]);
   assert.equal(client.runnerStarts, 0, "listing/discovery/tool advertisement must never start the runner");
   failed(cli(["invoke", id, "count_lines", args]), /No profile grant/);
@@ -108,11 +110,11 @@ test("archive lifecycle via vain and actual outgoing Ollama tool definitions", a
   assert.equal(client.runnerStarts, 1);
   callTool = "read";
   disableInFirstRound = true;
-  const [beforeDisable, afterDisable] = await turn();
+  const [beforeDisable, afterDisable] = await turn("code");
   disableInFirstRound = false;
   callTool = undefined;
   assert.deepEqual(names(beforeDisable), [...core, "line_count"]);
-  assert.deepEqual(afterDisable.tools, fresh.tools, "another process disabled the package during the same turn");
+  assert.deepEqual(afterDisable.tools, codeCatalog.tools, "another process disabled the package during the same turn");
   assert.equal(checked(cli(["info", id])).enabled, false);
   checked(cli(["enable", id]));
   const beforeSend = outgoing.length;
@@ -160,9 +162,9 @@ test("archive lifecycle via vain and actual outgoing Ollama tool definitions", a
   failed(cli(["invoke", id, "count_lines", extra]), /No profile grant/);
   checked(cli(["disable", id]));
   failed(cli(["invoke", id, "count_lines", args]), /disabled or removed/);
-  assert.deepEqual(names((await turn())[0]), core);
+  assert.deepEqual(names((await turn("code"))[0]), core);
   checked(cli(["enable", id]));
-  assert.deepEqual(names((await turn())[0]), [...core, "line_count"]);
+  assert.deepEqual(names((await turn("code"))[0]), [...core, "line_count"]);
   checked(cli(["remove", id]));
   assert.deepEqual(checked(cli(["list"])), []);
   failed(cli(["rollback", id]), /not installed/);

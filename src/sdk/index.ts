@@ -180,6 +180,8 @@ export interface WorkSummary {
   nextStep?: string;
 }
 
+export type DailyMode = "ask" | "plan" | "code" | "review";
+
 export type RunEventData =
   | { delta: string }
   | { toolName: string; argumentsRaw: string; index?: number }
@@ -189,7 +191,7 @@ export type RunEventData =
   | { channel: "stdout" | "stderr"; text: string; outputRef?: { id: string; bytes: number } }
   | { instruction: string; workspace: string; profile: string; provider: string; model: string;
       destination?: string; budget?: Record<string, number>; handoffFrom?: { provider: string; model: string }; route?: string; continuedFrom?: string;
-      plan?: WorkPlan }
+       plan?: WorkPlan; mode?: DailyMode; modeLocalOnly?: true }
   | { round: number }
   | { through: string; summary: string }
   | { target: Record<string, unknown>; resolution: "outcome_unknown" | "skip" | "retry"; retryCallId?: string }

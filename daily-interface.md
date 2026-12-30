@@ -45,15 +45,31 @@ to silently change it.
   turn outcomes. `--details` starts in that view. In technical history, Tab,
   arrows and Enter focus, select and expand rows.
 - Ctrl+P or `/actions` opens the action palette. Type to filter by name,
-  command or shortcut, use arrows to select, Enter to open and Escape to
-  return to your draft. It does not replace a pending approval.
+   command or shortcut, use arrows to select, Enter to open and Escape to
+   return to your draft. It does not replace a pending approval.
+  At the composer, Tab first completes a unique slash command. Up from the
+  first input line recalls earlier prompts; Down from the last line returns
+  towards the draft you were editing. Recall is in memory only.
+- `/mode` opens the mode picker; `/mode ask|plan|code|review|infer` sets it
+  directly for new submissions. Ask, Plan and Review expose inspection only:
+  no workspace writes, generic commands, add-on processes or add-on storage
+  writes. Code keeps the profile's grants, sandbox and approval rules. Infer
+  uses local wording rules; an ambiguous request uses local-only Ask, or
+  requires changing an incompatible remote pin or selecting an explicit mode.
+  The mode is captured with queued prompts; resume and partial continuation
+  keep the original turn's mode. A pre-mode journal resumes as legacy Code.
 - Ctrl+T or `/models` opens the picker. `/pin KEY` or `--model KEY` selects a
   model; `/auto` returns to automatic selection. Pins apply to this invocation.
   Changing the pin during a turn affects only the next turn. `/config` shows
   the config path, profile and last diagnostic.
 - Ctrl+D or `/tools` opens tool results; `/changes` lists edits in the loaded
-  transcript. Scroll detail with arrows or page keys; Escape returns to the
-  same draft and history position. Older history loads on PgUp at its boundary.
+   transcript. Scroll detail with arrows or page keys; Escape returns to the
+   same draft and history position. Older history loads on PgUp at its boundary.
+  `/diff` opens the latest recorded Vain edit, not a Git diff of user changes;
+  Enter goes to the changes list to choose another file or edit. `/verify`
+  opens the first recorded failed required check; a fallback non-zero command
+  exit is labelled as such, not as evidence of test coverage. If more history
+  is needed, these commands load older pages on demand.
 - The turn card shows the recorded outcome, changed files, command exits and
   tool failures. `/summary` opens the full card for the loaded turn. A command
   exit is not a claim that tests ran or passed; partial history is marked.
@@ -77,7 +93,21 @@ to silently change it.
   an explicit shortcut. Code and markup are displayed literally, not executed or
   sent to a model. The preview
   shows its line range and uses the same path and size limits as `read`.
-  This local preview is not saved with the model's session.
+   This local preview is not saved with the model's session.
+- Use `@src/file.ts` or `@"docs/notes with spaces.md"` in a prompt to refer to
+  an existing workspace file. Use whitespace after the reference (or finish
+  the prompt) and keep sentence punctuation outside the token. Vain validates
+  workspace scope, links, ignored paths and profile read permission locally.
+  It does not attach file contents; model tool reads still use normal policy.
+- `/scripts [CWD]` inspects `package.json` in `CWD` (`.` by default). The model
+  can request the same discovery via `search` with `scripts: true`. Discovery
+  does not run or print script bodies. It recognizes npm, pnpm, Yarn and Bun
+  from a supported `packageManager` or one matching lockfile family in that
+  directory; when unclear, it lists names without suggesting an executable.
+  Running a script still uses an approved literal command and the validated
+  working directory. Restricted execution is macOS-only and fails closed.
+  Cancellation signals the command process group and preserves the actual
+  exit status; jobs escaping that group and background workflows are unsupported.
 - Approval displays the operation and its scope. Ctrl+Y allows once at tier 2;
   at tier 1 a remote approval also covers later sends to that model and destination
   in this conversation. Ctrl+N denies; Ctrl+O reopens the details. For an unknown command outcome on resume,
@@ -101,12 +131,21 @@ to silently change it.
 - Ctrl+R or `/sessions` opens saved conversations for this workspace and profile.
   Unfinished sessions appear first; each group is ordered by latest turn. Type
   to filter by state, model, or ID. Use `/resume` to recover an unfinished turn on its
-  original backend. A cancelled turn is finished, not replayed; send a new
-  follow-up to rerun checks. No external effect is replayed merely by browsing.
+   original backend. `/recover` opens the reason, recorded work, diff and failed
+   check. A missing model conclusion is not evidence of success; unknown tool
+   effects must be inspected. A cancelled turn is finished, not replayed; the
+   host only allows `/continue` on eligible partial results. Reopening does not
+   restore or send drafts or queues, and browsing does not replay effects.
 
-Auto uses local task rules (read, edit, verify), preferring a still-eligible local
-model and then catalogue order, intended to reflect benchmark results. It
-requires tested capabilities, context fit and on-demand availability. A model
+Auto uses deterministic Portuguese and English task rules and prefers a
+still-eligible local model, then catalog order. Ambiguous submissions use local
+Ask; choose a mode explicitly to use a remote pin or request effects. The route
+reason shows why the selected model fit and summarizes rejected alternatives;
+the submitted prompt's detail preserves that reason. A pin never falls back.
+Auto requires task-validated capabilities, context fit and on-demand
+availability. `/models` distinguishes discovered, protocol-compatible and
+task-validated evidence. Discovery or a successful chat/function exchange does
+not add task capabilities. A model
 selected from the installed Ollama list in local mode is an explicit trial, not
 an Auto candidate; Vain requests an 8192-token context and rechecks the digest
 before inference. Select it again after restarting to reopen its unfinished
@@ -115,6 +154,13 @@ the optional `digest` field to check the Ollama model identity at discovery.
 Ollama receives the configured `num_ctx`; for llama-server, record the actual
 server context and chat template in your evidence. Vain does not run inference
 to discover capabilities or classify requests.
+
+Transient inference failures do not reroute the active turn or replay tools.
+When the same route has consecutive connection, provider availability, idle
+timeout or incomplete-stream failures in one conversation during this launch,
+Vain suggests reviewing `/models` after the turn. Selection remains explicit;
+this is not a fallback or approval for another destination. Rate limits and
+context overflow are reported separately.
 
 The optional `turnBudget` object applies to new turns:
 
@@ -151,21 +197,33 @@ write outcomes are not cleared by unrelated successful tools.
 
 Remote destinations are blocked by default and always blocked in local mode.
 Setting `allowRemoteInference: true` in `personal` or `work` allows HTTPS candidates.
-By default, each request requires consent to the displayed destination and outbound context.
+Keep `work` local-only in the pilot. By default, each request requires consent to
+the displayed destination and outbound request: instructions, user messages,
+selected history, tool definitions and included results.
 In the TUI, `/permissions 1` remembers an approved remote model and destination for
 the conversation; `/permissions 0` confirms automatic sends, commands and writes
 for this launch. `/permissions 2` restores the default.
 Changing backend happens only at a turn boundary (paired historical calls and
-results are carried together in portable history). OpenAI uses the existing
-adapter and requires an eligible login and its matching `openAIHostId` under
-the active profile. Milestone 6 does not implement login, Keychain migration
-or account management. A successful discovery is not evidence that editing
-works. No provider, repository scan or add-on runtime starts on ordinary launch.
+results are carried together in portable history). For optional ChatGPT access,
+enable the active profile in `/chatgpt`, enter a stable `openAIHostId`, then
+choose **Ligar conta ChatGPT** in `/models`. The login is stored under that host
+ID in macOS Keychain (an owner-only single-login file is the fallback elsewhere).
+Open `/models` to see signed-out, expired, changed-account, plan access or
+rate-limit feedback. Explicit discovery can renew an expired session; automatic
+routing cannot. The adapter checks the account before consent and before
+inference. If it changed, reconnect as needed, restart Vain and review consent
+again. Press Escape in the sign-in or synthetic function-check sheet to cancel.
+Use **Test and enable** only if you intend to send up to two synthetic requests;
+this performs no workspace effects and tests function protocol, not coding
+competence. The chat/function request does not need to be tested to use Vain
+locally. No provider, repository scan or add-on runtime starts on ordinary launch.
 
 `--metrics` prints credential-free counters and provider timings on exit.
 `headersMs` is the HTTP wait to response headers (not raw TCP connect time);
 `firstOutputMs` is time to first *visible* text or complete tool call per
 observed round, and `ollamaLoadMs` is server-reported load time when available.
+Provider-reported input/output usage is shown only when the provider supplies
+valid counts; `/context` separates the estimate from usage for the latest request.
 
 Use `/addons` to inspect installed packages, change profile grants, or install a
 local bundle. See [Installable add-ons](add-ons.md) for the archive format and
@@ -224,11 +282,10 @@ Real llama-server and OpenAI runs are unverified here; their protocol tests
 and a synthetic cloud-consent test passed. To test llama-server, serve a
 tool-tested model and template on numeric loopback, set its `llama-server`
 catalogue entry to the actual endpoint, model ID and context, and repeat the
-DTO fixture prompt in a clean personal workspace. For OpenAI, first provision
-an eligible account in the existing adapter with the matching host ID; add the
-tested model and enable `allowRemoteInference` in the active profile. Use
-only the synthetic fixture and review the outbound context before each allow
-decision. Node 26 packaging is for the planned release environment; rerun the
+DTO fixture prompt in a clean personal workspace. For OpenAI, use a separately
+authorized account and the optional sign-in and synthetic validation described
+above. Review outbound context before each allow decision. No live OpenAI
+validation is implied by the offline fixtures. Node 26 packaging is for the planned release environment; rerun the
 same checks under Node 26 when it is provisioned on this Mac.
 
 Reproduce without installing globally (choose a private test directory outside

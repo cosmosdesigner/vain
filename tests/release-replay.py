@@ -164,7 +164,7 @@ def interrupt(binary, root, port):
     try:
         t.ready()
         started = time.perf_counter()
-        t.command("Start the tests, interrupt once, then resume and finish verification. Stay local-only.")
+        t.command("Run the tests, interrupt once, then resume and finish verification. Stay local-only.")
         approve_npm_test(t)
         wait_active(t, re.compile(r"(?m)^tool  run · running\b").search, 12)
         t.send(CTRL_D)

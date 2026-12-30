@@ -1,8 +1,11 @@
 import type { Approval, RecoveryRequest } from "../core/coding-turn.js";
 import type { DailyClient, Metrics, RouteInfo, openDailyApplication } from "../host/daily-application.js";
 import type { ChatGPTSettings, ProfileKind } from "../host/daily-config.js";
-import { rowDetail, rowTitle, Transcript, workLabel, type Row } from "./transcript.js";
+import { rowDetail, rowTitle, Transcript, workLabel, workLines, type Row } from "./transcript.js";
 import { answer, redactDisclosure } from "../core/questions.js";
+import { checkLabel } from "../core/work-verification.js";
+import { isDailyMode } from "../host/daily-mode.js";
+import type { DailyMode } from "../sdk/index.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
 
@@ -43,6 +46,10 @@ export class Conversation {
       this.stagnantRounds >= 2 ? "No new tool evidence" : ""].filter(Boolean).join(" · ");
   }
   queued: string[] = [];
+  private queuedModes: (DailyMode | undefined)[] = [];
+  mode?: DailyMode;
+  activeMode?: DailyMode;
+  private unfinished = false;
   paused = false;
   pin?: string;
   pinLabel?: string;
@@ -109,6 +116,8 @@ export class Conversation {
       this.tier = 2;
       this.trustedRoute = undefined;
       this.client = next;
+      this.mode = this.activeMode = undefined;
+      this.unfinished = false;
       this.session = this.pin = this.pinLabel = this.model = this.provider = undefined;
       this.remaining = this.before = undefined;
       this.paused = false;
@@ -140,6 +149,7 @@ export class Conversation {
   }
   send(text: string) {
     if (this.exiting || this.binding || !text.trim() || this.queued.length >= 16) return false;
+    this.queuedModes[this.queued.length] = this.mode;
     this.queued.push(text);
     this.changed();
     void this.open().then(() => this.pump());
@@ -148,6 +158,7 @@ export class Conversation {
   private pump() {
     if (!this.client || this.turn || this.previewing || this.paused || this.exiting || !this.queued.length) return;
     const submitted = this.queued.shift()!;
+    const mode = this.queuedModes.shift();
     const secret = redactDisclosure(submitted);
     const text = secret?.work ?? submitted;
     if (secret) {
@@ -174,16 +185,36 @@ export class Conversation {
     }
     this.subjects.delete(key);
     let started = false;
-    this.run((signal, hooks) => this.clientRequired().run({ instruction: text, ...hooks, onEvent: (event) => {
+    this.run((signal, hooks) => this.clientRequired().run({ instruction: text, mode, ...hooks, onEvent: (event) => {
       if (event.type === "start") started = true;
       hooks.onEvent(event);
     } }, this.session, pin, signal, (info) => this.routed(info)), () => {
       // Route/availability failures must not silently discard the submitted instruction.
-      if (!started) this.queued.unshift(text);
+      if (!started) { this.queued.unshift(text); this.queuedModes.unshift(mode); }
     });
   }
   go() { this.paused = false; this.changed(); this.pump(); }
-  drop() { this.queued.shift(); this.changed(); }
+  drop() { this.queued.shift(); this.queuedModes.shift(); this.changed(); }
+  modes(mode?: string) {
+    const set = (value?: DailyMode) => {
+      this.mode = value;
+      this.dismiss();
+      this.message(value ? `Mode: ${value} · applies to new submissions, not queued prompts.` :
+        "Mode: infer · ambiguous prompts use local Ask.");
+    };
+    if (isDailyMode(mode)) return set(mode);
+    if (mode === "infer") return set();
+    if (mode !== undefined) throw new Error("Use /mode ask, plan, code, review or infer.");
+    this.dismiss();
+    this.sheet = { title: `Turn mode · ${this.mode ?? "infer"}`, choices: [
+      { label: "Infer · ambiguous requests use local Ask", choose: () => set() },
+      { label: "Ask · inspect and explain", choose: () => set("ask") },
+      { label: "Plan · inspect without making changes", choose: () => set("plan") },
+      { label: "Code · profile gates still apply", choose: () => set("code") },
+      { label: "Review · inspect and report findings", choose: () => set("review") },
+    ] };
+    this.changed();
+  }
   steer(text: string) {
     text = text.trim();
     if (!text || text.length > 1024) throw new Error("Use /steer MESSAGE (up to 1024 characters).");
@@ -224,12 +255,15 @@ export class Conversation {
     this.model = this.pin === info.model ? this.pinLabel ?? info.model : info.model;
     this.provider = info.provider;
     this.remaining = info.remaining;
+    this.activeMode = info.mode;
     this.state = "working";
     this.activeModel = info.modelId;
     this.notice = info.reason;
     this.changed();
   }
   private onEvent: NonNullable<Parameters<DailyClient["resume"]>[0]["onEvent"]> = (event) => {
+    if (event.type === "start") this.unfinished = true;
+    if (event.type === "complete") this.unfinished = false;
     this.operationTurn = event.turnId;
     if (event.diagnostics) this.stagnantRounds = event.diagnostics.stagnantRounds;
     if (event.type === "model-round" && event.data && "round" in event.data) {
@@ -335,14 +369,21 @@ export class Conversation {
            result.work?.state === "blocked_or_interrupted";
          if (unfinished) this.paused = this.queued.length > 0;
           this.notice = `${result.status} · ${result.reason}${result.work ? ` · ${workLabel(result.work)}` : ""}` +
-          (result.reason.includes("failure") || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
+           (unfinished ? " · /recover" : "") +
+           (result.reason === "repeated_tool_failure" || result.reason === "context_budget" ? " · /models to choose a handoff" : "") +
           (this.paused ? " · /go to release queue" : "");
            this.feedback = result.reason === "empty_response" ? "The model did not return a final answer. See /summary for recorded facts." :
              result.reason === "context_budget" ? "Choose a model with a larger effective context in /models." :
              result.reason === "ollama_request_rejected" ? "Ollama rejected the coding request. Choose a tool-capable model in /models." :
              result.reason === "ollama_http_error" ? "Check Ollama or choose another model in /models. See /details." :
+             result.reason === "rate_limit" ? "The provider rate-limited the request. Try again later." :
+             result.reason === "chatgpt_account_changed" ? "ChatGPT account changed; the request was blocked. Reconnect, restart Vain and review consent again." :
              completedFeedback ?? result.work?.nextStep ?? (
              result.status === "cancelled" ? "Response interrupted." : "Could not finish the response. See /details.");
+          const usage = result.usage;
+          this.feedback = [this.feedback, result.routeSuggestion, usage &&
+            `Provider-reported usage: ${usage.input} in / ${usage.output} out tokens (${usage.reportedRounds} reported rounds).`]
+            .filter(Boolean).join("\n");
           this.feedbackTone = result.status === "cancelled" ? "warning" : unfinished ? "error" : "info";
        } catch (error) {
         this.showFailedOperation = !controller.signal.aborted;
@@ -362,6 +403,7 @@ export class Conversation {
          this.activeRound = 0;
          this.stagnantRounds = 0;
         this.turn = undefined;
+        this.activeMode = undefined;
         this.state = "idle";
          this.activeModel = undefined;
         this.changed();
@@ -461,28 +503,42 @@ export class Conversation {
       const models = await client.models(controller.signal);
       if (controller.signal.aborted) return;
       const connect = { label: "Ligar conta ChatGPT", choose: async () => {
+        if (this.turn || this.binding || this.exiting || this.client !== client) throw new Error("Finish the current operation before reconnecting ChatGPT.");
         this.trustedRoute = undefined;
         if (!client.chatGPTSettings.allowRemoteInference || !client.chatGPTSettings.openAIHostId) return this.chatGPT();
         this.dismiss();
         const controller = this.load = new AbortController();
-         try {
-           const models = await client.login(controller.signal);
-           this.message(models.length ? `Conta ChatGPT ligada. ${models.length} modelo(s) devolvido(s) pela OpenAI.`
-             : "Conta ChatGPT ligada, mas a OpenAI não devolveu modelos.");
-           await this.models();
+        this.sheet = { title: "ChatGPT · waiting for browser sign-in", choices: [
+          { label: "Cancel sign-in", choose: () => this.dismiss() },
+        ] };
+        this.changed();
+        const connecting = client.login(controller.signal);
+        const binding = this.binding = connecting.then(() => undefined, () => undefined);
+        try {
+            const models = await connecting;
+            controller.signal.throwIfAborted();
+            this.message(models.length ? `Conta ChatGPT ligada. ${models.length} modelo(s) devolvido(s) pela OpenAI.`
+              : "Conta ChatGPT ligada, mas a OpenAI não devolveu modelos.");
+            if (this.binding === binding) this.binding = undefined;
+            await this.models();
+          }
+         catch (error) { if (!controller.signal.aborted) this.report(error); }
+         finally {
+           if (this.binding === binding) this.binding = undefined;
+           if (this.load === controller) this.dismiss();
          }
-        catch (error) { this.report(error); }
-        finally { if (this.load === controller) this.load = undefined; }
       } };
       this.sheet = { title: "Models · applies at next turn boundary", choices: [
         automatic, ...(client.kind === "local" ? [] : [connect, { label: "ChatGPT settings · active profile", choose: () => this.chatGPT() }]),
         ...(client.chatGPTDiscovery ? [{ label: `ChatGPT · ${client.chatGPTDiscovery}`, choose: () => this.message(client.chatGPTDiscovery!) }] : []),
-        ...models.map(({ model, displayName, reason, select, configureChat }) => ({
-          label: configureChat ? `openai · ${displayName ?? model.model} · add for chat (no tools)`
-            : select ? `ollama · ${model.model} · installed; tool support unverified`
-             : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${reason ?? (model.chatOnly
-               ? `chat only; ${model.contextTokens} context` : model.functionTools ? "functions verified · select explicitly"
-                 : `tested ${model.tested.join("+")}; ${model.contextTokens} context`)}`,
+         ...models.map(({ model, evidenceLevel, displayName, reason, select, configureChat }) => ({
+           label: configureChat ? `openai · ${displayName ?? model.model} · discovered · add for chat (no tools)`
+             : select ? `ollama · ${model.model} · ${evidenceLevel} · installed; tool support unverified`
+              : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${!reason && evidenceLevel === "task-validated"
+                ? `tested ${model.tested.join("+")} · task-validated; ${model.contextTokens} context`
+                : `${evidenceLevel} · ${reason ?? (model.chatOnly ? `chat only; ${model.contextTokens} context`
+                  : model.functionTools ? "functions verified · select explicitly"
+                    : `${model.contextTokens} configured context; no task validation`)}`}`,
           choose: () => {
             if (this.binding || this.client !== client) return;
             if (configureChat) {
@@ -517,13 +573,16 @@ export class Conversation {
             const change = async (enable: boolean) => {
               this.canSwitch();
               if (this.client !== client || this.exiting) return;
-              this.dismiss();
-              const controller = this.load = new AbortController();
-              const saving = this.binding = setFunctionTools(enable, controller.signal);
+               this.dismiss();
+               const controller = this.load = new AbortController();
+               if (enable) this.sheet = { title: "ChatGPT · checking function protocol", choices: [
+                 { label: "Cancel test", choose: () => this.dismiss() },
+               ] };
+               const saving = this.binding = setFunctionTools(enable, controller.signal);
               this.message(enable ? "Testing ChatGPT functions with synthetic data…" : "Switching back to chat only…");
               try { await saving; }
               finally {
-                if (this.load === controller) this.load = undefined;
+                 if (this.load === controller) this.dismiss();
                 this.binding = undefined;
               }
               this.trustedRoute = undefined;
@@ -616,7 +675,7 @@ export class Conversation {
       this.running = (async () => {
         try {
           const result = await host.command(id, name, args, controller.signal, target =>
-            this.ask(controller.signal, "Approve restricted process", JSON.stringify(target, null, 2), true, false));
+            this.ask(controller.signal, "Approve restricted process", JSON.stringify(target, null, 2), true, false), this.mode);
           if (!controller.signal.aborted) {
             if (result.ok && typeof result.text === "string") this.showDetail(`${id} / ${name}`, () => String(result.text));
             else json(`${id} / ${name}`, result);
@@ -723,6 +782,7 @@ export class Conversation {
     this.remaining = this.before = undefined;
     this.transcript = new Transcript();
     this.operationTurn = undefined;
+    this.unfinished = false;
     this.dismiss();
     this.message("New conversation.");
   }
@@ -735,6 +795,7 @@ export class Conversation {
     this.trustedRoute = undefined;
     this.transcript = new Transcript();
     this.operationTurn = undefined;
+    this.unfinished = resumable;
     this.transcript.prepend(page.events);
     this.before = page.before;
     this.model = this.provider = undefined;
@@ -753,17 +814,78 @@ export class Conversation {
   }
   tools(changes: boolean) {
     this.dismiss();
-    const rows = this.transcript.rows.filter((row) => row.kind === "tool" && (!changes || (row.tool === "patch" || row.tool === "write") && row.text === "changed"));
-    this.sheet = { title: changes ? "Changes · loaded transcript" : "Tools · loaded transcript", choices: rows.toReversed()
-      .map((row) => ({ label: rowTitle(row), choose: () => void this.expand(row).catch((e: unknown) => this.report(e)) })) };
+    const rows = changes ? this.transcript.changes() : this.transcript.rows.filter(row => row.kind === "tool").toReversed();
+    this.sheet = { title: changes ? "Changes · loaded transcript" : "Tools · loaded transcript", choices: rows.map((row) => ({
+        label: rowTitle(row), choose: () => this.expand(row, changes ? () => this.tools(true) : undefined),
+      })) };
     this.changed();
   }
-  async expand(row: Row) {
+  private async backfill(ready: () => boolean) {
+    const transcript = this.transcript;
+    for (let pages = 0; pages < 8 && !ready() && this.before !== undefined && this.transcript === transcript; pages++) await this.older();
+    return this.transcript === transcript;
+  }
+  async latestDiff() {
+    if (!await this.backfill(() => this.transcript.changes().length > 0)) return;
+    const row = this.transcript.changes()[0];
+    if (row) return this.expand(row, () => this.tools(true));
+    this.message(this.before !== undefined ? "No diff in loaded history. Use /diff again to search older pages." : "No recorded diff.");
+  }
+  async verification() {
+    const turnId = this.transcript.lastTurnId;
+    if (!turnId) return this.message("No turn with recorded verification.");
+    const hasStart = () => this.transcript.rows.some(row => row.kind === "you" && !row.steering && row.turnId === turnId);
+    if (!await this.backfill(hasStart)) return;
+    const failure = this.transcript.firstFailedCheck(turnId);
+    if (this.before !== undefined && !hasStart() && !failure?.required) {
+      return this.message("Verification history is incomplete. Use /verify again to search older pages.");
+    }
+    if (failure?.row) return this.expand(failure.row, undefined, failure.required ? "First failed required check" : "First failed command (coverage not established)");
+    const required = failure?.required;
+    if (required) return this.showDetail("First failed required check", () =>
+      `${checkLabel(required.check)} · ${required.code ?? "failed"}\nCommand output is not in the loaded history.`);
+    this.message("No failed verification or non-zero command exit recorded for this turn.");
+  }
+  recovery() {
+    this.dismiss();
+    const latest = this.transcript.latestTurn();
+    const work = latest?.work ?? this.transcript.pausedWork();
+    const status = latest ? `${latest.status} · ${latest.reason}` : this.unfinished ?
+      this.transcript.rows.findLast(row => row.pausedWork)?.text ?? "Unfinished turn" : "No turn to recover";
+    this.sheet = { title: `Recovery · ${status}`, choices: [
+      ...(this.unfinished ? [{ label: "Resume original turn", choose: () => { this.dismiss(); this.resume(); } }] :
+        !work?.unknownEffects && (latest?.status === "blocked" || latest?.status === "cancelled") ? [
+          { label: "Continue partial work · host checks eligibility", choose: () => { this.dismiss(); this.continuePartial(); } },
+        ] : []),
+      { label: "Open latest recorded diff", choose: () => this.latestDiff() },
+      { label: "Open first failed verification", choose: () => this.verification() },
+      ...(work?.unknownEffects ? [{ label: "Inspect tools for unconfirmed effects · nothing is replayed", choose: () => this.tools(false) }] : []),
+      ...(latest?.reason === "empty_response" ? [{
+        label: "No final model answer · inspect recorded work", choose: () =>
+          this.showDetail("No final model answer", () => (work ? workLines(work) : ["No work summary was recorded."]).join("\n")),
+      }] : []),
+      ...(work ? [{ label: "Show recorded work and next step", choose: () => this.showDetail(status, () => workLines(work).join("\n")) }] : []),
+    ] };
+    this.changed();
+  }
+  async scripts(cwd?: string) {
+    await this.open();
+    const result = await this.clientRequired().scripts(cwd);
+    this.showDetail(`Package scripts · ${result.cwd}`, () => [
+      ...(result.manager ? [] : ["Package manager not identified in this directory."]),
+      ...result.scripts.map(script => script.command && script.args ? `${script.command} ${script.args.join(" ")}` : script.name),
+      ...(result.scripts.length ? [] : ["No supported scripts declared."]),
+      ...(result.truncated ? ["Limited to 40 scripts."] : []),
+      "", "Discovery only. Execution still requires Code mode and profile permissions.",
+    ].join("\n"));
+  }
+  async expand(row: Row, back?: () => void, title?: string) {
     const client = this.client;
     const session = this.session;
     const transcript = this.transcript;
-    this.showDetail(row.kind === "tool" ? `${row.tool ?? "Tool"} detail` : "Transcript detail", () => rowDetail(row));
+    this.showDetail(title ?? (row.kind === "tool" ? `${row.tool ?? "Tool"} detail` : "Transcript detail"), () => rowDetail(row));
     const sheet = this.sheet;
+    if (back && sheet && "detail" in sheet) sheet.back = back;
     if (client && session && row.ref) {
       const full = await client.output(session, row.ref);
       if (this.transcript === transcript && this.sheet === sheet && sheet && "detail" in sheet && full !== null) {
