@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,18 @@ const { openDailyConfig } = await load("host/daily-config.js");
 const { Addons } = await load("host/addons.js");
 const { bundle } = await load("sdk/bundle.js");
 const { SqliteSessionStore } = await load("host/sqlite-session-store.js");
+const { windowsRunnerFailure } = await load("host/workspace-command-windows.js");
+
+test("Windows restricted diagnostics only accept exact trusted stages and bounded numeric codes", () => {
+  assert.equal(windowsRunnerFailure("failure:probe-create-process:5\n"),
+    "Windows restricted runner stage: probe-create-process (Win32 5).");
+  assert.equal(windowsRunnerFailure("ready\nfailure:job-drain:0\n"), "Windows restricted runner stage: job-drain.");
+  for (const info of ["", "ready\nexit:5\n", "failure:guest-output:5\n", "failure:token-lpac:4294967296\n",
+    "failure:directory-acl:C:\\private\\path\n", "failure:token-lpac:5\n\n",
+    "failure:token-lpac:5\nother data", "ready\nready\nfailure:token-lpac:5\n"]) {
+    assert.equal(windowsRunnerFailure(info), undefined);
+  }
+});
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "vain-native-")));
@@ -189,6 +201,46 @@ if (process.platform === "linux") {
 }
 
 if (process.platform === "win32") {
+  test("native private state creates checked nested directories and leaves existing paths untouched", async t => {
+    const { root, state } = await fixture(t);
+    const { createWindowsPrivateDirectory, ownerControlled } = await load("host/private-state.js");
+    const { windowsRunner } = await load("host/native-platform.js");
+    const parent = join(state, "nested Ω"), leaf = join(parent, "state");
+    createWindowsPrivateDirectory(leaf);
+    for (const path of [state, parent, leaf]) assert.equal(ownerControlled(path, await lstat(path), 0o077), true);
+    const marker = join(leaf, "keep.txt");
+    await writeFile(marker, "keep");
+    createWindowsPrivateDirectory(leaf);
+    assert.equal(await readFile(marker, "utf8"), "keep");
+    assert.throws(() => createWindowsPrivateDirectory(marker), /requires a private owner-only Windows ACL/);
+    const alias = join(root, "alias");
+    await symlink(leaf, alias, "junction");
+    assert.throws(() => createWindowsPrivateDirectory(join(alias, "new")), /requires a private owner-only Windows ACL/);
+    await assert.rejects(() => lstat(join(leaf, "new")), { code: "ENOENT" });
+
+    const retry = spawnSync(windowsRunner, ["--stage-parent", leaf], {
+      cwd: root, env: { SystemRoot: process.env.SystemRoot }, encoding: "utf8", windowsHide: true, timeout: 5000,
+    });
+    assert.equal(retry.error?.code, undefined);
+    assert.equal(retry.status, 2);
+    assert.equal(windowsRunnerFailure(retry.stdout), "Windows restricted runner stage: directory-create (Win32 183).");
+    assert.equal(retry.stderr, "");
+  });
+
+  test("LPAC setup reports bounded snapshot rejection without running the requested command", async t => {
+    const { repo, workspace } = await fixture(t);
+    const file = join(repo, "oversize-fixture.bin");
+    await writeFile(file, "");
+    await truncate(file, 16 * 1024 * 1024 + 1);
+    const result = await prepareCommand(workspace, "restricted", { command: "node",
+      args: ["-e", "console.log('must-not-run')"] }).execute(AbortSignal.timeout(15000), () => {});
+    assert.equal(result.code, "sandbox_unavailable", result.message);
+    assert.match(result.message ?? "", /Windows restricted runner stage: snapshot-limit\.$/);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  });
+
   test("LPAC executes Node from a read-only snapshot and denies originals, secrets, and host loopback", async t => {
     const { root, repo, workspace } = await fixture(t);
     const outside = join(root, "outside.txt");
@@ -207,6 +259,8 @@ if (process.platform === "win32") {
       import assert from "node:assert/strict";
       import { readdirSync, readFileSync, writeFileSync } from "node:fs";
       import { createConnection } from "node:net";
+      assert.equal(process.env.USERPROFILE, undefined);
+      assert.equal(process.env.LOCALAPPDATA, undefined);
       assert.equal(readFileSync("allowed.txt","utf8"), "allowed");
       for (const name of [".ENV.fixture","hard.txt","junction"]) assert(!readdirSync(".").includes(name));
       const denied = error => ["EACCES", "EPERM"].includes(error.code);
@@ -224,7 +278,7 @@ if (process.platform === "win32") {
     const result = await prepareCommand(workspace, "restricted", { command,
       args: ["check.mjs", outside, join(repo, "allowed.txt"), String(server.address().port)] })
       .execute(AbortSignal.timeout(15000), () => {});
-    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.ok, true, result.message ?? result.code);
     assert.match(result.stdout, /isolated/);
     assert.equal(await readFile(join(repo, "allowed.txt"), "utf8"), "allowed");
   });
@@ -253,7 +307,7 @@ if (process.platform === "win32") {
         console.log("job-limit-enforced");
       });
     `] }).execute(AbortSignal.timeout(25000), () => {});
-    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.ok, true, result.message ?? result.code);
     assert.match(result.stdout, /job-limit-enforced/);
   });
 
@@ -267,7 +321,7 @@ if (process.platform === "win32") {
       }
       console.log("576-MiB-committed", buffers.length);
     `] }).execute(AbortSignal.timeout(25000), () => {});
-    assert.equal(result.code, "nonzero_exit", JSON.stringify(result));
+    assert.equal(result.code, "nonzero_exit", result.message ?? result.code);
     assert.match(result.stdout, /64-MiB-committed/);
     assert.doesNotMatch(result.stdout, /576-MiB-committed/);
   });
@@ -337,7 +391,7 @@ if (["linux", "win32"].includes(process.platform)) {
     const result = await prepareCommand(workspace, "restricted", {
       command: "node", args: ["-e", "console.log('deadline-fixture-ready');setInterval(()=>{},1000)"],
     }).execute(watchdog.signal, () => {});
-    assert.match(result.stdout, /deadline-fixture-ready/, JSON.stringify(result));
+    assert.equal(result.stdout.includes("deadline-fixture-ready"), true, result.message ?? result.code);
     assert.equal(result.code, "command_timeout", JSON.stringify(result));
     assert(performance.now() - started >= 58000 && performance.now() - started < 70000);
   });

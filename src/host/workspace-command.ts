@@ -9,7 +9,7 @@ import { commandPlatform, restrictedCandidate, restrictedExecutionTimeoutMs, win
   type CommandMode } from "./native-platform.js";
 import { macCommandPath, macRestrictedLaunch } from "./workspace-command-macos.js";
 import { linuxRestrictedLaunch } from "./workspace-command-linux.js";
-import { windowsCommandLaunch } from "./workspace-command-windows.js";
+import { windowsCommandLaunch, windowsLaunchFailure, windowsRunnerEnvironment, windowsRunnerFailure } from "./workspace-command-windows.js";
 
 export type { CommandMode } from "./native-platform.js";
 const outputLimit = 8192; // per channel, in bytes
@@ -36,7 +36,8 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
         return failed("command_unavailable", "The Windows Job Object runner is unavailable. No direct process fallback.");
       }
       if (mode === "restricted" && !restrictedCandidate(host)) {
-        return failed("sandbox_unavailable", `${host.guidance} No unrestricted fallback.`);
+        const evidence = host.backend === "appcontainer" ? " Windows restricted runner stage: runner-unavailable." : "";
+        return failed("sandbox_unavailable", `${host.guidance}${evidence} No unrestricted fallback.`);
       }
       if (addon && (mode !== "restricted" || !host.addonProcesses)) {
         return failed("command_unavailable", "Restricted add-on processes are unavailable on this platform");
@@ -49,7 +50,7 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
       const verifiedCwd = workspace.locate(cwd);
       if (verifiedCwd !== directory || !lstatSync(verifiedCwd).isDirectory()) return failed("stale_cwd", "Command working directory changed");
       signal.throwIfAborted();
-      const env: NodeJS.ProcessEnv = host.backend === "appcontainer" ? { SystemRoot: process.env.SystemRoot } : {
+      const env: NodeJS.ProcessEnv = host.backend === "appcontainer" ? windowsRunnerEnvironment(mode) : {
         PATH: (host.backend === "sandbox-exec" ? macCommandPath() :
           [...new Set([dirname(realpathSync(process.execPath)), "/usr/local/bin", "/usr/bin", "/bin"])]).join(delimiter),
         HOME: "/var/empty", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8",
@@ -72,22 +73,27 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
         launch?.cleanup?.();
         if (deadlineExpired()) return failed("command_timeout", timeoutMessage);
         signal.throwIfAborted();
-        if (host.backend === "appcontainer") return failed("sandbox_unavailable", host.guidance);
+        if (host.backend === "appcontainer") return failed("sandbox_unavailable",
+          mode === "restricted" ? `${host.guidance} ${windowsLaunchFailure(error)}` : host.guidance);
         if (host.backend !== "bubblewrap") throw error;
         return failed("sandbox_unavailable", "Could not safely prepare the bounded workspace snapshot. No unrestricted fallback.");
       }
       if (!launch) return failed("command_unavailable", "Expected a system executable");
       const { executable, argv, cwd: launchCwd, cleanup, statusPipe } = launch;
       const windows = statusPipe === "windows";
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(executable, argv, {
+          cwd: launchCwd ?? directory, env, shell: false, detached: !windows, windowsHide: windows,
+          stdio: statusPipe ? [windows ? "pipe" : "ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        cleanup?.();
+        if (windows && mode === "restricted") return failed("sandbox_unavailable",
+          `${host.guidance} Windows restricted runner stage: runner-spawn.`);
+        throw error;
+      }
       return new Promise<ToolResult>((complete) => {
-        const child = (() => {
-          try {
-            return spawn(executable, argv, {
-              cwd: launchCwd ?? directory, env, shell: false, detached: !windows, windowsHide: windows,
-              stdio: statusPipe ? [windows ? "pipe" : "ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
-            });
-          } catch (error) { cleanup?.(); throw error; }
-        })();
         const stdout = child.stdout!, stderr = child.stderr!;
         let sandboxReady = !statusPipe;
         let windowsExit: number | undefined;
@@ -160,10 +166,15 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
           const code = cleanupError ? "process_cleanup_failed" : timedOut ? "command_timeout" : cancelled ? "cancelled"
             : !sandboxReady && mode === "restricted" ? "sandbox_unavailable"
             : spawnError || (!sandboxReady && windows) ? "spawn_error" : exitCode === 0 ? undefined : "nonzero_exit";
+          const windowsEvidence = windows && mode === "restricted" && !cancelled
+            ? windowsRunnerFailure(info) ?? (code === "sandbox_unavailable"
+              ? `Windows restricted runner stage: ${spawnError ? "runner-spawn" : "missing-runner-status"}.` : undefined)
+            : undefined;
+          const message = cleanupError ?? (timedOut ? timeoutMessage : code === "sandbox_unavailable" ? host.guidance : spawnError);
           complete({ ok: !code, code, ...target, exitCode, signal: exitSignal,
             stdout: buffers.stdout.text, stderr: buffers.stderr.text,
             truncated: { stdout: buffers.stdout.truncated, stderr: buffers.stderr.truncated },
-            message: cleanupError ?? (timedOut ? timeoutMessage : code === "sandbox_unavailable" ? host.guidance : spawnError) });
+            message: windowsEvidence ? `${message ?? ""} ${windowsEvidence}`.trimStart() : message });
         };
         for (const channel of ["stdout", "stderr"] as const) {
           (channel === "stdout" ? stdout : stderr).on("data", (chunk: Buffer) => {

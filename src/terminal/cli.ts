@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { channel } from "node:diagnostics_channel";
+import { enableInteractiveCompileCache } from "./compile-cache.js";
 
 async function main() {
   const stateDirectory = (path?: string) => resolve(path ?? join(homedir(), ".vain"));
@@ -90,6 +91,7 @@ Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/inst
   if (values.model !== undefined && !/^[\w-]{1,48}$/.test(values.model)) throw new Error("Invalid --model key");
   const workspace = realpathSync(process.cwd());
   const directory = stateDirectory(values["state-dir"]);
+  enableInteractiveCompileCache(workspace);
   const outbound = channel("undici:request:create");
   let startupRequests = 0;
   let providerRequested: (() => boolean) | undefined;

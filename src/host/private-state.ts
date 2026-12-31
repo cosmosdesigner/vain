@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import type { Stats } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { lstatSync, type Stats } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { hostPlatform, windowsRunner, windowsRunnerAvailable } from "./native-platform.js";
 
 // Windows POSIX mode bits do not describe an ACL. Only the owner, SYSTEM and
@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 $path = $env:VAIN_PRIVATE_PATH
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $trusted = @($user.Value, 'S-1-5-18', 'S-1-5-32-544')
+for ($parent = [IO.Directory]::GetParent($path); $null -ne $parent; $parent = $parent.Parent) {
+  if (-not $parent.Exists -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
+}
 if ($env:VAIN_PRIVATE_ACTION -eq 'create' -and -not [IO.Directory]::Exists($path)) {
   $security = New-Object Security.AccessControl.DirectorySecurity
   $security.SetAccessRuleProtection($true, $false)
@@ -36,8 +39,8 @@ function windowsPrivate(path: string, action: "check" | "create") {
   const root = process.env.SystemRoot;
   if (!root || !isAbsolute(root)) return false;
   try {
-    if (action === "check" && windowsRunnerAvailable()) {
-      execFileSync(windowsRunner, ["--state-check", resolve(path)],
+    if (windowsRunnerAvailable()) {
+      execFileSync(windowsRunner, [action === "check" ? "--state-check" : "--stage-parent", resolve(path)],
         { env: { SystemRoot: root }, cwd: root, windowsHide: true, timeout: 5000, stdio: "ignore" });
       return true;
     }
@@ -51,7 +54,31 @@ function windowsPrivate(path: string, action: "check" | "create") {
 }
 
 export function createWindowsPrivateDirectory(path: string) {
-  if (!windowsPrivate(path, "create")) throw new Error("Vain state requires a private owner-only Windows ACL");
+  const failure = () => new Error("Vain state requires a private owner-only Windows ACL");
+  const target = resolve(path);
+  const missing: string[] = [];
+  try {
+    let cursor = target;
+    for (;;) {
+      const info = lstatSync(cursor, { throwIfNoEntry: false });
+      if (info) {
+        if (!info.isDirectory() || info.isSymbolicLink()) throw failure();
+        if (cursor === target && !windowsPrivate(target, "check")) throw failure();
+        break;
+      }
+      missing.push(cursor);
+      const parent = dirname(cursor);
+      if (parent === cursor) throw failure();
+      cursor = parent;
+    }
+    for (const directory of missing.reverse()) {
+      if (windowsPrivate(directory, "create")) continue;
+      // Another initializer may have won the race. Accept only a checked
+      // private directory; never replace or edit an existing ACL.
+      const info = lstatSync(directory, { throwIfNoEntry: false });
+      if (!info?.isDirectory() || info.isSymbolicLink() || !windowsPrivate(directory, "check")) throw failure();
+    }
+  } catch { throw failure(); }
 }
 
 export function ownerControlled(path: string, info: Stats, mask: number) {
