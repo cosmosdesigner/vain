@@ -88,3 +88,16 @@ document.querySelectorAll('.snippet button').forEach(button => {
     setTimeout(() => button.textContent = 'Copy', 2500)
   }
 })
+
+for (const example of document.querySelectorAll('.case')) {
+  const options = example.querySelectorAll('button')
+  for (const option of options) {
+    option.addEventListener('click', () => {
+      for (const button of options) {
+        const chosen = button === option
+        button.setAttribute('aria-pressed', chosen)
+        byId(button.getAttribute('aria-controls')).hidden = !chosen
+      }
+    })
+  }
+}

@@ -13,15 +13,15 @@
 <header class="wrap bar">
 <a href="index.html" aria-label="Vain home"><img src="vain-lime.svg" width="124" alt="VAIN"></a>
 <button id="menu" aria-expanded="false" aria-controls="links">Menu +</button>
-<nav id="links"><a href="#demo">Demo</a><a href="#modes">Features</a><a href="#models">Models</a><a href="#install">Install</a><a href="sdk.html">SDK</a>
+<nav id="links"><a href="#demo">Demo</a><a href="#modes">Features</a><a href="#control">Permissions</a><a href="#install">Install</a><a href="sdk.html">SDK</a>
 <a href="https://github.com/cosmosdesigner/vain">GitHub ↗</a></nav>
 </header>
 <main id="content">
 <section class="wrap cover">
 <div class="opening">
 <h1>AI writes code.<br><em>Vain verifies<br>the work.</em></h1>
-<p>Vain is a local-first AI coding agent for your terminal. Review the edit, approve the command and see whether the test passed on the version you have now.</p>
-<div class="actions"><a class="action" href="#demo">Try the demo <span>→</span></a><a href="#install">Install Vain <span>↓</span></a></div>
+<p>A local-first AI coding agent for your terminal. See which edits passed your tests, control what tools can access and recover interrupted work without automatically repeating commands.</p>
+<div class="actions"><a class="action" href="#demo">Try the demo <span>→</span></a><a href="#modes">Why Vain? <span>↓</span></a></div>
 </div>
 <section class="console" id="demo" aria-label="Interactive terminal demo" tabindex="-1">
 <div class="strip"><img src="v-lime.svg" width="22" alt="">Vain / Code <span>Simulated demo</span></div>
@@ -46,27 +46,105 @@
 </div><div class="notice">Simulation only. No files change or commands run.</div>
 </section>
 </section>
-<section id="modes">
-<div class="wrap modes">
-<div><h2>Did the fix pass?</h2>
-<p>A passing test tells you what worked at one point in time. Vain links that result to the file versions you asked it to check.</p>
-<dl>
-<dt>Declare</dt><dd>Name the files and the check in your request.<pre>Verify auth.test.ts with `npm test`</pre></dd>
-<dt>Decide</dt><dd>Approve the edit and the test separately. If you skip the test, the edit stays unverified.</dd>
-<dt>Inspect</dt><dd>Open <code>/summary</code> to see what changed and which checks still apply. A passing command alone cannot verify files outside its declared scope.</dd>
-</dl></div>
-<figure class="print">
-<svg viewBox="0 0 640 580" id="plate" role="img" aria-label="Vain symbol in layered cross sections"><image href="v-lime.svg" x="85" y="95" width="470" height="385"/></svg>
-<figcaption><span id="caption" aria-live="polite">01 / Proposal</span><div><button id="prev" aria-label="Previous stage">←</button><button id="next" aria-label="Next stage">→</button></div></figcaption>
-</figure>
+<section id="modes" aria-labelledby="features-title">
+<div class="wrap features-head"><h2 id="features-title">What makes Vain different?</h2>
+<p>Choose either side of each example to see what changes. These are simulations.</p></div>
+<nav class="wrap feature-nav" aria-label="Feature groups"><a href="#evidence">01 &nbsp; Verification ↓</a><a href="#control">02 &nbsp; Control ↓</a><a href="#continuity">03 &nbsp; Recovery &amp; agents ↓</a></nav>
+<section id="evidence" class="chapter"><div class="wrap"><h3><span>01</span>Which changes can I trust?</h3>
+<article class="feature" id="checks">
+<div><p class="feature-label">Checks tied to file versions</p><h4>Did this version pass?</h4><a class="further" href="#demo">Try the login test</a></div>
+<div><p>Declare the files and command in your request. Vain records the versions it observes during the check. Open <code>/summary</code> to see whether the result still applies.</p>
+<div class="case" role="group" aria-label="Checks tied to file versions example">
+<p>Verify auth.test.ts with `npm test`</p>
+<button aria-pressed="true" aria-controls="checks-a">Test passes</button><button aria-pressed="false" aria-controls="checks-b">Edit again</button>
+<div aria-live="polite"><p id="checks-a">Verified for the recorded version of auth.test.ts. Other files are outside this check.</p><p id="checks-b" hidden>Stale. The earlier run used different contents. Run the check again before calling this edit verified.</p></div>
+</div></div></article>
+<article class="feature" id="changes">
+<div><p class="feature-label">Edit protection</p><h4>What if I edit the same file?</h4></div>
+<div><p>Before replacing a file, Vain compares its contents with the version the edit was based on. You can inspect the most recent recorded Vain edit with <code>/diff</code>, even outside a Git repository.</p>
+<div class="case" role="group" aria-label="Edit protection example">
+<p>Vain proposes a patch to auth.ts</p>
+<button aria-pressed="true" aria-controls="changes-a">File unchanged</button><button aria-pressed="false" aria-controls="changes-b">I saved a change</button>
+<div aria-live="polite"><p id="changes-a">The approved patch can proceed if the remaining policy checks pass.</p><p id="changes-b" hidden>Vain rejects the outdated patch. Read the file again and prepare a new change.</p></div>
+</div></div></article>
+<article class="feature" id="recovery">
+<div><p class="feature-label">Crash recovery</p><h4>Did the command finish?</h4><a class="further" href="https://github.com/cosmosdesigner/vain/blob/main/durable-sessions.md">Read the recovery rules ↗</a></div>
+<div><p>Vain records the intent to run a command in SQLite before execution. On <code>/resume</code>, it checks for a result. For interrupted file edits, it compares the file with the before and after versions.</p>
+<div class="case" role="group" aria-label="Crash recovery example">
+<p>npm test  ·  session reopened</p>
+<button aria-pressed="true" aria-controls="recovery-a">Result recorded</button><button aria-pressed="false" aria-controls="recovery-b">Result missing</button>
+<div aria-live="polite"><p id="recovery-a">Vain can show the recorded exit status without running the command again.</p><p id="recovery-b" hidden>Outcome unknown. Inspect the effects, then skip the command or request a separately approved retry.</p></div>
+</div></div></article>
 </div></section>
-<section class="wrap section guide" id="models">
-<h2>Where does my<br>code go?</h2>
-<div><h3>On your machine</h3>
-<p>New projects start in local mode. Vain can use a model you already have in Ollama. You don’t need a paid API key for this setup. Local mode keeps cloud models and add-ons off.</p>
-<h3>When you enable a remote model</h3>
-<p>A remote provider can receive project context. With the default permission settings, Vain asks before each send. Check what will be shared before you approve.</p>
+<section id="control" class="chapter"><div class="wrap"><h3><span>02</span>Who decides what can run?</h3>
+<article class="feature" id="permissions">
+<div><p class="feature-label">Permissions by task</p><h4>Can a prompt change my files?</h4></div>
+<div><p>Ask, Plan and Review allow inspection only. Code can request changes. The host checks the active profile and permissions even when a model asks for more access. Restricted commands stop if the macOS sandbox is unavailable.</p>
+<div class="case" role="group" aria-label="Permissions by task example">
+<p>“Fix the login test and run it.”</p>
+<button aria-pressed="true" aria-controls="permissions-a">Review mode</button><button aria-pressed="false" aria-controls="permissions-b">Code mode</button>
+<div aria-live="polite"><p id="permissions-a">Vain can inspect the test and explain the bug. Edits and commands are blocked.</p><p id="permissions-b" hidden>Vain can propose an edit. Under default local settings, running the test needs a separate approval.</p></div>
+</div></div></article>
+<article class="feature" id="routing">
+<div><p class="feature-label">Model selection</p><h4>Can this model do the job?</h4></div>
+<div><p>Auto checks whether a model is online, has room for the request and has been tested for the task. It prefers eligible local models and explains rejected choices. A failed request never silently switches the current turn to another provider.</p>
+<div class="case" role="group" aria-label="Model selection example">
+<p>Task requires file editing</p>
+<button aria-pressed="true" aria-controls="routing-a">Chat only</button><button aria-pressed="false" aria-controls="routing-b">Editing tested</button>
+<div aria-live="polite"><p id="routing-a">Auto skips this model. A successful chat does not establish that it can edit code.</p><p id="routing-b" hidden>The model can qualify if it is available, fits the request and meets the other checks. A pin cannot override those checks.</p></div>
+</div></div></article>
+<article class="feature" id="models">
+<div><p class="feature-label">Local and remote privacy</p><h4>What leaves my machine?</h4></div>
+<div><p>New workspaces start in local mode with cloud models and add-ons off. Use Ollama or llama-server without a paid API key. Personal and work profiles keep separate sessions and grants. Use <code>/context</code> to inspect the last recorded request locally.</p>
+<div class="case" role="group" aria-label="Local and remote privacy example">
+<p>“Show me auth.ts.”</p>
+<button aria-pressed="true" aria-controls="models-a">Local preview</button><button aria-pressed="false" aria-controls="models-b">Remote request</button>
+<div aria-live="polite"><p id="models-a">/show auth.ts displays the file without sending it to a model or saving the preview in model history.</p><p id="models-b" hidden>Remote inference requires explicit setup. By default, you review the destination and outgoing context for each send. Tool results may include source code.</p></div>
+</div></div></article>
+<article class="feature" id="extensions">
+<div><p class="feature-label">Isolated add-ons</p><h4>Can an extension open any file?</h4><a class="further" href="sdk.html#use">Explore the C4 diagrams →</a></div>
+<div><p>The author declares access through <code>@vain/sdk</code>. The add-on runs inside QuickJS in a separate worker. It must ask the host for each read. The host checks the active package, grants and workspace rules.</p>
+<div class="case" role="group" aria-label="Isolated add-ons example">
+<p>vain-docs requests src/router.ts</p>
+<button aria-pressed="true" aria-controls="extensions-a">Read allowed</button><button aria-pressed="false" aria-controls="extensions-b">Revoke access</button>
+<div aria-live="polite"><p id="extensions-a">The worker gets the source and returns a Markdown draft. The bundled tool leaves your file unchanged.</p><p id="extensions-b" hidden>A new read is refused. Installing a package alone does not grant file access.</p></div>
+</div></div></article>
 </div></section>
+<section id="continuity" class="chapter"><div class="wrap"><h3><span>03</span>How does Vain keep work on track?</h3>
+<article class="feature" id="loops">
+<div><p class="feature-label">Progress detection</p><h4>Is the agent going in circles?</h4></div>
+<div><p>Vain compares the evidence returned by tools across rounds. Rewording a search that keeps returning the same results can still count as repetition. Active time and tool calls also have limits.</p>
+<div class="case" role="group" aria-label="Progress detection example">
+<p>Search → read → search</p>
+<button aria-pressed="true" aria-controls="loops-a">Same results</button><button aria-pressed="false" aria-controls="loops-b">New evidence</button>
+<div aria-live="polite"><p id="loops-a">After the configured limit, Vain can stop using tools and give a partial answer with the recorded findings.</p><p id="loops-b" hidden>A new file range, a confirmed edit or a fresh check after an edit can count as progress.</p></div>
+</div></div></article>
+<article class="feature" id="continuation">
+<div><p class="feature-label">Session continuity</p><h4>Can I pick up where I left off?</h4></div>
+<div><p>Reopen a conversation in <code>/sessions</code>. Vain keeps your original instructions, decisions, edits and failed checks when fitting context into a smaller model. If the essential facts cannot fit, choose a larger model.</p>
+<div class="case" role="group" aria-label="Session continuity example">
+<p>The model stopped responding</p>
+<button aria-pressed="true" aria-controls="continuation-a">/resume</button><button aria-pressed="false" aria-controls="continuation-b">/continue</button>
+<div aria-live="polite"><p id="continuation-a">Recover an unfinished turn with its recorded budget. Unknown command outcomes need a decision first.</p><p id="continuation-b" hidden>Start a linked turn with a fresh budget after an eligible partial result. The original turn stays intact. Unconfirmed effects block continuation.</p></div>
+</div></div></article>
+<article class="feature" id="agents">
+<div><p class="feature-label">Experimental orchestration</p><h4>Who checks the agents’ work?</h4></div>
+<div><p>Use <code>/orchestrate</code> for a read-only investigation. The planner can choose one task or delegate several. Vain records inspections and checks that the final answer covers verified tasks. It cannot certify the reasoning.</p>
+<div class="case" role="group" aria-label="Experimental orchestration example">
+<p>/orchestrate Trace the login flow</p>
+<button aria-pressed="true" aria-controls="agents-a">Single task</button><button aria-pressed="false" aria-controls="agents-b">Delegated plan</button>
+<div aria-live="polite"><p id="agents-a">The planner can handle a small question directly. Only read and search tools are available.</p><p id="agents-b" hidden>One agent can trace token creation and another can inspect validation. Review their evidence and the combined answer in /orchestrate.</p></div>
+</div></div></article>
+<article class="feature" id="runtime">
+<div><p class="feature-label">Experimental runtime</p><h4>Can I use Vain in my own app?</h4><a class="further" href="https://github.com/cosmosdesigner/vain/blob/main/release.md#experimental-headless-runtime">See the runtime API ↗</a></div>
+<div><p>With <code>vain/runtime/v1</code>, your app supplies the model, tools and policy. You can observe events, respond to pending approvals and distinguish a blocked task from a completed one without launching the terminal.</p>
+<div class="case" role="group" aria-label="Experimental runtime example">
+<p>Choose an integration</p>
+<button aria-pressed="true" aria-controls="runtime-a">One turn</button><button aria-pressed="false" aria-controls="runtime-b">Several tasks</button>
+<div aria-live="polite"><p id="runtime-a">createEngine runs a task with your tools and policy. Inspect status and reason before treating the work as complete.</p><p id="runtime-b" hidden>createOrchestrator coordinates dependent tasks. Its journal is in memory by default. Choose a file journal for restart recovery on one host.</p></div>
+</div></div></article>
+</div></section>
+</section>
 <section id="install" class="section"><div class="wrap guide">
 <div><h2>Install Vain</h2><p>You’ll need Node.js 24 or later, pnpm and a POSIX terminal. Running restricted commands requires macOS with <code>sandbox-exec</code>.</p>
 <a href="https://github.com/cosmosdesigner/vain/blob/main/release.md">Release guide ↗</a></div>
@@ -86,22 +164,13 @@ cd ../vain-release &amp;&amp;
 <p>Try asking <strong>“Where does this project start?”</strong></p>
 <a href="https://github.com/cosmosdesigner/vain/blob/main/daily-interface.md">Terminal guide ↗</a></div>
 </div></section>
-    <section class="section architecture" id="product" aria-labelledby="architecture-title">
-      <div class="wrap">
-        <header class="section-head">
-          <p class="eyebrow"><span>Product architecture</span></p>
-          <h2 id="architecture-title">What can the model do on its own?</h2>
-          <p>The model can propose a tool. Vain checks the request against your permissions, even when it comes from an extension. <a href="sdk.html#use">See how an add-on reads a file</a> in four illustrated views.</p>
-        </header>
-        <ol class="layers">
-          <li><span class="layer-id">01 / Modes</span><h3>Set the scope</h3><p>Ask, Plan and Review can inspect your project. Switch to Code for edits and commands. Your permission rules still apply.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/daily-interface.md">Daily interface <span aria-hidden="true">↗</span></a></li>
-          <li><span class="layer-id">02 / Host</span><h3>Check access</h3><p>Vain checks each request before the tool runs. Portable add-ons run in isolation and must ask the host to read your files.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/coding-application.ts">Coding application <span aria-hidden="true">↗</span></a></li>
-          <li><span class="layer-id">03 / Journal</span><h3>Recover a session</h3><p>If Vain stops after recording a command but before saving its result, it marks the outcome unknown. You decide whether to retry.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/main/durable-sessions.md">Session recovery ↗</a></li>
-          <li><span class="layer-id">04 / Core</span><h3>Verify the edit</h3><p>Vain compares the recorded check with the file versions it observed. Another edit can make a passing result stale.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/main/src/core/work-verification.ts">Verification logic ↗</a></li>
-        </ol><div class="actions"><a href="sdk.html">Follow an add-on through Vain →</a><a href="#results">Benchmarks ↓</a></div>
-      </div>
-    </section>
-
+<section id="product" class="wrap modes section">
+<div><h2>Follow a file request.</h2><p>See how Vain decides whether an add-on can read your code. Follow one request from the terminal to the worker in four C4 diagrams.</p>
+<div class="actions"><a href="sdk.html#use">Explore the SDK →</a><a href="#results">Benchmarks ↓</a></div></div>
+<figure class="print">
+<svg viewBox="0 0 640 580" id="plate" role="img" aria-label="Vain symbol in layered cross sections"><image href="v-lime.svg" x="85" y="95" width="470" height="385"/></svg>
+<figcaption><span id="caption" aria-live="polite">01 / Proposal</span><div><button id="prev" aria-label="Previous stage">←</button><button id="next" aria-label="Next stage">→</button></div></figcaption>
+</figure></section>
     <section class="section results" id="results" aria-labelledby="results-title">
       <div class="wrap">
         <header class="section-head">
