@@ -2,14 +2,46 @@
 
 # AI writes code. Vain verifies the work.
 
-Vain is a local-first AI coding agent for your terminal. Review an edit,
-approve a command and see which version of your code passed the test.
-If the file changes again, Vain can tell you when the previous result is out of date.
+Vain is a local-first AI coding agent for your terminal. See which edits
+passed your tests, control what tools can access and recover interrupted
+work without automatically repeating commands.
 
 [Try the interactive demo](https://cosmosdesigner.github.io/vain/#demo) ·
 [Quick start](#quick-start) ·
 [Explore the SDK](https://cosmosdesigner.github.io/vain/sdk.html) ·
 [Terminal guide](daily-interface.md)
+
+## What makes Vain different?
+
+[Compare the interactive examples](https://cosmosdesigner.github.io/vain/#modes) or jump to [installation](#quick-start).
+
+### Which changes can I trust?
+
+**[Checks tied to file versions](https://cosmosdesigner.github.io/vain/#checks)** · Declare the files and command in your request. Vain records the versions it observes during the check. Open `/summary` to see whether the result still applies.
+
+**[Edit protection](https://cosmosdesigner.github.io/vain/#changes)** · Before replacing a file, Vain compares its contents with the version the edit was based on. If the contents changed, Vain rejects the outdated patch. Inspect the most recent recorded Vain edit with `/diff`, even outside a Git repository.
+
+**[Crash recovery](https://cosmosdesigner.github.io/vain/#recovery)** · Vain records the intent to run a command in SQLite before execution. On `/resume`, it checks for a result. If the command result is missing, Vain waits for your decision before retrying. For interrupted file edits, it compares the file with the before and after versions.
+
+### Who decides what can run?
+
+**[Permissions by task](https://cosmosdesigner.github.io/vain/#permissions)** · Ask, Plan and Review allow inspection only. Code can request changes. The host checks the active profile and permissions even when a model asks for more access. Restricted commands stop if the macOS sandbox is unavailable.
+
+**[Model selection](https://cosmosdesigner.github.io/vain/#routing)** · Auto checks whether a model is online, has room for the request and has been tested for the task. It prefers eligible local models and explains rejected choices. A failed request never silently switches the current turn to another provider.
+
+**[Local and remote privacy](https://cosmosdesigner.github.io/vain/#models)** · New workspaces start in local mode with cloud models and add-ons off. Use Ollama or llama-server without a paid API key. Personal and work profiles keep separate sessions and grants. Remote inference requires explicit setup. By default, you review each outgoing request. Use `/context` to inspect the last recorded request locally or `/show PATH` to preview a file without sending it to a model.
+
+**[Isolated add-ons](https://cosmosdesigner.github.io/vain/#extensions)** · The author declares access through `@vain/sdk`. The add-on runs inside QuickJS in a separate worker. It must ask the host for each read. The host checks the active package, grants and workspace rules.
+
+### How does Vain keep work on track?
+
+**[Progress detection](https://cosmosdesigner.github.io/vain/#loops)** · Vain compares the evidence returned by tools across rounds. Rewording a search that keeps returning the same results can still count as repetition. Active time and tool calls also have limits.
+
+**[Session continuity](https://cosmosdesigner.github.io/vain/#continuation)** · Reopen a conversation in `/sessions`. Use `/resume` for unfinished work or `/continue` for a linked turn after an eligible partial result. Vain keeps your original instructions, decisions, edits and failed checks when fitting context into a smaller model. If the essential facts cannot fit, choose a larger model.
+
+**[Experimental orchestration](https://cosmosdesigner.github.io/vain/#agents)** · Use `/orchestrate` for a read-only investigation. The planner can choose one task or delegate several. Vain records inspections and checks that the final answer covers verified tasks. It cannot certify the reasoning.
+
+**[Experimental runtime](https://cosmosdesigner.github.io/vain/#runtime)** · With `vain/runtime/v1`, your app supplies the model, tools and policy. You can observe events, respond to pending approvals and distinguish a blocked task from a completed one without launching the terminal.
 
 ## Did the fix pass?
 
@@ -105,37 +137,11 @@ Vain saves session history in SQLite. Open `/sessions` to revisit a conversation
 or `/resume` to continue an unfinished turn. If a command was interrupted,
 check its outcome before deciding whether to run it again.
 
-## Where does my code go?
+## Extend Vain
 
-**Local mode** is the default for a new workspace. It uses local models
-through Ollama or llama-server. Cloud inference and add-ons are off.
-Vain keeps configuration and session history in `~/.vain` by default.
-
-**Personal and work profiles** keep separate sessions and add-on permissions.
-Use `/profile` to bind a workspace. Vain remembers the choice.
-Remote inference through OpenAI or OpenRouter requires explicit configuration.
-At the default permission level, you review the destination and outgoing
-context before each send. That context can include code and tool output.
-
-## Who lets an add-on read your code?
-
-The bundled `vain-docs` add-on can turn a TypeScript file into a Markdown
-draft. In a personal or work profile, open `/addons`, choose **Browse bundled
-add-ons · offline** and review the requested read access before installing.
-
-- **The SDK** lets the author describe the tool, its inputs and the access it needs.
-- **The host** checks your profile’s grants and workspace rules before sharing a file.
-- **The worker** runs the add-on in isolation. For `vain-docs`, the result is a draft you can review. It leaves the source file untouched.
-
-[Follow this example through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html#use)
-or [build an add-on](add-ons.md).
-
-### Embedding Vain in your own app
-
-Use `@vain/sdk` to build a portable add-on. If your application needs to run
-an agent without the terminal, the experimental [headless runtime](release.md#experimental-headless-runtime)
-lets you supply the model, tools and policy. Your app can inspect events,
-handle approvals and distinguish a blocked run from a completed one.
+- [Build a portable add-on](add-ons.md) with `@vain/sdk`. To try an existing one, open `/addons` in a personal or work profile, choose **Browse bundled add-ons · offline** and review the read scope for `vain-docs`.
+- [Follow a file request through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html#use) and see what happens if you revoke access.
+- [Embed the experimental runtime](release.md#experimental-headless-runtime) in your own app. Use `createEngine` for one turn or `createOrchestrator` for dependent tasks.
 
 ## Terminal and configuration reference
 
