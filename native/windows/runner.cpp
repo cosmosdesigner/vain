@@ -7,9 +7,11 @@
 #include <objbase.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <winternl.h>
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <io.h>
@@ -84,6 +86,62 @@ struct Attributes {
   }
 };
 
+bool verifyLpac(HANDLE token, Failure& failure) {
+  // TokenSecurityAttributes uses the native V1 layout (as in Chromium's
+  // AccessToken), not the CLAIM structures with null-terminated names.
+  struct Attribute {
+    UNICODE_STRING name;
+    USHORT type, reserved;
+    ULONG flags, count;
+    const ULONG64* values; // UINT64 arm of the native values union.
+  };
+  struct AttributesInfo {
+    USHORT version, reserved;
+    ULONG count;
+    const Attribute* entries;
+  };
+
+  DWORD size = 0;
+  if (GetTokenInformation(token, TokenSecurityAttributes, nullptr, 0, &size)) return failure.fail("token-lpac");
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return failure.system("token-lpac");
+  if (size < sizeof(AttributesInfo)) return failure.fail("token-lpac", ERROR_INVALID_DATA);
+  std::vector<BYTE> buffer(size);
+  if (!GetTokenInformation(token, TokenSecurityAttributes, buffer.data(), size, &size))
+    return failure.system("token-lpac");
+  if (size < sizeof(AttributesInfo) || size > buffer.size()) return failure.fail("token-lpac", ERROR_INVALID_DATA);
+
+  const auto contains = [&](const void* ptr, size_t bytes) {
+    const auto address = reinterpret_cast<ULONG_PTR>(ptr);
+    const auto base = reinterpret_cast<ULONG_PTR>(buffer.data());
+    return address >= base && bytes <= size && address - base <= size - bytes;
+  };
+  AttributesInfo info{};
+  std::memcpy(&info, buffer.data(), sizeof(info));
+  if (info.version != 1 || info.count > size / sizeof(Attribute) ||
+      (info.count && !contains(info.entries, info.count * sizeof(Attribute))))
+    return failure.fail("token-lpac", ERROR_INVALID_DATA);
+
+  // The actual LPAC token carries a nonzero WIN://NOALLAPPPKG UINT64.
+  constexpr wchar_t name[] = L"WIN://NOALLAPPPKG";
+  constexpr auto nameBytes = sizeof(name) - sizeof(wchar_t);
+  bool verified = false;
+  for (ULONG i = 0; i < info.count; ++i) {
+    Attribute attribute{};
+    std::memcpy(&attribute, reinterpret_cast<const BYTE*>(info.entries) + i * sizeof(Attribute), sizeof(attribute));
+    if (attribute.name.Length != nameBytes) continue;
+    if (!contains(attribute.name.Buffer, nameBytes)) return failure.fail("token-lpac", ERROR_INVALID_DATA);
+    if (std::memcmp(attribute.name.Buffer, name, nameBytes) != 0) continue;
+    ULONG64 value = 0;
+    if (verified || attribute.type != CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64 || attribute.count != 1 ||
+        (attribute.flags & CLAIM_SECURITY_ATTRIBUTE_DISABLED) || !contains(attribute.values, sizeof(value)))
+      return failure.fail("token-lpac", ERROR_INVALID_DATA);
+    std::memcpy(&value, attribute.values, sizeof(value));
+    if (!value) return failure.fail("token-lpac");
+    verified = true;
+  }
+  return verified || failure.fail("token-lpac");
+}
+
 bool matchesContainer(HANDLE process, PSID expected, Failure& failure) {
   Handle token;
   if (!OpenProcessToken(process, TOKEN_QUERY, &token.value)) return failure.system("token-open");
@@ -92,10 +150,7 @@ bool matchesContainer(HANDLE process, PSID expected, Failure& failure) {
   if (!GetTokenInformation(token.value, TokenIsAppContainer, &contained, sizeof(contained), &size))
     return failure.system("token-appcontainer");
   if (!contained) return failure.fail("token-appcontainer");
-  DWORD lpac = 0;
-  if (!GetTokenInformation(token.value, TokenIsLessPrivilegedAppContainer, &lpac, sizeof(lpac), &size))
-    return failure.system("token-lpac");
-  if (!lpac) return failure.fail("token-lpac");
+  if (!verifyLpac(token.value, failure)) return false;
   size = 0;
   if (GetTokenInformation(token.value, TokenAppContainerSid, nullptr, 0, &size)) return failure.fail("token-sid");
   if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return failure.system("token-sid");
