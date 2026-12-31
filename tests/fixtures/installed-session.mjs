@@ -6,7 +6,16 @@ const load = name => import(new URL(name, pathToFileURL(`${build}/`)).href);
 const { openDailyConfig } = await load("host/daily-config.js");
 const { createCodingApplication } = await load("host/coding-application.js");
 const { ScriptedProvider } = await load("providers/scripted-provider.js");
-const { database } = await openDailyConfig(directory, workspace);
+assert.ok(action === "write" || action === "read");
+const state = await openDailyConfig(directory, workspace, { readOnly: action === "read" });
+if (action === "write") {
+  await state.bind("work");
+  await state.saveChatGPTSettings("work", {});
+} else {
+  assert.equal(state.binding, "work");
+  assert.equal(state.configPresent, true);
+}
+const { database } = state;
 const model = "fixture";
 const app = await createCodingApplication({ workspace, database, profile: { kind: "work", commands: "disabled" },
   modelBudgets: { [model]: { contextTokens: 16000, reserveTokens: 1000 } },
@@ -15,6 +24,6 @@ try {
   if (action === "write") {
     const outcome = await app.runTurn({ instruction: "Confirm the release session.", model, sessionId: "release-session" });
     assert.equal(outcome.status, "completed");
-  } else assert.equal(action, "read");
+  }
   assert.match(JSON.stringify(await app.readHistory("release-session")), /release session sentinel/);
 } finally { app.close(); }

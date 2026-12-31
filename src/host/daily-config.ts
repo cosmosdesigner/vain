@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { hostPlatform } from "./native-platform.js";
-import { createWindowsPrivateDirectory, ownerControlled } from "./private-state.js";
+import { createWindowsPrivateDirectory, openNewPrivateFile, ownerControlled } from "./private-state.js";
 import { setTimeout as delay } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
 import type { CatalogModel } from "../core/routing.js";
@@ -161,7 +161,7 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       const lockPath = join(location, ".config-write.lock");
       const acquire = async () => {
         for (let attempt = 0; ; attempt++) {
-          try { return await open(lockPath, "wx", 0o600); }
+          try { return await openNewPrivateFile(lockPath); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
             if (attempt === 20) throw new Error("Vain config is locked. Close other settings editors and retry.");
@@ -178,7 +178,7 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
         const contents = `${JSON.stringify(next, null, 2)}\n`;
         if (Buffer.byteLength(contents) > 64 * 1024) throw new Error("Updated Vain config.json exceeds 64 KiB.");
         const temporary = join(location, `.config-${randomUUID()}.tmp`);
-        const output = await open(temporary, "wx", 0o600);
+        const output = await openNewPrivateFile(temporary);
         try {
           try { await output.writeFile(contents); }
           finally { await output.close(); }
@@ -238,7 +238,11 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     },
     async bind(profile: ProfileKind) {
       if (readOnly) throw new Error("Cannot bind a profile in read-only mode");
-      try { await writeFile(bindingFile, `${profile}\n`, { flag: "wx", mode: 0o600 }); }
+      try {
+        const output = await openNewPrivateFile(bindingFile);
+        try { await output.writeFile(`${profile}\n`); }
+        finally { await output.close(); }
+      }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       if (await readBinding() !== profile) throw new Error("This workspace is already bound to another profile");
     },

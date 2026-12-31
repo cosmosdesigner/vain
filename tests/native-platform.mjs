@@ -17,11 +17,14 @@ const { openDailyConfig } = await load("host/daily-config.js");
 const { Addons } = await load("host/addons.js");
 const { bundle } = await load("sdk/bundle.js");
 const { SqliteSessionStore } = await load("host/sqlite-session-store.js");
+const { createPrivateFileSync, ownerControlled } = await load("host/private-state.js");
 const { windowsRunnerFailure } = await load("host/workspace-command-windows.js");
 
 test("Windows restricted diagnostics only accept exact trusted stages and bounded numeric codes", () => {
-  assert.equal(windowsRunnerFailure("failure:probe-create-process:5\n"),
-    "Windows restricted runner stage: probe-create-process (Win32 5).");
+  assert.equal(windowsRunnerFailure("failure:probe-create-process:203\n"),
+    "Windows restricted runner stage: probe-create-process (Win32 203).");
+  assert.equal(windowsRunnerFailure("failure:launcher-local-appdata:3\n"),
+    "Windows restricted runner stage: launcher-local-appdata (Win32 3).");
   assert.equal(windowsRunnerFailure("ready\nfailure:job-drain:0\n"), "Windows restricted runner stage: job-drain.");
   for (const info of ["", "ready\nexit:5\n", "failure:guest-output:5\n", "failure:token-lpac:4294967296\n",
     "failure:directory-acl:C:\\private\\path\n", "failure:token-lpac:5\n\n",
@@ -60,7 +63,10 @@ test("private state, SQLite reopen, and QuickJS capability queries preserve gran
   const { root, repo, state } = await fixture(t);
   const config = await openDailyConfig(state, repo);
   await config.bind("personal");
-  assert.equal((await openDailyConfig(state, repo, { readOnly: true })).binding, "personal");
+  await config.saveChatGPTSettings("personal", {});
+  const reopened = await openDailyConfig(state, repo, { readOnly: true });
+  assert.equal(reopened.binding, "personal");
+  assert.equal(reopened.configPresent, true);
   new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }).close();
   new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }).close();
   await writeFile(join(repo, "allowed.txt"), "allowed");
@@ -203,7 +209,7 @@ if (process.platform === "linux") {
 if (process.platform === "win32") {
   test("native private state creates checked nested directories and leaves existing paths untouched", async t => {
     const { root, state } = await fixture(t);
-    const { createWindowsPrivateDirectory, ownerControlled } = await load("host/private-state.js");
+    const { createWindowsPrivateDirectory } = await load("host/private-state.js");
     const { windowsRunner } = await load("host/native-platform.js");
     const parent = join(state, "nested Ω"), leaf = join(parent, "state");
     createWindowsPrivateDirectory(leaf);
@@ -227,6 +233,29 @@ if (process.platform === "win32") {
     assert.equal(retry.stderr, "");
   });
 
+  test("Windows exclusive private-file creation verifies the owner and does not repair unsafe existing entries", async t => {
+    const { state, repo } = await fixture(t);
+    const config = await openDailyConfig(state, repo);
+    await config.bind("personal");
+    await config.saveChatGPTSettings("personal", {});
+    await config.saveChatGPTSettings("personal", {});
+    new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }).close();
+    assert.equal(ownerControlled(config.file, await lstat(config.file), 0o022), true);
+    assert.equal(ownerControlled(config.database, await lstat(config.database), 0o077), true);
+    const content = await readFile(config.file);
+    assert.throws(() => createPrivateFileSync(config.file), { code: "EEXIST" });
+    const alias = join(state, "existing-config-link");
+    await link(config.file, alias);
+    await assert.rejects(() => openDailyConfig(state, repo, { readOnly: true }), /Untrusted Vain configuration file/);
+    await assert.rejects(() => openDailyConfig(state, repo), /Untrusted Vain configuration file/);
+    assert.throws(() => createPrivateFileSync(alias), { code: "EEXIST" });
+    assert.equal((await lstat(alias)).nlink, 2);
+    assert.deepEqual(await readFile(alias), content);
+    await link(config.database, join(state, "existing-sqlite-link"));
+    assert.throws(() => new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }),
+      /Session database must be a private regular file/);
+  });
+
   test("LPAC setup reports bounded snapshot rejection without running the requested command", async t => {
     const { repo, workspace } = await fixture(t);
     const file = join(repo, "oversize-fixture.bin");
@@ -243,6 +272,10 @@ if (process.platform === "win32") {
 
   test("LPAC executes Node from a read-only snapshot and denies originals, secrets, and host loopback", async t => {
     const { root, repo, workspace } = await fixture(t);
+    const sentinel = "VAIN_TEST_HOST_ENV_ONLY";
+    const previous = process.env[sentinel];
+    process.env[sentinel] = "synthetic-only";
+    t.after(() => { if (previous === undefined) delete process.env[sentinel]; else process.env[sentinel] = previous; });
     const outside = join(root, "outside.txt");
     await writeFile(outside, "outside");
     await writeFile(join(repo, "allowed.txt"), "allowed");
@@ -259,8 +292,12 @@ if (process.platform === "win32") {
       import assert from "node:assert/strict";
       import { readdirSync, readFileSync, writeFileSync } from "node:fs";
       import { createConnection } from "node:net";
-      assert.equal(process.env.USERPROFILE, undefined);
-      assert.equal(process.env.LOCALAPPDATA, undefined);
+      import { dirname, join } from "node:path";
+      const stagedGuest = join(dirname(dirname(process.execPath)), "guest");
+      for (const key of ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]) {
+        assert(process.env[key]?.toLowerCase() === stagedGuest.toLowerCase(), "host profile or temp was visible");
+      }
+      assert(process.env.VAIN_TEST_HOST_ENV_ONLY === undefined, "host environment was inherited");
       assert.equal(readFileSync("allowed.txt","utf8"), "allowed");
       for (const name of [".ENV.fixture","hard.txt","junction"]) assert(!readdirSync(".").includes(name));
       const denied = error => ["EACCES", "EPERM"].includes(error.code);

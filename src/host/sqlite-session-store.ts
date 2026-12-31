@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { privateSessionFile } from "./private-state.js";
-import { closeSync, constants, lstatSync, openSync } from "node:fs";
+import { createPrivateFileSync, privateSessionFile } from "./private-state.js";
+import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { RunEvent, SessionStore } from "../sdk/index.js";
 
@@ -90,7 +90,7 @@ export class SqliteSessionStore implements SessionStore {
 
   constructor(path: string, private readonly scope: { workspace: string; profile: "local" | "personal" | "work" }) {
     this.scope = { ...scope };
-    try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
+    try { createPrivateFileSync(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const info = lstatSync(path);
     if (!info.isFile() || info.nlink !== 1 || !privateSessionFile(path, info)) {

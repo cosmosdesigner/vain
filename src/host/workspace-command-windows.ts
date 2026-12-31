@@ -21,7 +21,9 @@ const failureStages = new Set([
   "probe-timeout", "probe-arguments", "probe-cwd-read", "probe-file-read", "probe-source-allowed",
   "probe-source-unverified", "probe-write-allowed", "probe-write-unverified", "probe-create-allowed",
   "probe-create-unverified", "probe-loopback-allowed", "probe-loopback-unverified", "probe-loopback-timeout",
-  "probe-runtime-exit", "probe-runtime-loader", "stage-cleanup",
+  "probe-runtime-exit", "probe-runtime-loader", "stage-cleanup", "launcher-environment", "launcher-profile-token",
+  "launcher-profile-directory", "launcher-local-appdata", "launcher-roaming-appdata", "guest-directory", "probe-environment",
+  "probe-guest-create-allowed", "probe-guest-create-unverified",
 ]);
 
 export function windowsRunnerFailure(info: string) {
@@ -36,11 +38,10 @@ export function windowsLaunchFailure(error: unknown) {
   return error instanceof WindowsLaunchFailure ? error.message : "Windows restricted runner stage: launch-preparation.";
 }
 
-export function windowsRunnerEnvironment(mode: "restricted" | "personal"): NodeJS.ProcessEnv {
-  const { SystemRoot, USERPROFILE, LOCALAPPDATA } = process.env;
-  // Userenv creates the AppContainer profile in the host user's local profile.
-  // The helper builds a separate, minimal environment for the actual guest.
-  return mode === "restricted" ? { SystemRoot, USERPROFILE, LOCALAPPDATA } : { SystemRoot };
+export function windowsRunnerEnvironment(): NodeJS.ProcessEnv {
+  // Native code resolves bootstrap folders; never forward the caller's profile
+  // variables or other host environment values to the helper.
+  return { SystemRoot: process.env.SystemRoot };
 }
 
 export function replaceWindowsWorkspaceFile(target: string, stage: string) {

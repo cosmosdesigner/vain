@@ -50,7 +50,7 @@ export function prepareCommand(workspace: Workspace, mode: CommandMode, options:
       const verifiedCwd = workspace.locate(cwd);
       if (verifiedCwd !== directory || !lstatSync(verifiedCwd).isDirectory()) return failed("stale_cwd", "Command working directory changed");
       signal.throwIfAborted();
-      const env: NodeJS.ProcessEnv = host.backend === "appcontainer" ? windowsRunnerEnvironment(mode) : {
+      const env: NodeJS.ProcessEnv = host.backend === "appcontainer" ? windowsRunnerEnvironment() : {
         PATH: (host.backend === "sandbox-exec" ? macCommandPath() :
           [...new Set([dirname(realpathSync(process.execPath)), "/usr/local/bin", "/usr/bin", "/bin"])]).join(delimiter),
         HOME: "/var/empty", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8",

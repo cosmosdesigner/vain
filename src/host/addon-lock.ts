@@ -4,7 +4,7 @@ import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { addonError, verifiedPackage, type Package } from "./addon-package.js";
 import type { PortableManifest } from "../sdk/index.js";
-import { ownerControlled } from "./private-state.js";
+import { createPrivateFileSync, ownerControlled } from "./private-state.js";
 
 type Trust = "trusted" | "third-party";
 export type LockedAddon = {
@@ -45,7 +45,14 @@ export class AddonLock {
   }
 
   private db<T>(write: boolean, action: (db?: DatabaseSync) => T): T {
-    if (!this.exists() && !write) return action();
+    if (!this.exists()) {
+      if (!write) return action();
+      if (process.platform === "win32") {
+        try { createPrivateFileSync(this.file); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+        if (!this.exists()) return addonError("untrusted_lockfile", "Add-on lockfile disappeared during initialization");
+      }
+    }
     // Open read/write to allow SQLite to recover a hot journal after process death.
     const db = new DatabaseSync(this.file);
     try {

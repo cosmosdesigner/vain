@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <userenv.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <aclapi.h>
@@ -155,6 +157,59 @@ struct Directories {
   }
 };
 
+bool launcherEnvironment(const Directories& os, const std::wstring& scratch, Failure& failure) {
+  // Userenv/AppModel may consult the calling process's environment during
+  // CreateAppContainerProfile/CreateProcessW, even with an explicit child block.
+  const auto set = [&](const wchar_t* name, const wchar_t* value) {
+    return SetEnvironmentVariableW(name, value) != FALSE || failure.system("launcher-environment");
+  };
+  const std::wstring drive(os.windows, 2);
+  if (!set(L"SystemRoot", os.windows) || !set(L"windir", os.windows) || !set(L"SystemDrive", drive.c_str()) ||
+      !set(L"TEMP", scratch.c_str()) || !set(L"TMP", scratch.c_str())) return false;
+  Handle token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return failure.system("launcher-profile-token");
+  wchar_t profile[MAX_PATH]{};
+  DWORD size = MAX_PATH;
+  if (!GetUserProfileDirectoryW(token.value, profile, &size)) return failure.system("launcher-profile-directory");
+  if (!set(L"USERPROFILE", profile)) return false;
+  const auto known = [&](REFKNOWNFOLDERID id, const wchar_t* variable, const char* stage) {
+    PWSTR path = nullptr;
+    const auto result = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &path);
+    const bool ready = FAILED(result) ? failure.com(stage, result)
+      : (path && *path ? set(variable, path) : failure.fail(stage));
+    CoTaskMemFree(path);
+    return ready;
+  };
+  return known(FOLDERID_LocalAppData, L"LOCALAPPDATA", "launcher-local-appdata") &&
+    known(FOLDERID_RoamingAppData, L"APPDATA", "launcher-roaming-appdata");
+}
+
+std::wstring childEnvironment(const Directories& os, const std::wstring& path, const std::wstring& guest) {
+  // No inheritance, including for the probe. Guest profile/temp variables,
+  // when needed by AppModel, point only to a read-only staged directory.
+  std::wstring block;
+  const auto add = [&](const wchar_t* name, const std::wstring& value) {
+    block += name;
+    block.push_back(L'=');
+    block += value;
+    block.push_back(L'\0');
+  };
+  if (!guest.empty()) {
+    add(L"APPDATA", guest);
+    add(L"LOCALAPPDATA", guest);
+  }
+  add(L"PATH", path);
+  if (!guest.empty()) add(L"SystemDrive", std::wstring(os.windows, 2));
+  add(L"SystemRoot", os.windows);
+  if (!guest.empty()) {
+    add(L"TEMP", guest);
+    add(L"TMP", guest);
+    add(L"USERPROFILE", guest);
+    add(L"windir", os.windows);
+  }
+  return block; // data() supplies the second NUL.
+}
+
 struct LocalMemory {
   HLOCAL value = nullptr;
   ~LocalMemory() { if (value) LocalFree(value); }
@@ -255,29 +310,65 @@ bool privateState(const std::wstring& path, Failure& failure) {
   return privateAcl(file.value, "stage-parent-acl", failure);
 }
 
-bool createPrivateDirectory(const std::wstring& path, Failure& failure, PSID guestSid = nullptr) {
+bool openPrivateCreationParent(const std::wstring& path, Handle& directory, Failure& failure, bool requirePrivate) {
   if (!safeLocalPath(path)) return failure.fail("directory-path");
-  const auto parent = std::filesystem::path(path).parent_path().wstring();
-  Handle directory;
-  directory.value = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+  const std::filesystem::path target(path);
+  const auto parent = target.parent_path().wstring(), name = target.filename().wstring();
+  if (name.empty() || name.back() == L'.' || name.back() == L' ' || name.find_first_of(L"/\\:") != std::wstring::npos)
+    return failure.fail("directory-path");
+  directory.value = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES | (requirePrivate ? READ_CONTROL : 0),
+    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (directory.value == INVALID_HANDLE_VALUE) { directory.value = nullptr; return failure.system("directory-parent"); }
   BY_HANDLE_FILE_INFORMATION info{};
   if (!pinnedFile(directory.value, parent, info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
     return failure.fail("directory-parent");
+  return !requirePrivate || privateAcl(directory.value, "directory-parent", failure);
+}
 
+bool privateCreationAcl(LocalMemory& memory, Failure& failure, bool directory, PSID guestSid = nullptr) {
   // TokenUser, not TokenOwner: an elevated token's default owner can be Administrators.
   const auto owner = userSid(), guest = guestSid ? sidText(guestSid) : std::wstring();
   if (owner.empty() || (guestSid && guest.empty())) return failure.fail("directory-sid");
-  auto acl = L"O:" + owner + L"D:P(A;OICI;FA;;;" + owner + L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+  const std::wstring ace = directory ? L"(A;OICI;FA;;;" : L"(A;;FA;;;";
+  auto acl = L"O:" + owner + L"D:P" + ace + owner + L")" + ace + L"SY)" + ace + L"BA)";
   // Use file-specific rights for the effective and inherited NTFS ACEs.
   if (guestSid) acl += L"(A;OICI;FRFX;;;" + guest + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
     return failure.system("directory-acl");
-  LocalMemory descriptorMemory{descriptor};
-  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  memory.value = descriptor;
+  return true;
+}
+
+bool createPrivateDirectory(const std::wstring& path, Failure& failure, PSID guestSid = nullptr) {
+  Handle directory;
+  LocalMemory descriptor;
+  if (!openPrivateCreationParent(path, directory, failure, false) ||
+      !privateCreationAcl(descriptor, failure, true, guestSid)) return false;
+  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor.value, FALSE};
   return CreateDirectoryW(path.c_str(), &security) != FALSE || failure.system("directory-create");
+}
+
+// Exit 3 means the exclusive CREATE_NEW collided; it never opens or changes
+// the existing entry. Callers must still validate an existing file before use.
+int createPrivateFile(const std::wstring& path, Failure& failure) {
+  Handle directory, file;
+  LocalMemory descriptor;
+  if (!openPrivateCreationParent(path, directory, failure, true) ||
+      !privateCreationAcl(descriptor, failure, false)) return 2;
+  SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor.value, FALSE};
+  file.value = CreateFileW(path.c_str(), GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file.value == INVALID_HANDLE_VALUE) {
+    const auto error = GetLastError();
+    file.value = nullptr;
+    return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ? 3 : 2;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!pinnedFile(file.value, path, info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      info.nNumberOfLinks != 1 || !privateAcl(file.value, "state-file-acl", failure)) return 2;
+  return 0;
 }
 
 bool replaceWorkspaceFile(const std::wstring& target, const std::wstring& stage) {
@@ -406,7 +497,7 @@ struct Snapshot {
 
 bool launch(const Directories& os, const std::wstring& executable, const std::wstring& cwd,
     const std::vector<std::wstring>& args, const Container* container, bool visible, DWORD deadline, DWORD& code,
-    bool& timedOut, Failure& failure) {
+    bool& timedOut, Failure& failure, const std::wstring& guest = {}) {
   Handle job;
   job.value = CreateJobObjectW(nullptr, nullptr);
   if (!job.value) return failure.system("job-create");
@@ -471,10 +562,7 @@ bool launch(const Directories& os, const std::wstring& executable, const std::ws
   std::wstring command = quote(executable);
   for (const auto& arg : args) command += L" " + quote(arg);
   const std::wstring path = container ? executable.substr(0, executable.find_last_of(L'\\')) : os.system;
-  std::wstring environment = L"PATH=" + path;
-  environment.push_back(L'\0');
-  environment += L"SystemRoot=" + std::wstring(os.windows);
-  environment.push_back(L'\0'); // data() supplies the second NUL.
+  auto environment = childEnvironment(os, path, guest);
   if (!hostAlive()) return failure.system("watchdog");
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
     EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
@@ -556,6 +644,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
   if (!pinnedFile(outer.value, parent, outerInfo) || !(outerInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
     return failure.fail("stage-parent-pin");
   if (!privateAcl(outer.value, "stage-parent-acl", failure)) return false;
+  if (!launcherEnvironment(os, parent, failure)) return false;
   std::wstring cwdSuffix;
   if (relative != L".") {
     for (size_t start = 0; start < relative.size();) {
@@ -593,12 +682,13 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     return failure.system("stage-volume");
   if (!(flags & FILE_PERSISTENT_ACLS) || !samePath(filesystem, L"NTFS")) return failure.fail("stage-volume");
   if (!privateAcl(directory.value, "stage-acl", failure, container.sid)) return false;
-  const auto snapshot = stage + L"\\workspace", runtime = stage + L"\\runtime";
+  const auto snapshot = stage + L"\\workspace", runtime = stage + L"\\runtime", guest = stage + L"\\guest";
   const auto executable = runtime + L"\\node.exe";
   Snapshot copy{failure};
   if (!copy.walk(source, snapshot, 0)) return false;
   if (!CreateDirectoryW(runtime.c_str(), nullptr)) return failure.system("runtime-directory");
   if (!copy.copy(node, executable, true)) return false;
+  if (!CreateDirectoryW(guest.c_str(), nullptr)) return failure.system("guest-directory");
   const auto cwd = snapshot + cwdSuffix;
   // Use only helper-created paths for the write probes. A repository-controlled
   // name, nonexistent file, sharing error, or arbitrary Node exception is not evidence.
@@ -615,8 +705,9 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
   }
   // Run the staged runtime under the same policy before any requested argv.
   const std::vector<std::wstring> check{L"-e",
-    L"const [source,probe,absent,port]=process.argv.slice(1);"
-    L"if(process.argv.length!==5||!source||!probe||!absent||!(+port>0&&+port<65536))process.exit(40);"
+    L"const [source,probe,absent,port,guest]=process.argv.slice(1);"
+    L"if(process.argv.length!==6||!source||!probe||!absent||!guest||!(+port>0&&+port<65536))process.exit(40);"
+    L"for(const key of ['APPDATA','LOCALAPPDATA','TEMP','TMP','USERPROFILE'])if(process.env[key]!==guest)process.exit(52);"
     L"const fs=require('node:fs');"
     L"const denied=e=>e?.code==='EACCES'||e?.code==='EPERM';"
     L"function mustDeny(fn,code){try{fn()}catch(e){if(denied(e))return;process.exit(code+1)}process.exit(code)}"
@@ -624,18 +715,20 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     L"try{if(fs.readFileSync(probe,'utf8')!=='vain-probe')process.exit(42)}catch{process.exit(42)}"
     L"mustDeny(()=>fs.readdirSync(source),43);mustDeny(()=>fs.openSync(probe,'r+'),45);"
     L"mustDeny(()=>fs.openSync(absent,'wx'),47);"
+    L"mustDeny(()=>fs.openSync(require('node:path').join(guest,'probe-create'),'wx'),53);"
     L"try{const s=require('node:net').createConnection({host:'127.0.0.1',port:Number(port)});"
     L"s.once('connect',()=>process.exit(49));s.once('error',e=>process.exit(denied(e)?0:50));}"
     L"catch{process.exit(50)}setTimeout(()=>process.exit(51),2000);",
-    L"--", source, probe, runtime + L"\\probe-create", port};
+    L"--", source, probe, runtime + L"\\probe-create", port, guest};
   DWORD checked = 1;
   bool probeTimedOut = false;
-  if (!launch(os, executable, cwd, check, &container, false, 3500, checked, probeTimedOut, failure)) return false;
+  if (!launch(os, executable, cwd, check, &container, false, 3500, checked, probeTimedOut, failure, guest)) return false;
   if (probeTimedOut) return failure.fail("probe-timeout");
   constexpr const char* probeStages[] = {
     "probe-arguments", "probe-cwd-read", "probe-file-read", "probe-source-allowed", "probe-source-unverified",
     "probe-write-allowed", "probe-write-unverified", "probe-create-allowed", "probe-create-unverified",
-    "probe-loopback-allowed", "probe-loopback-unverified", "probe-loopback-timeout",
+    "probe-loopback-allowed", "probe-loopback-unverified", "probe-loopback-timeout", "probe-environment",
+    "probe-guest-create-allowed", "probe-guest-create-unverified",
   };
   // Map known Windows loader statuses only. Never forward a raw probe exit value.
   switch (checked) {
@@ -647,7 +740,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
   if (checked != 0) return failure.fail(checked >= 40 && checked < 40 + std::size(probeStages)
     ? probeStages[checked - 40] : "probe-runtime-exit");
   const bool finished = launch(os, executable, cwd, {argv + 7, argv + argc}, &container, true, restrictedExecutionMs,
-    code, timedOut, failure);
+    code, timedOut, failure, guest);
   CloseHandle(directory.value);
   directory.value = nullptr;
   return finished && (staged.remove() || failure.fail("stage-cleanup"));
@@ -657,6 +750,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
 int wmain(int argc, wchar_t** argv) {
   Failure failure;
   if (argc == 3 && std::wstring(argv[1]) == L"--state-check") return privateState(argv[2], failure) ? 0 : 2;
+  if (argc == 3 && std::wstring(argv[1]) == L"--state-file") return createPrivateFile(argv[2], failure);
   if (argc == 3 && std::wstring(argv[1]) == L"--stage-parent") {
     if (createPrivateDirectory(argv[2], failure) && privateState(argv[2], failure)) return 0;
     writeStatus(GetStdHandle(STD_OUTPUT_HANDLE), failure.status());

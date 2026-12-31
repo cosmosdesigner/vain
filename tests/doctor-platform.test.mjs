@@ -10,11 +10,18 @@ import { pathToFileURL } from "node:url";
 const build = process.env.VAIN_TEST_BUILD ? pathToFileURL(process.env.VAIN_TEST_BUILD + "/") : new URL("../build/", import.meta.url);
 const { doctor } = await import(new URL("host/doctor.js", build));
 const { openDailyConfig } = await import(new URL("host/daily-config.js", build));
+const { openNewPrivateFile } = await import(new URL("host/private-state.js", build));
 const { windowsRunnerAvailable } = await import(new URL("host/native-platform.js", build));
 const windows = process.platform === "win32";
 const missingWindowsRunner = windows && !windowsRunnerAvailable();
 const keys = ["terminal", "platform", "localModels", "fileInspection", "editing",
   "commandExecution", "restrictedExecution", "quickJSIsolation", "recovery"];
+
+async function seedConfig(file, contents) {
+  const output = await openNewPrivateFile(file);
+  try { await output.writeFile(contents); }
+  finally { await output.close(); }
+}
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "vain-doctor-platform-")));
@@ -93,9 +100,10 @@ test("compiled doctor checks loopback model metadata without following redirects
       entry("remote", "ollama", "http://192.0.2.1:8080")],
   };
   await openDailyConfig(state, workspace);
-  await writeFile(file, JSON.stringify(config), { mode: 0o600 });
+  await seedConfig(file, JSON.stringify(config));
   const report = await doctor(workspace, state, "work");
   assertMatrix(report);
+  assert.equal(report.config, "valid");
   assert.equal(report.capabilities.localModels.status, "available");
   assert.match(report.capabilities.localModels.evidence, /inference was not tested/i);
   assert.equal(report.capabilities.commandExecution.status, "disabled");
@@ -124,7 +132,7 @@ test("compiled doctor reports actual personal command execution independently of
 test("compiled doctor never claims proof for probes skipped due to invalid configuration", async (t) => {
   const { workspace, state } = await fixture(t);
   await openDailyConfig(state, workspace);
-  await writeFile(join(state, "config.json"), '{"models":"private-invalid"}', { mode: 0o600 });
+  await seedConfig(join(state, "config.json"), '{"models":"private-invalid"}');
   const report = await doctor(workspace, state, "work");
   assertMatrix(report);
   assert.equal(report.config, "invalid-or-unreadable");

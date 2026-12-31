@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { channel } from "node:diagnostics_channel";
 import { enableInteractiveCompileCache } from "./compile-cache.js";
+import { importInteractiveInk } from "./interactive-ink.js";
 
 async function main() {
   const stateDirectory = (path?: string) => resolve(path ?? join(homedir(), ".vain"));
@@ -99,7 +100,7 @@ Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/inst
   if (values.metrics) outbound.subscribe(observe);
   try {
     const [{ render }, { createElement }, { Interface }, { Conversation }] = await Promise.all([
-      import("ink"), import("react"), import("./interface.js"), import("./conversation.js"),
+      importInteractiveInk(), import("react"), import("./interface.js"), import("./conversation.js"),
     ]);
     const conversation = new Conversation(workspace, directory, profile, values.model);
     providerRequested = () => conversation.providerRequested;
