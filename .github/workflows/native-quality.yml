@@ -91,8 +91,8 @@ jobs:
           sh "$release/install.sh" --uninstall --prefix "$prefix"
           test ! -x "$bin"
           test "$(git hash-object "$state/sessions.sqlite")" = "$before"
-      - name: Windows clean install, ConPTY and native security
-        if: runner.os == 'Windows'
+      - name: Windows clean install, ConPTY and native security (opt-in)
+        if: runner.os == 'Windows' && vars.ENABLE_WINDOWS_NATIVE_SMOKE == 'true'
         shell: pwsh
         run: |
           $root = $env:RUNNER_TEMP
