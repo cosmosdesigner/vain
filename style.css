@@ -429,3 +429,6 @@ ins,.outcome h3,.guide a,.guide code{color:var(--accent)}
 .case button{font-size:13px;padding:8px 11px}
 .case{margin-top:18px}
 }
+
+.replay tbody td{white-space:nowrap;overflow-wrap:normal}
+.replay thead th:last-child{min-width:9ch}

@@ -176,30 +176,32 @@ cd ../vain-release &amp;&amp;
         <header class="section-head">
           <p class="eyebrow"><span>Performance</span></p>
           <h2 id="results-title">Terminal response times</h2>
-          <p>CLI installed from the release package: Apple M5 Pro, 48 GiB, arm64, macOS 27.2.1, Node 24.22.1. Startup measured until the first character appears in the editable prompt. The metrics are from the candidate and the environment recorded in the report.</p>
+          <p>We timed how long Vain takes to open and show what you type on a Mac with an Apple M5 Pro, 48 GiB of memory, macOS 27.2.1 and Node.js 24.22.1. The p95 figures mean 95% of measurements were at or below the time shown.</p>
         </header>
         <div class="result-grid">
-          <article><p class="result-label">First use · n=1</p><h3>154.62 ms</h3><p>First measured launch. The filesystem cache was kept.</p></article>
-          <article><p class="result-label">Warm launch · n=30</p><h3>182.40 ms <small>p95</small></h3><p>Range 174.00–184.13 ms. Target ≤300 ms; samples in Auto and with a pinned model.</p></article>
-          <article><p class="result-label">Key echo · n=33 characters</p><h3>20.92 ms <small>p95</small></h3><p>During output streaming. Max 20.95 ms; target &lt;50 ms; 0 lost characters.</p></article>
+          <article><p class="result-label">First launch</p><h3>154.62 ms</h3><p>Time until the first typed character appeared. We kept the file system cache intact.</p></article>
+          <article><p class="result-label">30 repeat launches</p><h3>182.40 ms <small>p95</small></h3><p>Launch times ranged from 174.00 to 184.13 ms. Our target was 300 ms or less.</p></article>
+          <article><p class="result-label">Typing while Vain responds</p><h3>20.92 ms <small>p95</small></h3><p>All 33 characters appeared. The slowest took 20.95 ms, below our 50 ms target.</p></article>
         </div>
-        <p class="measurement-note"><strong>31 launches with an unavailable endpoint:</strong> 0 startup HTTP attempts detected. The replay made no inference calls for routing. <a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/tests/terminal-replay.py">PTY instrumentation <span aria-hidden="true">↗</span></a></p>
-        <details class="replay"><summary>View replay timings</summary>
-          <h3>Five scenarios with controlled responses</h3>
-          <p>Replays of the installed CLI with a protocol fixture, not measurements of a real model. Times from submission: the first milestone is the visible lookup, the approval or the subprocess output.</p>
+        <p class="measurement-note">With the model server offline, Vain made no HTTP requests during any of the 31 launches. <a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/tests/terminal-replay.py">See the test script ↗</a></p>
+        <details class="replay"><summary>Compare five example tasks</summary>
+          <h3>How fast is Vain when the replies are scripted?</h3>
+          <p>We used preset replies to measure Vain itself. These times exclude the wait for a live model. Both columns start when you send the request. The first visible action can be a search, a request for approval or output from a command.</p>
+          <p>In two runs, we added an optional language and region setting, such as <code>pt-PT</code>, to a user account. Vain chose the model in one run. We selected it in the other.</p>
           <table>
-            <caption>Times per scenario (ms)</caption>
-            <thead><tr><th scope="col">Scenario</th><th scope="col">First milestone</th><th scope="col">Verified completion</th></tr></thead>
+            <caption>Time from request in milliseconds (ms)</caption>
+            <thead><tr><th scope="col">Task</th><th scope="col">First visible action</th><th scope="col">Finish</th></tr></thead>
             <tbody>
-              <tr><th scope="row">Call sites lookup</th><td>66.28</td><td>134.23</td></tr>
-              <tr><th scope="row">DTO · Auto</th><td>81.35</td><td>223.47</td></tr>
-              <tr><th scope="row">DTO · pinned model</th><td>77.43</td><td>218.51</td></tr>
-              <tr><th scope="row">Test repair</th><td>67.06</td><td>359.59</td></tr>
-              <tr><th scope="row">Interrupt, reopen and rerun</th><td>230.43</td><td>5,200.88</td></tr>
+              <tr><th scope="row">Find where the code uses the display name</th><td>66.28</td><td>134.23</td></tr>
+              <tr><th scope="row">Add language and region · Vain chose the model</th><td>81.35</td><td>223.47</td></tr>
+              <tr><th scope="row">Add language and region · We chose the model</th><td>77.43</td><td>218.51</td></tr>
+              <tr><th scope="row">Fix a failing test</th><td>67.06</td><td>359.59</td></tr>
+              <tr><th scope="row">Stop a test, reopen the session and run it again</th><td>230.43</td><td>5,200.88</td></tr>
             </tbody>
           </table>
-          <p>In the five scenarios, the report records 0 user corrections and 0 unintended paths. The DTO's independent checks ran after the timed interval. The work scenarios include an independent <code>npm test</code> in that interval; the planned rerun includes a 2 s fixture delay.</p>
-          <a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/cutover-report.md">Cutover report and full conditions <span aria-hidden="true">↗</span></a>
+          <p>For the account changes, we checked the results independently after stopping the timer. The last two tasks include a separate <code>npm test</code> run. The final task also includes a planned two-second delay.</p>
+          <p>Across all five tasks, we recorded no user corrections or changes to unintended files.</p>
+          <a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/cutover-report.md">Read the full test report ↗</a>
         </details>
       </div>
     </section>
