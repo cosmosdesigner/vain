@@ -32,13 +32,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap util-linux
-          /usr/bin/bwrap --help | grep -F -- --disable-userns
-          # Ubuntu's AppArmor userns policy: permit the distribution bwrap binary,
-          # not unprivileged user namespaces globally. The runtime still probes.
-          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
-            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
-              'profile vain-ci-bwrap /usr/bin/bwrap flags=(unconfined) { userns, }' |
-              sudo apparmor_parser -r
+          /usr/bin/bwrap --version
+          bwrap_help="$(/usr/bin/bwrap --help)"
+          grep -F -- --disable-userns <<< "$bwrap_help"
+          # Use Ubuntu's scoped profile for namespace and loopback setup. Do not
+          # compete with another attachment for /usr/bin/bwrap or change the sysctl.
+          userns_policy=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -r "$userns_policy" ] && [ "$(cat "$userns_policy")" = 1 ]; then
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+            if [ ! -f "$profile" ]; then
+              sudo apt-get install -y apparmor-profiles
+            fi
+            # Ubuntu 24.04 ships this as an extra profile; newer images may include it in /etc.
+            if [ ! -f "$profile" ]; then
+              profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            fi
+            test -r "$profile"
+            sudo apparmor_parser -r "$profile"
+            test "$(cat "$userns_policy")" = 1
           fi
       - name: Compile the Windows SDK helper and ConPTY fixture
         if: runner.os == 'Windows'
@@ -47,10 +58,9 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'MSVC not found' }
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          $script = Join-Path $PWD 'scripts\build-windows-helper.ps1'
-          & cmd.exe /d /s /c "`"`"$vcvars`" && pwsh -NoProfile -File `"$script`" -WithTests`""
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          & ./scripts/build-windows-helper.ps1 -WithTests
       - name: Build, typecheck and pack real artifacts
         shell: pwsh
         run: |
@@ -159,7 +169,9 @@ jobs:
             const workspace = join(root, "workspace");
             await mkdir(workspace);
             const { database } = await openDailyConfig(join(root, "state"), workspace);
-            const options = { workspace, database, profile: { kind: "personal", commands: "disabled", approveWrites: true } };
+            const model = "fixture";
+            const options = { workspace, database, profile: { kind: "personal", commands: "disabled", approveWrites: true },
+              modelBudgets: { [model]: { contextTokens: 16000, reserveTokens: 1000 } } };
             const sessionId = "installed-crash";
             // Exit abruptly at the persisted approval boundary, without closing the application.
             const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
@@ -168,7 +180,7 @@ jobs:
               const provider = new ScriptedProvider([[{ type: "tool-call", name: "write", callId: "create-once",
                 argumentsRaw: JSON.stringify({ path: "note.txt", content: "recovered once" }) }, { type: "complete" }]]);
               const app = await createCodingApplication({ ...${JSON.stringify(options)}, provider });
-              await app.runTurn({ sessionId: ${JSON.stringify(sessionId)}, model: "fixture",
+              await app.runTurn({ sessionId: ${JSON.stringify(sessionId)}, model: ${JSON.stringify(model)},
                 instruction: "Create note.txt with the supplied text.", approve: () => process.exit(73) });
             `], { encoding: "utf8", timeout: 15_000 });
             assert.ifError(child.error);

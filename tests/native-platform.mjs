@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -95,16 +95,26 @@ if (process.platform === "linux") {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(() => server.close());
+    const port = server.address().port;
+    const hostSocket = createConnection({ port, host: "127.0.0.1" });
+    try { await once(hostSocket, "connect"); }
+    finally { hostSocket.destroy(); }
     await writeFile(join(repo, "check.mjs"), `
       import assert from "node:assert/strict";
       import { readdirSync, readFileSync, writeFileSync } from "node:fs";
       import { createConnection } from "node:net";
+      import { networkInterfaces } from "node:os";
       assert.equal(process.cwd(), "/workspace");
       assert.equal(readFileSync("public.txt", "utf8"), "public");
       for (const name of [".ENV.local", "symbolic", "hard", "pipe"]) assert(!readdirSync(".").includes(name));
       for (const path of process.argv.slice(2, 4)) assert.throws(() => readFileSync(path));
       assert.throws(() => writeFileSync("public.txt", "modified"));
       assert.throws(() => writeFileSync("new.txt", "created"));
+      assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
+      const status = readFileSync("/proc/self/status", "utf8");
+      for (const field of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) {
+        assert.match(status, new RegExp("^" + field + ":\\\\s+0+$", "m"));
+      }
       const limits = readFileSync("/proc/self/limits", "utf8");
       for (const [label, soft, hard] of [
         ["Max address space", 17179869184, 17179869184], ["Max cpu time", 30, 31],
@@ -121,7 +131,7 @@ if (process.platform === "linux") {
       console.log("isolated");
     `);
     const result = await prepareCommand(workspace, "restricted", { command: "node",
-      args: ["check.mjs", outer, join(repo, "public.txt"), String(server.address().port), String(process.pid)] })
+      args: ["check.mjs", outer, join(repo, "public.txt"), String(port), String(process.pid)] })
       .execute(AbortSignal.timeout(8000), () => {});
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.match(result.stdout, /isolated/);
