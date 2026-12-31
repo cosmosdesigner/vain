@@ -86,11 +86,19 @@ export class PromptHistory {
 }
 
 export function wrap(text: string, width: number, cursor?: number) {
+  // The initial composer and ordinary short ASCII input fit on one row.
+  // Leave room for an end caret; a full row puts it on the next line.
+  if ((text.length < width || (text.length === width && cursor !== text.length)) && !/[^ -~]/.test(text)) {
+    if (cursor === text.length) return [{ before: text, caret: " ", after: "" }];
+    if (cursor !== undefined && Number.isInteger(cursor) && cursor >= 0 && cursor < text.length) {
+      return [{ before: text.slice(0, cursor), caret: text[cursor], after: text.slice(cursor + 1) }];
+    }
+    return [{ before: text, caret: "", after: "" }];
+  }
   const lines: { before: string; caret: string; after: string }[] = [];
   let before = "", caret = "", after = "", used = 0;
   const flush = () => { lines.push({ before, caret, after }); before = ""; caret = ""; after = ""; used = 0; };
   for (const { index, segment } of segmenter.segment(text)) {
-    const size = stringWidth(segment);
     if (segment === "\n") {
       if (index === cursor) {
         if (used >= width) flush();
@@ -98,6 +106,8 @@ export function wrap(text: string, width: number, cursor?: number) {
       }
       flush();
     } else {
+      const code = segment.charCodeAt(0);
+      const size = segment.length === 1 && code >= 32 && code <= 126 ? 1 : stringWidth(segment);
       if (used > 0 && used + size > width) flush();
       if (index === cursor) caret = segment;
       else if (caret) after += segment;

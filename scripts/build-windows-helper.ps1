@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows SDK and an MSVC Developer PowerShell are required.' }
-$compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
+$compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 [IO.Directory]::CreateDirectory($out) | Out-Null
 $source = Join-Path $PSScriptRoot '..\native\windows\runner.cpp'

@@ -10,12 +10,14 @@ import { localLoginStatus } from "../providers/openai-login.js";
 import { isProfile, openDailyConfig } from "./daily-config.js";
 import { Workspace } from "./workspace.js";
 import { prepareCommand } from "./workspace-command.js";
-import { commandPlatform, hostPlatform, restrictedCandidate, systemExecutable, type CommandMode, type RestrictedStatus } from "./native-platform.js";
+import { commandPlatform, hostPlatform, linuxSandboxNode, restrictedCandidate, systemExecutable,
+  type CommandMode } from "./native-platform.js";
 import { runAddon } from "./addon-runner.js";
 
 type CapabilityStatus = "available" | "unavailable" | "disabled" | "unverified";
 const capability = (status: CapabilityStatus, evidence: string) => ({ status, evidence });
 type Capability = ReturnType<typeof capability>;
+type RestrictedProbe = { status: "probe-passed" | "unavailable"; evidence: string };
 const unverified = (evidence: string) => capability("unverified", evidence);
 const checked = (ok: boolean, passed: string, failed: string) =>
   ok ? capability("available", passed) : capability("unavailable", failed);
@@ -59,21 +61,38 @@ async function scratchChecks(workspace: string, directory: string, mode: Command
     // The Windows helper stages the runtime and checks LPAC before launching the probe.
     const commandTimeout = appContainer ? 12_000 : 1800;
     // Keep probes away from repository data, including runner snapshots.
-    const restricted = await (async (): Promise<RestrictedStatus | undefined> => {
-      if (mode === "disabled") return "disabled";
-      if (!host.backend) return "unsupported";
-      if (!restrictedCandidate(host)) return "unavailable";
+    const failedProbe = (reason: string): RestrictedProbe => ({
+      status: "unavailable", evidence: `${reason} There was no unrestricted fallback.`,
+    });
+    const restricted = await (async (): Promise<RestrictedProbe | undefined> => {
+      if (mode === "disabled" || !host.backend) return;
+      if (!restrictedCandidate(host)) return failedProbe("The trusted restricted runner prerequisites are unavailable.");
       const command = host.probe;
       if (!command) return;
-      const nodeProbe = appContainer && command === "node";
-      // The Windows runner binds this exact name to the current Node runtime, not PATH.
-      if (!nodeProbe && !isAbsolute(command)) return;
-      if (!nodeProbe && !systemExecutable(command)) return "unavailable";
+      const bubblewrap = host.backend === "bubblewrap";
+      // These names are resolved by the adapters to the current runtime, not by host PATH.
+      // The Bubblewrap mount destination exists only inside the sandbox.
+      const nodeProbe = bubblewrap ? command === linuxSandboxNode : appContainer && command === "node";
+      if (!nodeProbe) {
+        if (host.backend !== "sandbox-exec" || !isAbsolute(command)) return;
+        if (!systemExecutable(command)) return failedProbe("The trusted restricted smoke executable is unavailable.");
+      }
+      const signal = AbortSignal.timeout(bubblewrap ? 8000 : commandTimeout);
       try {
         const result = await prepareCommand(fixture, "restricted", { command, args: nodeProbe ? ["--version"] : [] })
-          .execute(AbortSignal.timeout(commandTimeout), () => {});
-        return result.ok && (!nodeProbe || isNodeVersion(result.stdout)) ? "probe-passed" : "unavailable";
-      } catch { return "unavailable"; }
+          .execute(signal, () => {});
+        if (!result.ok) {
+          if (signal.aborted || result.code === "command_timeout") return failedProbe("The restricted smoke probe timed out.");
+          if (result.code === "sandbox_unavailable") return failedProbe("The restricted runner did not confirm sandbox setup.");
+          return failedProbe("The trusted restricted smoke command failed.");
+        }
+        if (nodeProbe && !isNodeVersion(result.stdout)) return failedProbe("The restricted Node version did not match the host runtime.");
+        return { status: "probe-passed", evidence: nodeProbe
+          ? "The restricted runner confirmed the current Node runtime with --version in a disposable workspace."
+          : "The restricted runner executed a trusted smoke command in a disposable workspace." };
+      } catch {
+        return failedProbe(signal.aborted ? "The restricted smoke probe timed out." : "The trusted restricted smoke command failed.");
+      }
     })();
     let personal: boolean | undefined;
     if (mode === "personal" && host.personal) {
@@ -213,7 +232,7 @@ export async function doctor(workspace: string, directory: string, requestedProf
   ]);
   const disabled = capability("disabled", "Commands are disabled by the active profile.");
   const noScratch = unverified("A disposable workspace outside user workspace and state was not available.");
-  const restricted = commandMode === "disabled" ? "disabled" : !host.backend ? "unsupported" : scratch?.restricted ?? "unavailable";
+  const restricted = commandMode === "disabled" ? "disabled" : !host.backend ? "unsupported" : scratch?.restricted?.status ?? "unavailable";
   capabilities.fileInspection = scratch?.fileInspection ?? noScratch;
   capabilities.editing = scratch?.editing ?? noScratch;
   capabilities.quickJSIsolation = quickJS;
@@ -223,9 +242,7 @@ export async function doctor(workspace: string, directory: string, requestedProf
     : restricted === "unsupported" ? capability("unavailable", "The host declares no restricted backend.")
     : !scratch ? noScratch
     : !scratch.restricted ? unverified("The host supplied no trusted smoke command.")
-    : checked(restricted === "probe-passed",
-      "The restricted runner executed a trusted smoke command in a disposable workspace.",
-      "No trusted restricted smoke command passed; there was no unrestricted fallback.");
+    : capability(restricted === "probe-passed" ? "available" : "unavailable", scratch.restricted.evidence);
   capabilities.commandExecution = commandMode !== "personal" ? capabilities.restrictedExecution
     : !host.personal ? capability("unavailable", "The host does not support personal commands.")
     : scratch?.personal === undefined ? noScratch : checked(scratch.personal,

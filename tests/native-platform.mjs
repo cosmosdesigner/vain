@@ -78,10 +78,36 @@ test("native restricted capability is checked, never inferred from an executable
     assert.equal(result.code, "command_unavailable");
     assert.equal(result.exitCode, null);
   }
-  assert.equal(report.commands.restrictedStatus, "probe-passed", JSON.stringify(report.commands));
+  const { restrictedExecution } = report.capabilities;
+  assert.equal(report.commands.restrictedStatus, "probe-passed", restrictedExecution.evidence);
+  assert.equal(restrictedExecution.status, "available");
+  if (process.platform === "linux" || process.platform === "win32") {
+    assert.match(restrictedExecution.evidence, /current Node runtime with --version/);
+  }
 });
 
 if (process.platform === "linux") {
+  test("bwrap runs the mounted Node version probe and doctor rejects a version mismatch", async t => {
+    const { root, repo, state, workspace } = await fixture(t);
+    const result = await prepareCommand(workspace, "restricted", { command: "/vain-runtime/node", args: ["--version"] })
+      .execute(AbortSignal.timeout(8000), () => {});
+    assert.equal(result.ok, true, `Restricted version probe: ${result.code ?? "unknown failure"}`);
+    assert.equal(result.stdout.trim(), process.version);
+
+    // Keep the real sandbox and runtime; change only the expected version for the negative check.
+    const version = Object.getOwnPropertyDescriptor(process, "version");
+    Object.defineProperty(process, "version", { value: `${process.version}-different` });
+    try {
+      const report = await doctor(repo, state, "work");
+      assert.equal(report.commands.restrictedStatus, "unavailable");
+      assert.deepEqual(report.capabilities.restrictedExecution, {
+        status: "unavailable",
+        evidence: "The restricted Node version did not match the host runtime. There was no unrestricted fallback.",
+      });
+      assert.ok(!JSON.stringify(report).includes(root));
+    } finally { Object.defineProperty(process, "version", version); }
+  });
+
   test("bwrap runs from a filtered, read-only snapshot with isolated network and PID namespace", async t => {
     const { root, repo, workspace } = await fixture(t);
     const outer = join(root, "outside.txt");

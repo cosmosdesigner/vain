@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { Worker } from "node:worker_threads";
-import { linuxResourceLimiter, linuxSandbox, systemExecutable } from "./native-platform.js";
+import { linuxResourceLimiter, linuxSandbox, linuxSandboxNode, systemExecutable } from "./native-platform.js";
 
 async function snapshotWorker(root: string, directory: string, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -69,7 +69,7 @@ export async function linuxRestrictedLaunch(root: string, directory: string, com
       argv: ["--as=17179869184:17179869184", "--cpu=30:31", "--nofile=256:256", "--fsize=16777216:16777216",
         "--core=0:0", "--", linuxSandbox,
         "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-        "--info-fd", "3", ...runtime, "--ro-bind", node, "/vain-runtime/node",
+        "--info-fd", "3", ...runtime, "--ro-bind", node, linuxSandboxNode,
         "--dev", "/dev", "--proc", "/proc", "--remount-ro", "/proc", "--remount-ro", "/dev",
         "--ro-bind", snapshot, "/workspace", "--remount-ro", "/",
         "--chdir", join("/workspace", cwd), "--", command, ...args],

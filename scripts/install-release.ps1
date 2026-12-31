@@ -6,7 +6,7 @@ param(
   [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
-$node = (Get-Command node.exe -CommandType Application).Source
+$node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $driver = Join-Path $PSScriptRoot 'release-artifacts.mjs'
 & $node -e 'if (Number.parseInt(process.versions.node,10) < 24) process.exit(1)'
 if ($LASTEXITCODE -ne 0) { throw 'Vain requires Node.js >=24.' }

@@ -8,6 +8,7 @@ export const hostPlatform = process.platform;
 export const macSandbox = "/usr/bin/sandbox-exec";
 export const linuxSandbox = "/usr/bin/bwrap";
 export const linuxResourceLimiter = "/usr/bin/prlimit";
+export const linuxSandboxNode = "/vain-runtime/node";
 export const restrictedExecutionTimeoutMs = 60_000;
 export const windowsRunner = fileURLToPath(new URL("../native/windows/vain-runner.exe", import.meta.url));
 
@@ -32,7 +33,7 @@ export function commandPlatform(platform = hostPlatform) {
   };
   if (platform === "linux") return {
     backend: "bubblewrap" as const, candidate: linuxSandbox, personal: true, addonProcesses: false,
-    probe: "/usr/bin/true", guidance: "Install system Bubblewrap with --disable-userns support and util-linux prlimit, and allow Bubblewrap's namespaces (including under AppArmor).",
+    probe: linuxSandboxNode, guidance: "Install system Bubblewrap with --disable-userns support and util-linux prlimit, and allow Bubblewrap's namespaces (including under AppArmor).",
   };
   if (platform === "win32") return {
     backend: "appcontainer" as const, candidate: windowsRunner, personal: true, addonProcesses: false,

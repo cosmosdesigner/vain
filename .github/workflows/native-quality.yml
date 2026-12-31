@@ -100,6 +100,14 @@ jobs:
           $prefix = Join-Path $root 'vain prefix'
           $repo = Join-Path $root 'vain workspace'
           $state = Join-Path $root 'vain state'
+          # Exercise duplicate Application matches without introducing another executable.
+          $firstNode = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $nodeAlias = Join-Path $root 'vain node alias'
+          New-Item -ItemType Junction -Path $nodeAlias -Target (Split-Path -LiteralPath $firstNode) | Out-Null
+          $env:PATH += ";$nodeAlias"
+          if (@(Get-Command node.exe -CommandType Application -All -ErrorAction Stop).Count -lt 2) {
+            throw 'The Windows install smoke requires two Node Application matches'
+          }
           New-Item -ItemType Directory -Path $repo | Out-Null
           & $installer -Prefix $prefix -Sdk
           $bin = Join-Path $prefix 'node_modules\.bin\vain.cmd'
@@ -108,7 +116,8 @@ jobs:
           $env:VAIN_TEST_BUILD = Join-Path $prefix 'node_modules\vain\build'
           node --test tests/native-platform.mjs tests/doctor-platform.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $node = (Get-Command node.exe -CommandType Application).Source
+          $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          if ($node -ne $firstNode) { throw 'Node Application resolution did not preserve PATH precedence' }
           $cli = Join-Path $env:VAIN_TEST_BUILD 'terminal\cli.js'
           & .\build\native\windows\conpty-smoke.exe $node $cli $repo $state
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

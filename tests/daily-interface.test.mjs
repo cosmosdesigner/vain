@@ -633,6 +633,21 @@ test("editor preserves graphemes, caret across wrap, and strips terminal control
   assert.equal(printable("A\x1b[2J\x07B\u202e"), "A[2JB");
 });
 
+test("composer wraps printable ASCII without changing caret placement", () => {
+  assert.deepEqual(wrap("", 8, 0), [{ before: "", caret: " ", after: "" }]);
+  assert.deepEqual(wrap("x", 8, 1), [{ before: "x", caret: " ", after: "" }]);
+  assert.deepEqual(wrap("a b", 3, 1), [{ before: "a", caret: " ", after: "b" }]);
+  assert.deepEqual(wrap("ab", 2, 2), [
+    { before: "ab", caret: "", after: "" }, { before: "", caret: " ", after: "" },
+  ]);
+  assert.deepEqual(wrap("a\nb", 3), [
+    { before: "a", caret: "", after: "" }, { before: "b", caret: "", after: "" },
+  ]);
+  assert.deepEqual(wrap("a😃", 2), [
+    { before: "a", caret: "", after: "" }, { before: "😃", caret: "", after: "" },
+  ]);
+});
+
 test("transcript joins an older call with its persisted result and expands full output", () => {
   const t = new Transcript();
   const ids = { sessionId: "s", turnId: "t", callId: "c" };
