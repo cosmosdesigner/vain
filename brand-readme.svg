@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" role="img" aria-label="Vain">
+  <rect width="1200" height="220" fill="#10120F"/>
+  <g transform="translate(52 60)"><path fill-rule="evenodd" d="M0 0H34L57 68 80 0H90L56 100H34Z M96 0H106L72 100H62Z M112 0H122L88 100H78Z M94 100L128 0H168L202 100H169L164 82H131L126 100Z M137 60H158L147.5 23Z M207 0H238V100H207Z M247 100V0H278L314 53V0H344V100H314L277 46V100Z M353 77H405V100H353Z" fill="#C6FF00"/></g>
+  <g transform="translate(705 -10) skewX(-19)" fill="#C6FF00">
+    <rect width="81" height="240"/>
+    <rect x="101" width="21" height="240"/>
+    <rect x="142" width="21" height="240"/>
+    <rect x="183" width="21" height="240"/>
+    <rect x="224" width="81" height="240"/>
+    <rect x="325" width="21" height="240"/>
+    <rect x="366" width="21" height="240"/>
+    <rect x="407" width="21" height="240"/>
+    <rect x="448" width="81" height="240"/>
+  </g>
+</svg>

@@ -1,113 +1,140 @@
-# Vain
+[![Vain](brand-readme.svg)](https://cosmosdesigner.github.io/vain/)
 
-```text
-                                                                                                           
-                                                                                                          
-                                                                                                          
-                                                                                                          
-                                                                                                          
-                                                                                                          
-                                                                                                          
-                                                                                                          
-                                                                  .                                       
-                                                            .   .:                                        
-                                                                 :: :-::=:                                
-                                                                 .==    -=                                
-                                                                        *:                                
-                                                                        -===:     :*####:                 
-                                                                            :+-  .##*:::                  
-                     .. .:       .                                           ==  =##.                     
-                          :::::: .              .:-::.             .+#######+++.:##=                      
-                       ...     .-=      :++===**=:::=+##*-.      -##*:    :=*#####=                       
-                                 .+.  =+:  +#-       :+###########=                                       
-                            .      =+=..:**:      :*#=.      .:.                                          
-                      :::..:-::--=======:      :=*+.                                                      
-                   .:.     :.                :*+:                                                         
-                  ..    .::                 =*                                                            
-                                           ==                                                             
-                                         .*:                                                              
-                                        :+                                                                
-                                       :=.                                                                
-                         ....:::=-::::::                                                                  
-                         .::   .:                                                                         
-                        :      : .                                                                        
-                       .:                                                                                 
-                        .     .                                                                           
-                                                                                                          
-                                                                                                          
+# An AI coding agent that runs locally
+
+Vain works in your terminal. Ask where your app checks a password, plan a fix,
+or review a change before you commit it. With a local [Ollama](https://ollama.com/)
+model, you can get started without a cloud account or a paid API key.
+
+[Try the interactive demo](https://cosmosdesigner.github.io/vain/#demo) ·
+[Quick start](#quick-start) ·
+[Explore the SDK](https://cosmosdesigner.github.io/vain/sdk.html) ·
+[Terminal guide](daily-interface.md)
+
+## Fix a failing login test
+
+Imagine a test that passed last year and now fails every time. You ask Vain
+to investigate. It finds a fixed expiry date in the test token and suggests
+making the token valid for one hour from the start of each run.
+
+```diff
+- expiresAt: 1704067200000
++ expiresAt: Date.now() + 3_600_000
 ```
 
-**A local-first coding agent for the terminal.**
-
-Vain routes coding work to eligible local or explicitly permitted remote models,
-keeps a durable record of each turn, and asks before sensitive operations. It
-works in an existing workspace without requiring a Git repository, a hosted
-service, or an add-on runtime.
-
-> The name is a nod to a vein: a branching path that carries work through the
-> system. The diagram is deliberately text-only, so it renders in any terminal.
-
-## What it does
-
-- **One conversation, multiple backends.** Use Ollama or llama-server locally;
-  optionally configure the OpenAI adapter for cloud inference in `personal` or `work`.
-- **Capability-aware routing.** Auto chooses only models whose recorded
-  capabilities and context budget fit the task. A pin selects a candidate but
-  does not bypass eligibility checks.
-- **You stay in control.** Operations with side effects require approval.
-  Remote inference is disabled by default and normally requires per-request consent
-  when enabled for `personal` or `work`. Local mode does not allow it.
-- **Durable sessions.** Turns, tool activity and edits are journaled in SQLite.
-  Browse saved sessions, inspect technical history and recover unfinished work.
-- **A focused terminal UI.** Draft multiline prompts, queue follow-ups, inspect
-  tool output and changes, and use keyboard or supported pointer scrolling.
-- **Bounded add-ons.** Optional local bundles run in a restricted QuickJS
-  worker and access the workspace only through the broker and granted scopes.
+Applying the edit and running the test are separate decisions. If you decline
+`npm test`, the edit stays in place and the fix is still unverified.
+[Try both decisions in the simulation](https://cosmosdesigner.github.io/vain/#demo)
+without touching your files.
 
 ## Quick start
 
-### Requirements
+You need **Node.js 24+**, **pnpm 10**, Git to clone Vain, and an interactive
+POSIX terminal. Your own project can be any folder, even without Git.
 
-- Node.js **24 or newer**
-- pnpm 10
-- An interactive POSIX terminal
+> **Running commands** requires macOS with a working `sandbox-exec`.
+> If the sandbox is unavailable, Vain blocks restricted commands.
 
-Restricted command execution requires macOS `sandbox-exec`; Vain has no
-unrestricted fallback when that sandbox is unavailable.
-
-### Build from source
+### 1. Build Vain
 
 ```sh
 git clone https://github.com/cosmosdesigner/vain.git
 cd vain
 pnpm install --frozen-lockfile
 pnpm run build
-node build/terminal/cli.js --help
+VAIN_CLI="$PWD/build/terminal/cli.js"
+node "$VAIN_CLI" --help
 ```
 
-Run Vain from the workspace you want it to work in:
+### 2. Open your project
+
+In the same terminal, replace the example path with your project folder.
 
 ```sh
 cd /path/to/your/project
-node /path/to/vain/build/terminal/cli.js
+node "$VAIN_CLI"
 ```
 
-Or install the package's `vain` executable and run `vain` in that workspace.
-See [Local release and installation](release.md) for the versioned release
-workflow.
+Prefer a permanent `vain` command? Follow the [installation guide](release.md#install).
 
-### Start with an installed Ollama model
+### 3. Ask your first question
 
-Start Ollama with a model already installed, run `vain` in your workspace and
-open `/models` (Ctrl+T). Select an installed model and send a prompt. No JSON or
-profile choice is required. Vain does not download models. Discovery is local;
-it does not certify tool support. The selection applies to this launch.
+Start Ollama with a model already installed. Inside Vain, type `/models`
+or press **Ctrl+T** and choose the model for this session. Then try:
 
-An unbound workspace starts in local mode: no cloud or add-ons, commands require
-approval and the restricted runner has no unrestricted fallback. Optional
-`personal` and `work` profiles are available from `/profile` or via `--profile`.
+> Where does this project start? Show me the entry file and explain what it loads.
 
-### Configure a catalogue or an optional profile
+Vain discovers installed models on demand. It never downloads one for you.
+Discovery alone cannot tell you whether a model can use tools. If it can chat
+but cannot read a file, check its capabilities in `/models`.
+
+## Choose how much Vain can do
+
+Type `/mode` to choose a mode. Ask, Plan and Review can inspect your project.
+Switch to Code when you want Vain to make edits or run commands.
+
+| Mode | Try asking |
+| --- | --- |
+| `/mode ask` | Where do we check whether a login token has expired? |
+| `/mode plan` | How would you test expired tokens without relying on the current date? |
+| `/mode code` | Fix the login test and run it. |
+| `/mode review` | Check whether the fix still covers expired tokens. |
+
+Use `/changes` to inspect edits and `/tools` to see command output.
+Vain saves session history in SQLite. Open `/sessions` to revisit a conversation
+or `/resume` to continue an unfinished turn. If a command was interrupted,
+check its outcome before deciding whether to run it again.
+
+## Where does my code go?
+
+**Local mode** is the default for a new workspace. It uses local models
+through Ollama or llama-server. Cloud inference and add-ons are off.
+Vain keeps configuration and session history in `~/.vain` by default.
+
+**Personal and work profiles** keep separate sessions and add-on permissions.
+Use `/profile` to bind a workspace. Vain remembers the choice.
+Remote inference through OpenAI or OpenRouter requires explicit configuration.
+At the default permission level, you review the destination and outgoing
+context before each send. That context can include code and tool output.
+
+## How add-ons work
+
+The bundled `vain-docs` add-on can turn a TypeScript file into a Markdown
+draft. In a personal or work profile, open `/addons`, choose **Browse bundled
+add-ons · offline** and review the requested read access before installing.
+
+- **The SDK** lets the author describe the tool, its inputs and the access it needs.
+- **The host** checks your profile’s grants and workspace rules before sharing a file.
+- **The worker** runs the add-on in isolation. For `vain-docs`, the result is a draft you can review. It leaves the source file untouched.
+
+[Follow this example through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html#use)
+or [build an add-on](add-ons.md).
+
+## Terminal and configuration reference
+
+<details>
+<summary>Keyboard shortcuts and everyday commands</summary>
+
+| Action | Key or command |
+|---|---|
+| Send prompt / queue a follow-up | `Enter` |
+| Add a line to the draft | `Ctrl+J` or `Alt+Enter` |
+| Choose a model / return to Auto | `Ctrl+T`, `/models`, `/pin KEY`, `/auto` |
+| Browse saved sessions / resume | `Ctrl+R`, `/sessions`, `/resume` |
+| Inspect technical history / tools / edits | `/details`, `Ctrl+D` or `/tools`, `/changes` |
+| Continue a paused queue / drop its oldest item | `/go`, `/drop` |
+| Allow or deny an approval | `Ctrl+Y`, `Ctrl+N` |
+| Show all shortcuts | `/help` |
+| Exit | `/quit` or `Ctrl+C` when idle |
+
+Use `vain --help` for startup options. Full UI behavior, configuration details,
+profiles, approvals and recovery are documented in
+[Vain daily interface](daily-interface.md).
+
+</details>
+
+<details>
+<summary>Local model catalogue and profiles</summary>
 
 Vain keeps configuration and session state in a private `~/.vain` directory,
 outside the workspace. For an explicit catalogue, start with the example:
@@ -134,7 +161,55 @@ The binding is remembered; Vain will not silently switch it later. Local-mode
 sessions are kept separate from both profiles. Use `--state-dir DIR` if you want
 a different private state directory.
 
-## OpenAI sign-in (optional)
+</details>
+
+<details>
+<summary>How Vain selects a model</summary>
+
+Treat an installed or listed model as **discovered**. A successful response or
+synthetic function round trip establishes **protocol compatibility** for the
+operation tested, not coding ability. **Task validation** is operator evidence for
+specific capabilities (`read`, `edit`, `run`). Auto filters by those capabilities
+and effective context, then prefers a usable local model (keeping the previous
+eligible local route where possible). A pin never falls back to another model.
+
+When recording a real evaluation in the catalog's `evidence` field or a linked
+sanitized report, record the date, Vain and runtime versions, model ID/digest,
+template, profile, effective context and response reserve, `think` setting (if
+applicable), fixture, results and any failures. Record time to first output and
+generation rate separately when measured. Start with an already installed Ollama
+model; measure llama-server and Splash separately. Do not copy fixture results
+into a production catalog or interpret user-set context as a verified limit.
+
+Transport failures do not move an active turn to another destination or
+replay tools. If failures recur, review `/models` and choose a different route
+explicitly at the next turn boundary. No model is downloaded automatically.
+
+</details>
+
+<details>
+<summary>Permission levels and approval prompts</summary>
+
+Use `/permissions` in the TUI. The tier applies to this launch and resets to 2
+on restart or when binding a workspace to a profile.
+
+- `/permissions 2` (default): review every remote send, commands and any
+  writes requiring approval under the active profile.
+- `/permissions 1`: approve a remote destination and model once for the current
+  conversation, including subsequent prompts, history and tool results. Tool
+  prompts are unchanged. Changing conversation, reconnecting, changing ChatGPT
+  settings or selecting a tier clears the remembered approval.
+- `/permissions 0` (YOLO): after confirmation, automatically approve eligible
+  remote sends, commands and writes across conversations. Commands may change
+  files or run programs without further notice. Only use in trusted workspaces.
+
+No tier enables a blocked destination, disables sandboxing, grants add-on scopes
+or retries a command with an unknown outcome without a decision.
+
+</details>
+
+<details>
+<summary>OpenAI sign-in and tool support</summary>
 
 OpenAI is an optional remote backend. In the TUI, bind the workspace to
 `personal`, then use `/chatgpt` to enable remote inference and enter or generate
@@ -222,7 +297,10 @@ Credentials are separate from configuration, journals and diagnostic output; do
 not copy them into the repository or share them. Offline fixtures do not validate
 a live ChatGPT account, plan, browser callback or production Keychain behavior.
 
-## OpenRouter (optional)
+</details>
+
+<details>
+<summary>OpenRouter configuration</summary>
 
 OpenRouter is an optional remote backend that runs through your own API key;
 there is no OAuth or browser sign-in. Bind the workspace to `personal` or
@@ -276,64 +354,10 @@ Cloud inference is disabled by default; like ChatGPT, reviewing the actual
 outbound request before each send at the default permission tier remains your
 responsibility.
 
-### Model evidence and route changes
+</details>
 
-Treat an installed or listed model as **discovered**. A successful response or
-synthetic function round trip establishes **protocol compatibility** for the
-operation tested, not coding ability. **Task validation** is operator evidence for
-specific capabilities (`read`, `edit`, `run`). Auto filters by those capabilities
-and effective context, then prefers a usable local model (keeping the previous
-eligible local route where possible). A pin never falls back to another model.
-
-When recording a real evaluation in the catalog's `evidence` field or a linked
-sanitized report, record the date, Vain and runtime versions, model ID/digest,
-template, profile, effective context and response reserve, `think` setting (if
-applicable), fixture, results and any failures. Record time to first output and
-generation rate separately when measured. Start with an already installed Ollama
-model; measure llama-server and Splash separately. Do not copy fixture results
-into a production catalog or interpret user-set context as a verified limit.
-
-Transport failures do not move an active turn to another destination or
-replay tools. If failures recur, review `/models` and choose a different route
-explicitly at the next turn boundary. No model is downloaded automatically.
-
-## Permission tiers
-
-Use `/permissions` in the TUI. The tier applies to this launch and resets to 2
-on restart or when binding a workspace to a profile.
-
-- `/permissions 2` (default): review every remote send, commands and any
-  writes requiring approval under the active profile.
-- `/permissions 1`: approve a remote destination and model once for the current
-  conversation, including subsequent prompts, history and tool results. Tool
-  prompts are unchanged. Changing conversation, reconnecting, changing ChatGPT
-  settings or selecting a tier clears the remembered approval.
-- `/permissions 0` (YOLO): after confirmation, automatically approve eligible
-  remote sends, commands and writes across conversations. Commands may change
-  files or run programs without further notice. Only use in trusted workspaces.
-
-No tier enables a blocked destination, disables sandboxing, grants add-on scopes
-or retries a command with an unknown outcome without a decision.
-
-## Everyday controls
-
-| Action | Key or command |
-|---|---|
-| Send prompt / queue a follow-up | `Enter` |
-| Add a line to the draft | `Ctrl+J` or `Alt+Enter` |
-| Choose a model / return to Auto | `Ctrl+T`, `/models`, `/pin KEY`, `/auto` |
-| Browse saved sessions / resume | `Ctrl+R`, `/sessions`, `/resume` |
-| Inspect technical history / tools / edits | `/details`, `Ctrl+D` or `/tools`, `/changes` |
-| Continue a paused queue / drop its oldest item | `/go`, `/drop` |
-| Allow or deny an approval | `Ctrl+Y`, `Ctrl+N` |
-| Show all shortcuts | `/help` |
-| Exit | `/quit` or `Ctrl+C` when idle |
-
-Use `vain --help` for startup options. Full UI behavior, configuration details,
-profiles, approvals and recovery are documented in
-[Vain daily interface](daily-interface.md).
-
-## Safety and execution model
+<details>
+<summary>Execution safeguards and add-on permissions</summary>
 
 - Ordinary startup does not contact a provider, scan a repository or start an
   add-on runtime.
@@ -356,7 +380,11 @@ The [optional Git add-on](addons/vain-git/README.md) is a standalone SDK 1.1
 example for macOS. Install it from `/addons` in either profile to enable
 five sandboxed local queries without per-query prompts.
 
+</details>
+
 ## Development
+
+Run these commands from the Vain checkout.
 
 ```sh
 pnpm run typecheck
@@ -376,7 +404,8 @@ See [the acceptance matrix](acceptance-matrix.md) and
 [development plan](coding-harness-development-plan.md) for project status and
 design context.
 
-### Offline quality gate
+<details>
+<summary>Run the offline quality gate on macOS</summary>
 
 On macOS, with Node 24, pnpm, Python 3 and the checkout's dependencies already
 available, run one command from the repository root:
@@ -424,7 +453,9 @@ builds, credentials, real configuration/state and unrelated workspace files.
 Do not put private data in public source inputs. The gate removes its temporary
 workspace on completion.
 
-## Project documentation
+</details>
+
+## Further reading
 
 - [Daily interface and configuration](daily-interface.md)
 - [Installable add-ons and SDK](add-ons.md)
@@ -432,6 +463,7 @@ workspace on completion.
 - [Experimental headless runtime](release.md#experimental-headless-runtime)
 - [Runtime pilot](runtime-pilot.md)
 - [Acceptance matrix](acceptance-matrix.md)
+- [Terminal benchmarks and test conditions](cutover-report.md)
 
 ## License
 
