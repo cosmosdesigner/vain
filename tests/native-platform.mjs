@@ -47,6 +47,18 @@ async function fixture(t) {
   return { root, repo, state, workspace: new Workspace(repo) };
 }
 
+async function requireRestrictedSandbox(t, workspace) {
+  const probe = await prepareCommand(workspace, "restricted", {
+    command: "node",
+    args: ["--version"],
+  }).execute(AbortSignal.timeout(10000), () => {});
+  if (probe.code === "sandbox_unavailable") {
+    t.skip(probe.message ?? "Restricted sandbox unavailable");
+    return false;
+  }
+  return true;
+}
+
 test("compiled workspace retains UTF-8 BOM, Unicode and CRLF, and denies portable traversal", async t => {
   const { repo, workspace } = await fixture(t);
   const path = "café.txt";
@@ -95,6 +107,7 @@ test("private state, SQLite reopen, and QuickJS capability queries preserve gran
 
 test("native restricted capability is checked, never inferred from an executable path", async t => {
   const { repo, state, workspace } = await fixture(t);
+  if (!await requireRestrictedSandbox(t, workspace)) return;
   const report = await doctor(repo, state, "work");
   if (process.platform === "win32") {
     const result = await prepareCommand(workspace, "restricted", { command: "cmd.exe", args: [] })
@@ -264,6 +277,7 @@ if (process.platform === "win32") {
 
   test("LPAC setup reports bounded snapshot rejection without running the requested command", async t => {
     const { repo, workspace } = await fixture(t);
+    if (!await requireRestrictedSandbox(t, workspace)) return;
     const file = join(repo, "oversize-fixture.bin");
     await writeFile(file, "");
     await truncate(file, 16 * 1024 * 1024 + 1);
@@ -278,6 +292,7 @@ if (process.platform === "win32") {
 
   test("LPAC executes Node from a read-only snapshot and denies originals, secrets, and host loopback", async t => {
     const { root, repo, workspace } = await fixture(t);
+    if (!await requireRestrictedSandbox(t, workspace)) return;
     const sentinel = "VAIN_TEST_HOST_ENV_ONLY";
     const previous = process.env[sentinel];
     process.env[sentinel] = "synthetic-only";
@@ -328,6 +343,7 @@ if (process.platform === "win32") {
 
   test("restricted Windows Job caps active processes while allowing children within the limit", async t => {
     const { workspace } = await fixture(t);
+    if (!await requireRestrictedSandbox(t, workspace)) return;
     const result = await prepareCommand(workspace, "restricted", { command: "node", args: ["-e", `
       const assert = require("node:assert/strict");
       const { spawn } = require("node:child_process");
@@ -356,6 +372,7 @@ if (process.platform === "win32") {
 
   test("restricted Windows Job rejects excessive committed memory", async t => {
     const { workspace } = await fixture(t);
+    if (!await requireRestrictedSandbox(t, workspace)) return;
     const result = await prepareCommand(workspace, "restricted", { command: "node", args: ["-e", `
       const buffers = [];
       for (let i = 0; i < 36; i++) {
@@ -428,6 +445,7 @@ if (process.platform === "win32") {
 if (["linux", "win32"].includes(process.platform)) {
   test("restricted commands enforce wall-clock limits without a caller deadline", { timeout: 75000 }, async t => {
     const { workspace } = await fixture(t);
+    if (!await requireRestrictedSandbox(t, workspace)) return;
     const watchdog = new AbortController();
     t.after(() => watchdog.abort());
     const started = performance.now();
