@@ -81,12 +81,19 @@ const cut = (text: string, width: number) => wrap(printable(text).slice(0, width
 const safe = (text: string) => printable(text);
 const commands = [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"];
 
-const wordmark = [
-  "█     █   ▄███▄   █████  █▄   █",
-  "█     █  █     █    █    ██▄  █",
-  "▀█   █▀  █▄▄▄▄▄█    █    █ ▀█ █",
-  " ▀█ █▀   █     █    █    █  ▀██",
-  "  ▀█▀    █     █  █████  █   ▀█",
+// V-Cursor brand mark: two parallel strokes forming a "V" — the left arm in
+// Acid Green, the right in Ghost White — with an Acid Green underscore cursor
+// bar beneath it. Every row is 13 cells wide so the arms and the cursor bar
+// keep one fixed axis when the mark is centered.
+const vCursor: [string, string][] = [
+  ["██", "        ██ "],
+  ["██", "        ██ "],
+  ["███", "      ███ "],
+  ["███", "      ███ "],
+  [" ███", "    ███  "],
+  ["  ███", "  ███   "],
+  ["   ███", "███    "],
+  ["  ▄▄▄▄▄▄▄▄   ", ""],
 ];
 const branches = [
   ["╭──", "/models", "Ctrl+T"],
@@ -99,11 +106,16 @@ const WelcomePanel = memo(function WelcomePanel({ width, height }: { width: numb
   const logo = width >= 34 && height >= (wide ? 7 : 11);
   return <Box width={width} height={height} flexDirection="column" alignItems="center" justifyContent="center">
     <Box flexDirection={wide ? "row" : "column"} alignItems="center">
-      <Box flexDirection="column">
-        {logo ? wordmark.map((line, i) =>
-          <Text key={i} bold color={i < 3 ? theme.accent : theme.signal}>{line}</Text>)
-          : <Text bold color={theme.accent}>V A I N</Text>}
+      {wide && logo ? <Box flexDirection="column" alignItems="center">
+        <Box flexDirection="column">
+          {vCursor.map(([arm, stroke], i) => <Text key={i}>
+            <Text color={theme.accent}>{arm}</Text>{stroke && <Text color={theme.text}>{stroke}</Text>}
+          </Text>)}
+        </Box>
+        <Text bold color={theme.text}>V A I N</Text>
+        <Text color={theme.muted}>Your terminal. Amplified.</Text>
       </Box>
+        : <Text bold color={theme.accent}>V A I N</Text>}
       {height >= 6 && width >= 26 && <Box flexDirection="column" marginTop={wide ? 0 : 1}>
         {branches.map(([edge, command, shortcut], i) =>
           <Text key={command}>
