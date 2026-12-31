@@ -1,0 +1,9 @@
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url("./IBMPlexMono-400.ttf") format("truetype"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 500; font-display: swap; src: url("./IBMPlexMono-500.ttf") format("truetype"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("./IBMPlexSans-400.ttf") format("truetype"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-display: swap; src: url("./IBMPlexSans-600.ttf") format("truetype"); }
+
+.vain { font: 400 1rem/1.5 "IBM Plex Sans", sans-serif; }
+.vain h1 { font: 600 clamp(2.5rem, 7vw, 6.25rem)/1.04 "IBM Plex Sans", sans-serif; letter-spacing: -.04em; }
+.vain :is(code, pre, kbd, samp) { font: 400 1rem/1.5 "IBM Plex Mono", monospace; }
+.vain :is(nav, button) { font: 500 .9375rem/1.4 "IBM Plex Mono", monospace; }
