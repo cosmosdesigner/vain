@@ -394,7 +394,7 @@ ins,.outcome h3,.guide a,.guide code{color:var(--accent)}
 #modes{padding:0;background:var(--ink);color:var(--bg)}
 .features-head{padding-block:52px 30px}
 .features-head h2{margin:0 0 16px}
-.features-head p{font-size:19px}
+.features-head p{font-size:clamp(19px,1.8vw,28px);max-width:65ch;line-height:1.4;letter-spacing:-.02em}
 .feature-nav{display:flex;flex-wrap:wrap;gap:8px 40px;padding-bottom:32px}
 .feature-nav a,.further{display:inline-flex;align-items:center;min-height:44px;font:500 15px var(--mono);text-decoration:none}
 #modes a:hover{text-decoration:underline;color:inherit}
@@ -405,12 +405,18 @@ ins,.outcome h3,.guide a,.guide code{color:var(--accent)}
 #evidence{background:var(--accent)}
 #control{background:var(--bg);color:var(--ink)}
 #control h3 span,#control .feature-label,#control .further{color:var(--accent)}
-.feature{display:grid;grid-template-columns:42% 52%;gap:6%;padding:36px 0 42px;border-top:1px solid #10120f55}
+.feature{display:grid;grid-template-columns:42% 52%;gap:6%;padding:30px 0 20px;border-top:1px solid #10120f55}
 #control .feature{border-color:var(--line)}
 .feature-label,.case>p{font:500 14px/1.5 var(--mono)}
-.feature h4{font-size:clamp(28px,3vw,49px);line-height:1.04;letter-spacing:-.045em;font-weight:600;margin:18px 0 12px;max-width:20ch}
+.feature h4{font-size:clamp(28px,3vw,49px);line-height:1.04;letter-spacing:-.045em;font-weight:600;margin:0 0 12px;max-width:23ch}
 .feature>div>p:not(.feature-label){font-size:clamp(18px,1.42vw,22px);line-height:1.48}
-.case{margin-top:24px}
+.feature-label{margin-bottom:10px}
+.example{margin-top:6px}
+.example summary{display:list-item;width:fit-content;font:500 14px/1.5 var(--mono);min-height:44px;padding:12px 0;color:inherit}
+.example summary:hover{text-decoration:underline}
+.example small{font:400 13px var(--mono)}
+.case{margin-top:6px}
+#control .example summary{color:var(--accent)}
 .case>p{margin-bottom:10px;overflow-wrap:anywhere}
 .case button{border:1px solid currentColor;padding:8px 14px;margin:0 6px 6px 0;font-size:14px}
 .case button:hover{color:inherit;text-decoration:underline}
