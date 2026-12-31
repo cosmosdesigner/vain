@@ -54,7 +54,9 @@ struct Handle {
 struct Container {
   std::wstring name;
   PSID sid = nullptr;
+  PSID capabilitySid = nullptr;
   ~Container() {
+    if (capabilitySid) LocalFree(capabilitySid);
     if (sid) {
       FreeSid(sid);
       DeleteAppContainerProfile(name.c_str());
@@ -167,7 +169,13 @@ bool matchesContainer(HANDLE process, PSID expected, Failure& failure) {
   info.resize(size);
   if (!GetTokenInformation(token.value, TokenCapabilities, info.data(), size, &size))
     return failure.system("token-capabilities");
-  return reinterpret_cast<const TOKEN_GROUPS*>(info.data())->GroupCount == 0 || failure.fail("token-capabilities");
+  const auto capabilities = reinterpret_cast<const TOKEN_GROUPS*>(info.data());
+  if (capabilities->GroupCount != 1) return failure.fail("token-capabilities");
+  LPWSTR text = nullptr;
+  if (!ConvertSidToStringSidW(capabilities->Groups[0].Sid, &text)) return failure.system("token-capabilities");
+  const bool internetClient = std::wstring(text) == L"S-1-15-3-1";
+  LocalFree(text);
+  return internetClient || failure.fail("token-capabilities");
 }
 
 bool hostAlive() {
@@ -603,6 +611,13 @@ bool launch(const Directories& os, const std::wstring& executable, const std::ws
         &job.value, sizeof(job.value), nullptr, nullptr)) return failure.system("attribute-job");
   if (container) {
     capabilities.AppContainerSid = container->sid;
+    SID_AND_ATTRIBUTES capability{};
+    if (container->capabilitySid) {
+      capability.Sid = container->capabilitySid;
+      capability.Attributes = SE_GROUP_ENABLED;
+      capabilities.Capabilities = &capability;
+      capabilities.CapabilityCount = 1;
+    }
     if (!UpdateProcThreadAttribute(attributes.value, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
           &capabilities, sizeof(capabilities), nullptr, nullptr)) return failure.system("attribute-container");
     if (!UpdateProcThreadAttribute(attributes.value, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -735,8 +750,11 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
   if (FAILED(generated)) return failure.com("profile-id", generated);
   if (!StringFromGUID2(id, guid, 40)) return failure.fail("profile-id");
   Container container{L"Vain.Run." + std::wstring(guid + 1, 36)};
+  if (!ConvertStringSidToSidW(L"S-1-15-3-1", &container.capabilitySid))
+    return failure.system("profile-sid");
+  SID_AND_ATTRIBUTES capability{container.capabilitySid, SE_GROUP_ENABLED};
   const auto created = CreateAppContainerProfile(container.name.c_str(), L"Vain restricted run", L"Vain disposable sandbox",
-    nullptr, 0, &container.sid);
+    &capability, 1, &container.sid);
   if (FAILED(created)) { container.sid = nullptr; return failure.com("profile-create", created); }
   if (!container.sid || !IsValidSid(container.sid)) return failure.fail("profile-sid");
   // New staging directory only. Never set an ACL on source, the host Node, or an ancestor.
