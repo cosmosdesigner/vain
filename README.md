@@ -1,31 +1,51 @@
 [![Vain](brand-readme.svg)](https://cosmosdesigner.github.io/vain/)
 
-# An AI coding agent that runs locally
+# AI writes code. Vain verifies the work.
 
-Vain works in your terminal. Ask where your app checks a password, plan a fix,
-or review a change before you commit it. With a local [Ollama](https://ollama.com/)
-model, you can get started without a cloud account or a paid API key.
+Vain is a local-first AI coding agent for your terminal. Review an edit,
+approve a command and see which version of your code passed the test.
+If the file changes again, Vain can tell you when the previous result is out of date.
 
 [Try the interactive demo](https://cosmosdesigner.github.io/vain/#demo) ·
 [Quick start](#quick-start) ·
 [Explore the SDK](https://cosmosdesigner.github.io/vain/sdk.html) ·
 [Terminal guide](daily-interface.md)
 
-## Fix a failing login test
+## Did the fix pass?
 
-Imagine a test that passed last year and now fails every time. You ask Vain
-to investigate. It finds a fixed expiry date in the test token and suggests
-making the token valid for one hour from the start of each run.
+Imagine a login test that fails because its token expired in 2024.
+In Code mode, include the file and the command you want Vain to check
+on a separate line in your request.
+
+```text
+Fix the failing login test.
+Verify auth.test.ts with `npm test`
+```
+
+Vain proposes a change to the test fixture.
 
 ```diff
 - expiresAt: 1704067200000
 + expiresAt: Date.now() + 3_600_000
 ```
 
-Applying the edit and running the test are separate decisions. If you decline
-`npm test`, the edit stays in place and the fix is still unverified.
-[Try both decisions in the simulation](https://cosmosdesigner.github.io/vain/#demo)
-without touching your files.
+You approve the edit. What happens next depends on what Vain observes.
+
+| What happens | What you know |
+| --- | --- |
+| You decline the test run. | The edit remains unverified. |
+| The test passes on the edited file. | The declared check passed for that version. |
+| You change the expiry to 30 minutes. | The earlier result no longer verifies the new edit. |
+| Vain stops before it records the command result. | The outcome is unknown. Inspect the effects before deciding whether to retry. |
+
+Open `/summary` to see the changes and checks recorded for the turn.
+Vain uses the files you explicitly list. A successful command without a
+declared scope does not verify an edit. A passing check cannot establish
+that you tested every dependency or caught every bug.
+
+[Try changing the file after the test passes](https://cosmosdesigner.github.io/vain/#demo)
+or read about [verification](src/core/work-verification.ts) and
+[recovery after a crash](durable-sessions.md).
 
 ## Quick start
 
@@ -59,7 +79,7 @@ Prefer a permanent `vain` command? Follow the [installation guide](release.md#in
 
 ### 3. Ask your first question
 
-Start Ollama with a model already installed. Inside Vain, type `/models`
+Start [Ollama](https://ollama.com/) with a model already installed. No cloud account or paid API key is required for local inference. Inside Vain, type `/models`
 or press **Ctrl+T** and choose the model for this session. Then try:
 
 > Where does this project start? Show me the entry file and explain what it loads.
@@ -97,7 +117,7 @@ Remote inference through OpenAI or OpenRouter requires explicit configuration.
 At the default permission level, you review the destination and outgoing
 context before each send. That context can include code and tool output.
 
-## How add-ons work
+## Who lets an add-on read your code?
 
 The bundled `vain-docs` add-on can turn a TypeScript file into a Markdown
 draft. In a personal or work profile, open `/addons`, choose **Browse bundled
@@ -109,6 +129,13 @@ add-ons · offline** and review the requested read access before installing.
 
 [Follow this example through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html#use)
 or [build an add-on](add-ons.md).
+
+### Embedding Vain in your own app
+
+Use `@vain/sdk` to build a portable add-on. If your application needs to run
+an agent without the terminal, the experimental [headless runtime](release.md#experimental-headless-runtime)
+lets you supply the model, tools and policy. Your app can inspect events,
+handle approvals and distinguish a blocked run from a completed one.
 
 ## Terminal and configuration reference
 
