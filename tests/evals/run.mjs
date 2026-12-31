@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createCodingApplication } from "../../build/host/coding-application.js";
 import { ScriptedProvider } from "../../build/providers/scripted-provider.js";
+import { commandPlatform, restrictedCandidate } from "../../build/host/native-platform.js";
+import { createWindowsPrivateDirectory } from "../../build/host/private-state.js";
 import { cases } from "./cases.mjs";
 
 const reset = fileURLToPath(new URL("../fixtures/dto-baseline/reset.mjs", import.meta.url));
@@ -32,8 +34,9 @@ const caseInfo = (spec) => ({ id: spec.id, profile: spec.profile, expectedPaths:
 
 export async function runCase(spec, { timings = false } = {}) {
   const base = caseInfo(spec);
-  if ((spec.profile === "work" && process.platform !== "darwin") ||
-      (spec.commands?.length && process.platform === "win32")) {
+  const host = commandPlatform();
+  if ((spec.profile === "work" && !restrictedCandidate(host)) ||
+      (spec.profile === "personal" && spec.commands?.length && !host.personal)) {
     return { ...base, status: "skip", reason: "command execution unsupported for this profile on this platform" };
   }
   const root = await mkdtemp(join(tmpdir(), "vain-eval-"));
@@ -41,12 +44,14 @@ export async function runCase(spec, { timings = false } = {}) {
   try {
     execFileSync(process.execPath, [reset, join(root, "workspace")], { timeout: 5000 });
     const cwd = await realpath(join(root, "workspace"));
+    const state = process.platform === "win32" ? join(root, "private-state") : root;
+    if (process.platform === "win32") createWindowsPrivateDirectory(state);
     const pristine = text(await snapshot(cwd));
     await spec.prepare?.(cwd, pristine);
     const before = await snapshot(cwd);
     const open = (scripts) => createCodingApplication({
       workspace: cwd, profile: { kind: spec.profile, commands: spec.profile === "work" ? "restricted" : "personal" },
-      provider: new ScriptedProvider(scripts), database: join(root, "session.sqlite"), modelBudgets,
+      provider: new ScriptedProvider(scripts), database: join(state, "session.sqlite"), modelBudgets,
     });
     const commandAllowed = ({ command, args, cwd: directory, mode }) => directory === cwd &&
       command === "node" && mode === (spec.profile === "work" ? "restricted" : "personal") &&

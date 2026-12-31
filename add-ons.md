@@ -68,6 +68,11 @@ field requests additional grants, independent of `capabilities` read scopes:
 }
 ```
 
+- `host.capability(query)` answers whether the current grant allows the
+  requested operation. Pass `{ type: "read" | "search", path }` or
+  `{ type: "process" | "storage-read" | "storage-write" }`. This is
+  informational only: authorization is checked again on every operation, so the
+  answer never bypasses the live grant.
 - `host.search("notes", "literal")` returns bounded `entries` and `truncated`.
 - `host.storage.get(key)` returns a string or null. `host.storage.set(key, value)`
   persists a non-secret setting immediately, even if a subsequent operation fails.
@@ -77,8 +82,10 @@ field requests additional grants, independent of `capabilities` read scopes:
   on uninstall. Revoking the grant blocks access but does not erase settings.
 - A `processes` entry binds **one exact executable and argument vector** to an
   existing contribution. It runs once before the guest; `host.process()` reads
-  the bounded result, never accepts argv. Requires macOS. The reviewed Git
-  digest alone supports sandboxed queries in either profile without per-call
+  the bounded result, never accepts argv. The process broker is macOS-only:
+  there is no Windows or Linux add-on process, although the QuickJS guest files
+  are portable. The reviewed Git digest alone supports sandboxed queries in
+  either profile without per-call
   approval after granting access at installation. Disabled commands, explicit
   restrictions and revocations still apply. Other packages require `personal` commands,
   an operator rule in `profiles.personal.addonExecutables` matching `addon`,

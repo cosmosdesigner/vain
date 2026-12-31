@@ -1,29 +1,69 @@
 # Vain local release
 
-Requires Node ≥24 and a POSIX terminal. Restricted commands require working
-macOS `sandbox-exec`; there is no unrestricted fallback. Node 26 is the planned
-target runtime; see the cutover report for runtimes actually checked.
+Requires Node.js 24 or later on macOS, Linux or Windows — any terminal, with no
+POSIX requirement. Restricted commands are platform-dependent: macOS uses the
+system `sandbox-exec` (Seatbelt); Linux is experimental and needs Bubblewrap
+(`bwrap`) and `/usr/bin/prlimit`; Windows is experimental, runs natively
+without WSL and supports only the host Node runtime through the compiled
+native helper. If a backend is unavailable, Vain blocks restricted commands;
+there is no unrestricted fallback. The npm registry name `vain` resolves to
+an unrelated project, so install Vain only from the verified release artifacts
+described here, never from a registry lookup.
 
 ## Install
 
-For a generated release directory, the short path is:
+The generated release directory is the trusted directory. It keeps the `vain`
+and `vain-sdk` tarballs, `SHA256SUMS`, `install.sh` and `install.ps1` beside a
+copy of `release-artifacts.mjs`; each installer verifies the artifacts through
+that file before installing, so it must stay alongside them.
+
+On macOS and Linux:
 
 ```sh
 cd /path/to/release
 ./install.sh
 ```
 
-The installer verifies `SHA256SUMS`, requires Node ≥24 and pnpm, and installs
-into `~/.local/vain/<version>` without replacing another launcher. It prints
-the exact executable path and PATH entry. Use `./install.sh --offline` when
-all dependencies are cached, `--sdk` to install the optional add-on SDK too,
-or `--prefix DIR` for a different install location.
+The installer requires Node.js 24 or later and pnpm, and installs into
+`~/.local/vain/current` by default without replacing another launcher. It
+prints the exact executable path and PATH entry. Use `--offline` when all
+dependencies are cached, `--sdk` to install the optional add-on SDK too,
+`--prefix DIR` for a different install location, or `--uninstall` to remove
+the installation; user state is never removed.
+
+On Windows, from PowerShell:
+
+```powershell
+cd C:\path\to\release
+.\install.ps1
+```
+
+The Windows installer defaults to `%LOCALAPPDATA%\Vain\app` and accepts
+`-Offline`, `-Sdk`, `-Prefix DIR` and `-Uninstall`. Windows restricted
+commands require the native runner, which MSVC builds from source:
+
+```powershell
+# From an MSVC Developer PowerShell for the target architecture
+pwsh -File scripts/build-windows-helper.ps1
+```
+
+The script compiles `native/windows/runner.cpp` with `cl.exe` into
+`build/native/windows/vain-runner.exe`: an AppContainer (LPAC) job runner
+with a 60 s deadline, 16 active processes, 512 MiB commit per process and a
+1 GiB job commit. Only the Windows pack includes this helper binary; the
+macOS and Linux packs rely on the system sandbox (`sandbox-exec`, Bubblewrap)
+and ship no helper.
+
+To upgrade, re-run the installer with the same prefix (the default or your
+`--prefix`/`-Prefix` location); it updates that prefix in place and does not
+touch user state.
 
 From the source checkout with the locked development dependencies already
 installed (`pnpm install --frozen-lockfile`), run
 `pnpm run pack:release /absolute/path/to/new-release-dir`. The command compiles
-both packages in fresh staging, without touching existing build outputs. Save both
-tarballs, `SHA256SUMS`, and the generated `install.sh`. Use versioned, separate prefixes for upgrades:
+both packages in fresh staging, without touching existing build outputs. Save
+both tarballs, `SHA256SUMS` and the generated installers. Use versioned,
+separate prefixes for upgrades:
 
 ```sh
 RELEASE=/absolute/path/to/release

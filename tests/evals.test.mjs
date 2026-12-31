@@ -3,11 +3,12 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { cases } from "./evals/cases.mjs";
 import { runCase, runSuite } from "./evals/run.mjs";
+import { commandPlatform, restrictedCandidate } from "../build/host/native-platform.js";
 
 test("offline coding evals pass and produce a repeatable report without timings", async () => {
   const first = await runSuite();
-  const statuses = process.platform === "darwin" ? ["pass", "pass", "pass", "pass", "pass", "pass"]
-    : ["pass", process.platform === "win32" ? "skip" : "pass", "skip", "skip", "pass", "pass"];
+  const restricted = restrictedCandidate() ? "pass" : "skip";
+  const statuses = ["pass", commandPlatform().personal ? "pass" : "skip", restricted, restricted, "pass", "pass"];
   assert.deepEqual(first.results.map(({ status }) => status), statuses, JSON.stringify(first, null, 2));
   assert.deepEqual(await runSuite(), first);
 });

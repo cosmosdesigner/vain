@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { privateSessionFile } from "./private-state.js";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { RunEvent, SessionStore } from "../sdk/index.js";
@@ -92,7 +93,7 @@ export class SqliteSessionStore implements SessionStore {
     try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const info = lstatSync(path);
-    if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o077)) {
+    if (!info.isFile() || info.nlink !== 1 || !privateSessionFile(path, info)) {
       throw new Error("Session database must be a private regular file (0600) in a trusted directory");
     }
     this.db = new DatabaseSync(path);

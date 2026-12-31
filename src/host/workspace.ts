@@ -8,14 +8,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { CodingTool, ToolResult } from "../core/coding-turn.js";
 import { ToolError } from "../core/tool-error.js";
 import { prepareCommand, type CommandMode } from "./workspace-command.js";
-import { sensitivePathName } from "./workspace-path-policy.js";
+import { excludedWorkspaceName, stageName, unsafeWindowsComponent } from "./workspace-path-policy.js";
+import { hostPlatform, windowsRunnerAvailable } from "./native-platform.js";
+import { replaceWindowsWorkspaceFile } from "./workspace-command-windows.js";
 
 const fileLimit = 128 * 1024;
 const excerptLimit = 12 * 1024;
 const resultLimit = 16 * 1024;
-const ignored = new Set([".git", ".hg", ".svn", "node_modules"]);
-const stageName = /^\.vain-patch-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const excluded = (name: string) => ignored.has(name.toLowerCase()) || stageName.test(name) || sensitivePathName.test(name);
 const pathSchema = { type: "string", minLength: 1, maxLength: 1024 };
 const textSchema = { type: "string", maxLength: 24000 };
 const lineSchema = { type: "integer", minimum: 1, maximum: fileLimit + 1 };
@@ -29,10 +28,12 @@ const packageManagers = new Map([
 
 export class Workspace {
   readonly root: string;
+  private readonly rootInfo: import("node:fs").BigIntStats;
 
   constructor(path: string) {
-    this.root = realpathSync(resolve(path));
-    if (!lstatSync(this.root).isDirectory()) fail("invalid_workspace", "Workspace must be a directory");
+    this.root = realpathSync.native(resolve(path));
+    this.rootInfo = lstatSync(this.root, { bigint: true });
+    if (!this.rootInfo.isDirectory()) fail("invalid_workspace", "Workspace must be a directory");
   }
 
   private async inspectInWorker(name: "read" | "search", args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
@@ -60,15 +61,18 @@ export class Workspace {
   }
 
   locate(path: string, allowMissing = false, recoveringCreate = false): string {
-    if (isAbsolute(path) || path.includes("\\") || /[\u0000-\u001f]/u.test(path) || /^[A-Za-z]:/.test(path)) {
+    if (!path.isWellFormed() || isAbsolute(path) || path.includes("\\") || /[\u0000-\u001f]/u.test(path) || /^[A-Za-z]:/.test(path)) {
       fail("outside_workspace", "Expected a workspace-relative path");
     }
     const parts = path.split("/").filter((part) => part !== "." && part !== "");
     let current = this.root;
-    if (realpathSync.native(current) !== current) fail("stale_workspace", "Workspace root changed");
+    const root = lstatSync(current, { bigint: true });
+    if (!root.isDirectory() || root.dev !== this.rootInfo.dev || root.ino !== this.rootInfo.ino ||
+        realpathSync.native(current) !== current) fail("stale_workspace", "Workspace root changed");
     for (const [index, part] of parts.entries()) {
       if (part === "..") fail("outside_workspace", "Parent traversal is not allowed");
-      if (excluded(part)) fail("ignored_path", "Ignored or sensitive path");
+      if (hostPlatform === "win32" && unsafeWindowsComponent(part)) fail("unsafe_path", "Windows path aliases are not allowed");
+      if (excludedWorkspaceName(part)) fail("ignored_path", "Ignored or sensitive path");
       current = join(current, part);
       try {
         const info = lstatSync(current);
@@ -76,6 +80,7 @@ export class Workspace {
           !(recoveringCreate && info.nlink === 2 && index === parts.length - 1))) {
           fail("unsafe_path", "Symbolic and hard links are not allowed");
         }
+        if (realpathSync.native(current) !== current) fail("unsafe_path", "Workspace path resolved through an alias");
         if (index < parts.length - 1 && !info.isDirectory()) fail("invalid_path", "Parent is not a directory");
       } catch (error) {
         if (codeOf(error) !== "ENOENT") throw error;
@@ -92,8 +97,14 @@ export class Workspace {
 
   private text(path: string, links = 1) {
     // O_NONBLOCK prevents a swapped FIFO from indefinitely blocking the turn.
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isFile() || before.nlink !== BigInt(links)) fail("not_regular_file", "Unexpected workspace file type or link count");
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (opened.dev !== before.dev || opened.ino !== before.ino || realpathSync.native(path) !== path) {
+        fail("unsafe_path", "Workspace file changed while opening");
+      }
       const info = fstatSync(fd);
       if (!info.isFile() || info.nlink !== links) fail("not_regular_file", "Unexpected workspace file type or link count");
       if (info.size > fileLimit) fail("file_too_large", `File exceeds ${fileLimit} bytes`);
@@ -197,7 +208,7 @@ export class Workspace {
         const dir = opendirSync(filename);
         try {
           for (let entry; !truncated && (entry = dir.readSync());) {
-            if (excluded(entry.name)) {
+            if (excludedWorkspaceName(entry.name) || (hostPlatform === "win32" && unsafeWindowsComponent(entry.name))) {
               skipped++;
               if (++visited > 1000) truncated = true;
               continue;
@@ -281,12 +292,15 @@ export class Workspace {
   private applyPatch(path: string, plan: ReturnType<Workspace["planPatch"]>) {
     const { filename, bytes, mode, stage, result } = plan;
     if (!result.changed) return result;
+    if (hostPlatform === "win32" && !result.created && !windowsRunnerAvailable()) {
+      fail("write_unavailable", "The Windows native helper is required to preserve the file ACL during replacement.");
+    }
     const temporary = join(dirname(filename), stage);
     const fd = openSync(temporary, "wx", 0o600);
     try {
       try {
         writeFileSync(fd, bytes);
-        fchmodSync(fd, mode ?? (0o644 & ~process.umask()));
+        if (hostPlatform !== "win32") fchmodSync(fd, mode ?? (0o644 & ~process.umask()));
         fsyncSync(fd);
       } finally { closeSync(fd); }
       if (this.locate(path, true) !== filename) fail("stale_file", "Workspace path changed while preparing edit");
@@ -298,7 +312,12 @@ export class Workspace {
           if (codeOf(error) === "ENOENT") fail("stale_file", "File disappeared while preparing edit");
           throw error;
         }
-        renameSync(temporary, filename);
+        if (hostPlatform === "win32") {
+          if (!replaceWindowsWorkspaceFile(filename, temporary)) {
+            return { ok: false, path, code: "patch_outcome_unknown",
+              message: "Windows could not confirm replacement with the existing ACL. Inspect the file before any further edit." };
+          }
+        } else renameSync(temporary, filename);
       } else {
         // Atomic create-if-absent: do not replace a concurrent user's new file.
         try { linkSync(temporary, filename); }
@@ -423,7 +442,7 @@ export class Workspace {
         },
       },
       {
-        definition: { name: "run", description: 'Executable name and literal args, no shell. Example: {"command":"npm","args":["test"],"cwd":"."}. Prefer file tools for files.',
+        definition: { name: "run", description: 'Run an executable with literal args, no shell: {"command":"node","args":["--test"],"cwd":"."}. Prefer file tools.',
           capabilityType: "run", inputSchema: schema({
             command: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$" },
             args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 1024, pattern: "^[^\\u0000]*$" } },

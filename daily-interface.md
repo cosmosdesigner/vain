@@ -105,7 +105,7 @@ to silently change it.
   from a supported `packageManager` or one matching lockfile family in that
   directory; when unclear, it lists names without suggesting an executable.
   Running a script still uses an approved literal command and the validated
-  working directory. Restricted execution is macOS-only and fails closed.
+  working directory. Restricted execution is platform-dependent and fails closed.
   Cancellation signals the command process group and preserves the actual
   exit status; jobs escaping that group and background workflows are unsupported.
 - Approval displays the operation and its scope. Ctrl+Y allows once at tier 2;
@@ -228,12 +228,19 @@ workspace scope without a separate prompt; setting `approveWrites: true` makes
 every write an approval request. `allowRemoteInference` defaults to off in both
 named profiles.
 
-A `restricted` command runs under macOS `sandbox-exec` with a default-deny policy:
-no network, no file writes except `/dev/null`, and reads limited to the workspace,
-the Node runtime and system directories. Credential files (`.env`, `.ssh`, keys,
-certificates) and VCS directories are denied. Without `sandbox-exec` the command
-fails closed; there is no unrestricted fallback. The `personal` command mode has
-no sandbox.
+A `restricted` command runs inside the platform sandbox with a default-deny
+policy: macOS uses `sandbox-exec` (Seatbelt); Linux is experimental and uses
+Bubblewrap (`bwrap`) with `/usr/bin/prlimit`; Windows is experimental, native
+without WSL, and runs the host Node runtime in an AppContainer (LPAC) job.
+There is no network access, file writes are denied and reads are limited to
+the workspace, the Node runtime and system directories. Credential files
+(`.env`, `.ssh`, keys, certificates) and VCS directories are denied. Linux
+caps each command at 60 s, 16 GiB virtual memory per process, CPU 30/31 s,
+256 file descriptors and 16 MiB per file, with no aggregate limit. The
+Windows job caps each command at 60 s, 16 active processes, 512 MiB commit
+per process and a 1 GiB job commit. Without a working backend the command
+fails closed; there is no unrestricted fallback. The `personal` command mode
+has no sandbox.
 
 The permission tier is per launch and resets on restart and on profile switch.
 Tier 2 is the default and asks before every remote send; tier 1 trusts an approved

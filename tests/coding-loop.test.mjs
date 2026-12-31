@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createCodingApplication } from "../build/host/coding-application.js";
+import { restrictedCandidate } from "../build/host/native-platform.js";
 import { InMemorySessionStore } from "../build/host/composition.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
@@ -659,7 +660,7 @@ test("work commands actually run on macOS, with external reads, workspace writes
 });
 
 test("restricted execution has no fallback on an unsupported platform", {
-  skip: process.platform === "darwin" || process.platform === "win32",
+  skip: process.platform === "darwin" || restrictedCandidate(),
 }, async (t) => {
   const directory = await fixture(t);
   const { outcome, results } = await turn(directory, [batch(run("node", ["--version"])), final],

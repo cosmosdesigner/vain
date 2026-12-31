@@ -9,6 +9,7 @@ import { prepareCommand, type CommandMode } from "./workspace-command.js";
 import type { AddonExecutable } from "./daily-config.js";
 import { runAddon } from "./addon-runner.js";
 import { Workspace } from "./workspace.js";
+import { commandPlatform, restrictedCandidate } from "./native-platform.js";
 
 type Action = "install" | "update" | "rollback";
 type ReviewDecision = "allow" | "deny";
@@ -47,7 +48,8 @@ export class Addons {
   list() { return this.lock.list().map(summary); }
   installed(id: string) { return summary(required(id, this.lock.get(id))); }
   private canRunQueries(pkg: LockedAddon["package"]) {
-    return reviewedQueries.has(pkg.digest) && this.mode !== "disabled" && process.platform === "darwin" &&
+    return reviewedQueries.has(pkg.digest) && this.mode !== "disabled" && commandPlatform().addonProcesses &&
+      restrictedCandidate() &&
       pkg.manifest.services?.processes?.every(op =>
         (!this.allowed || this.allowed.some(rule => rule.addon === pkg.manifest.id &&
           rule.executable === op.executable && rule.metadata === op.metadata)) &&
@@ -167,6 +169,9 @@ export class Addons {
         ? "Check /addons query grants, macOS sandbox support and profile command restrictions"
         : "Requires personal commands, addonExecutables permission and a grant for this package");
     }
+    if (!commandPlatform().addonProcesses || !restrictedCandidate()) {
+      return addonError("sandbox_unavailable", "This add-on executable requires the stricter macOS Seatbelt policy.");
+    }
     const plan = prepareCommand(this.workspace, "restricted", { command: op.executable, args: [...op.args] }, { metadata: op.metadata });
     return { ...plan, automatic };
   }
@@ -241,6 +246,33 @@ export class Addons {
         broker: (request) => {
           const latest = active();
           const { path, op, key } = request;
+          const allowedPath = (type: "read" | "search", path: unknown): path is string => {
+            if (typeof path !== "string" || (path === "." ? type !== "search" : !relativePath(path))) return false;
+            return latest.grants.some(scope => {
+              if (type === "search" && !scope.startsWith("search:")) return false;
+              const permitted = type === "search" ? scope.slice(7) : scope;
+              return permitted === "." || permitted === path || path.startsWith(`${permitted}/`);
+            }) && (!this.policy || validateCapability({ sessionId: "", turnId: "", capabilityType: type,
+              pathPattern: this.workspace.locate(path) }, this.policy) === "allow");
+          };
+          if (op === "capability" && fields(request, ["op", "query"]) && object(request.query)) {
+            const query = request.query;
+            if (fields(query, ["type", "path"]) && (query.type === "read" || query.type === "search")) {
+              try {
+                if (!allowedPath(query.type, query.path)) return { available: false };
+                if (query.type === "read") this.workspace.fileTarget(query.path);
+                else this.workspace.locate(query.path);
+                return { available: true };
+              } catch { return { available: false }; }
+            }
+            if (fields(query, ["type"])) {
+              if (query.type === "process") return { available: mode === "code" && !!processResult };
+              if (query.type === "storage-read" || query.type === "storage-write") {
+                return { available: latest.grants.includes("storage:local") && (mode === "code" || query.type === "storage-read") };
+              }
+            }
+            return { available: false };
+          }
           if (mode !== "code" && (op === "set" || op === "process")) {
             return addonError("mode_denied", "This mode allows only add-on inspection services.");
           }
@@ -254,17 +286,12 @@ export class Addons {
             return { value: this.lock.storage(id, revision, sha256(this.workspace.root), key,
               op === "get" ? undefined : request.value as string) };
           }
-          if (op === "search" && fields(request, ["op", "path", "query"]) && (path === "." || relativePath(path)) &&
-              text(request.query, 256) && latest.grants.some(scope => scope.startsWith("search:") &&
-                (scope === "search:." || scope === `search:${path}` || path.startsWith(`${scope.slice(7)}/`))) &&
-              (!this.policy || validateCapability({ sessionId: "", turnId: "", capabilityType: "search",
-                pathPattern: this.workspace.locate(path) }, this.policy) === "allow")) {
+          if (op === "search" && fields(request, ["op", "path", "query"]) && text(request.query, 256) && allowedPath("search", path)) {
             const { entries, truncated } = this.workspace.search(path, request.query);
             return { entries, truncated };
           }
           if (op !== "read" || !fields(request, ["op", "path"])) return addonError("capability_denied", "Service not granted");
-          if (!relativePath(path) || !latest.grants.some((scope) => scope === "." || scope === path || path.startsWith(`${scope}/`)) ||
-              (this.policy && validateCapability({ sessionId: "", turnId: "", capabilityType: "read", pathPattern: this.workspace.locate(path) }, this.policy) !== "allow")) {
+          if (!allowedPath("read", path)) {
             return addonError("capability_denied", `No profile grant for workspace read: ${JSON.stringify(path)}`);
           }
           const { content, totalLines, truncated } = this.workspace.read(path);

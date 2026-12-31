@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { hostPlatform } from "./native-platform.js";
+import { createWindowsPrivateDirectory, ownerControlled } from "./private-state.js";
 import { setTimeout as delay } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
 import type { CatalogModel } from "../core/routing.js";
@@ -83,7 +85,7 @@ const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "EN
 async function trustedFile(path: string) {
   try {
     const info = await lstat(path);
-    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 64 * 1024) {
+    if (!info.isFile() || info.nlink !== 1 || !ownerControlled(path, info, 0o022) || info.size > 64 * 1024) {
       throw new Error("Untrusted Vain configuration file; require a small owner-controlled regular file");
     }
     return await readFile(path, "utf8");
@@ -92,7 +94,7 @@ async function trustedFile(path: string) {
 export async function openDailyConfig(path: string, workspace: string, { readOnly = false } = {}) {
   const outside = (directory: string) => {
     const rel = relative(workspace, directory);
-    if (rel !== ".." && !rel.startsWith(`..${sep}`)) throw new Error("Vain state must be outside the workspace");
+    if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) throw new Error("Vain state must be outside the workspace");
   };
   outside(path);
   // Resolve the closest existing ancestor before creating anything; a symlink can otherwise
@@ -105,7 +107,10 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       existing = join(existing, "..");
     }
   }
-  if (!readOnly) await mkdir(path, { mode: 0o700, recursive: true });
+  if (!readOnly) {
+    if (hostPlatform === "win32") createWindowsPrivateDirectory(path);
+    else await mkdir(path, { mode: 0o700, recursive: true });
+  }
   const directory = await realpath(path).catch((error: unknown) => {
     if (readOnly && absent(error)) return undefined;
     throw error;
@@ -113,8 +118,8 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
   if (directory) {
     outside(directory);
     const info = await lstat(directory);
-    if (!info.isDirectory() || (info.mode & 0o077) || info.uid !== process.getuid?.()) {
-      throw new Error("Vain state directory must be owned by you and private (0700)");
+    if (!info.isDirectory() || !ownerControlled(directory, info, 0o077)) {
+      throw new Error("Vain state directory must be owned by you and private (0700 or private Windows ACL)");
     }
   }
   const location = directory ?? path;

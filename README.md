@@ -82,12 +82,37 @@ or read about [verification](src/core/work-verification.ts) and
 ## Quick start
 
 You need **Node.js 24+**, **pnpm 10**, Git to clone Vain, and an interactive
-POSIX terminal. Your own project can be any folder, even without Git.
+terminal on macOS, Linux or Windows. Your own project can be any folder, even
+without Git.
 
-> **Running commands** requires macOS with a working `sandbox-exec`.
-> If the sandbox is unavailable, Vain blocks restricted commands.
+> **Running commands** is platform-dependent. macOS uses the system
+> `sandbox-exec` (Seatbelt) and is the verified backend. Linux and Windows
+> are experimental and unverified: Linux needs Bubblewrap (`bwrap`) and
+> `prlimit`; Windows runs natively without WSL through `install.ps1` and
+> the compiled native helper, and its restricted commands support only the
+> host Node runtime. If a backend is unavailable, Vain blocks restricted
+> commands; there is no unrestricted fallback.
 
-### 1. Build Vain
+The npm registry name `vain` resolves to an unrelated project. Install Vain
+only from the verified release artifacts described in
+[the release guide](release.md#install), never from a registry lookup.
+
+Vain starts from either a **verified release** (the pinned, installed release)
+or a **source checkout** (a development build).
+
+### Verified release
+
+Install the pinned release with the platform installer, then run the permanent
+`vain` command. See the [installation guide](release.md#install) for the
+installer, flags and upgrade steps. On Windows, use a release built on Windows
+that matches your machine's architecture (x64 or arm64), because the native
+runner is a Windows binary; then invoke the CLI from PowerShell:
+
+```powershell
+& "$env:LOCALAPPDATA\Vain\app\node_modules\.bin\vain.cmd"
+```
+
+### Source checkout
 
 ```sh
 git clone https://github.com/cosmosdesigner/vain.git
@@ -98,9 +123,7 @@ VAIN_CLI="$PWD/build/terminal/cli.js"
 node "$VAIN_CLI" --help
 ```
 
-### 2. Open your project
-
-In the same terminal, replace the example path with your project folder.
+In the same terminal, replace the example path with your project folder:
 
 ```sh
 cd /path/to/your/project
@@ -109,7 +132,7 @@ node "$VAIN_CLI"
 
 Prefer a permanent `vain` command? Follow the [installation guide](release.md#install).
 
-### 3. Ask your first question
+### Ask your first question
 
 Start [Ollama](https://ollama.com/) with a model already installed. No cloud account or paid API key is required for local inference. Inside Vain, type `/models`
 or press **Ctrl+T** and choose the model for this session. Then try:
@@ -456,9 +479,13 @@ compatibility fixture (not a previous Vain binary). Locally all CLI checks
 use the extracted tarball and already provisioned dependencies;
 the installed package smoke is `SKIP`. The local command does not install anything.
 
-The hosted PR job uses macOS with real `sandbox-exec`, Node 24 and a pinned pnpm
-10.x to provision `pnpm install --frozen-lockfile --ignore-scripts` before using
-`node scripts/quality.mjs --ci-installed`. All hosted CLI checks use the packed
+The hosted PR jobs use Node 24 and a pinned pnpm 10.x to provision
+`pnpm install --frozen-lockfile --ignore-scripts` before running the gates.
+The offline quality job runs on macOS with real `sandbox-exec`. The native
+platform quality job runs the same gates on a macOS, Linux and Windows matrix:
+Linux provisions system Bubblewrap and `prlimit`; Windows compiles the native
+helper with MSVC and exercises the ConPTY smoke and the native security tests.
+All hosted CLI checks use the packed
 CLI in an equivalent installed layout under a disposable prefix: the package in
 `node_modules`, its `.bin/vain` launcher, and only its production dependency
 links from the provisioned lock graph. This does not run the release installer or

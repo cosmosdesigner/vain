@@ -96,7 +96,8 @@ function manifestOf(raw: string): PortableManifest {
       if (!Array.isArray(s.processes) || s.processes.length > 16) return invalid("Invalid process declarations");
       const used = new Set<string>();
       for (const op of s.processes) {
-        if (!fields(op, ["contribution", "executable", "args"], ["metadata"]) ||
+        if (!fields(op, ["contribution", "executable", "args"], ["metadata", "requires"]) ||
+            (op.requires !== undefined && op.requires !== "macos-seatbelt") ||
             typeof op.contribution !== "string" || !names.has(op.contribution) || used.has(op.contribution) ||
             !text(op.executable, 256) || !/^\/(?:usr\/bin|bin|Library\/Developer\/CommandLineTools\/usr\/bin)\/[a-zA-Z0-9_-]+$/.test(op.executable) ||
             !Array.isArray(op.args) || op.args.length > 48 || op.args.some(arg => !text(arg, 256) || !/^[ -~]+$/.test(arg)) ||

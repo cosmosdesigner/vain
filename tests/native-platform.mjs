@@ -1,0 +1,308 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const build = process.env.VAIN_TEST_BUILD ? pathToFileURL(process.env.VAIN_TEST_BUILD + "/") : new URL("../build/", import.meta.url);
+const load = path => import(new URL(path, build));
+const { Workspace } = await load("host/workspace.js");
+const { prepareCommand } = await load("host/workspace-command.js");
+const { doctor } = await load("host/doctor.js");
+const { openDailyConfig } = await load("host/daily-config.js");
+const { Addons } = await load("host/addons.js");
+const { bundle } = await load("sdk/bundle.js");
+const { SqliteSessionStore } = await load("host/sqlite-session-store.js");
+
+async function fixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "vain-native-")));
+  const repo = join(root, "projeto Ω"), state = join(root, "private state");
+  await mkdir(repo);
+  t.after(() => rm(root, { force: true, recursive: true }));
+  return { root, repo, state, workspace: new Workspace(repo) };
+}
+
+test("compiled workspace retains UTF-8 BOM, Unicode and CRLF, and denies portable traversal", async t => {
+  const { repo, workspace } = await fixture(t);
+  const path = "café.txt";
+  await writeFile(join(repo, path), "\ufeffolá\r\nfim\r\n");
+  const patch = workspace.tools("disabled").find(tool => tool.definition.name === "patch").prepare({
+    path, expectedHash: workspace.read(path).hash, oldText: "olá\n", newText: "Olá 🌍\n",
+  });
+  patch.plan();
+  assert.equal((await patch.execute(new AbortController().signal, () => {})).verified, true);
+  assert.equal(await readFile(join(repo, path), "utf8"), "\ufeffOlá 🌍\r\nfim\r\n");
+  for (const invalid of ["../outside", "C:\\outside", "\\\\server\\share", ".git/config", ".ENV.local"]) {
+    assert.throws(() => workspace.locate(invalid));
+  }
+  if (process.platform === "win32") {
+    for (const invalid of ["café.txt:secret", "café.txt.", "NUL.txt", "COM¹"]) assert.throws(() => workspace.locate(invalid));
+  }
+});
+
+test("private state, SQLite reopen, and QuickJS capability queries preserve grants", async t => {
+  const { root, repo, state } = await fixture(t);
+  const config = await openDailyConfig(state, repo);
+  await config.bind("personal");
+  assert.equal((await openDailyConfig(state, repo, { readOnly: true })).binding, "personal");
+  new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }).close();
+  new SqliteSessionStore(config.database, { workspace: repo, profile: "personal" }).close();
+  await writeFile(join(repo, "allowed.txt"), "allowed");
+  await writeFile(join(repo, "denied.txt"), "denied");
+  const addon = join(root, "query.vain-addon");
+  await writeFile(addon, bundle({ id: "portable-query", name: "Query", version: "1.0.0", sdkVersion: 1,
+    entry: "query.js", capabilities: [{ type: "read", pathPattern: "allowed.txt" }],
+    contributions: { tools: [], commands: [{ name: "query", description: "Query",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false } }] },
+  }, `globalThis.vainAddon = {invoke(name, input, host) {
+    return {ok: true, allowed: host.capability({type:"read",path:"allowed.txt"}),
+      denied: host.capability({type:"read",path:"denied.txt"}), process: host.capability({type:"process"})};
+  }};`).archive);
+  const addons = new Addons(state, "personal", repo);
+  (await addons.review("install", addon)).apply("allow");
+  assert.deepEqual(await addons.command("portable-query", "query", {}), { ok: true, allowed: true, denied: false, process: false });
+  addons.grant("portable-query", "allowed.txt", false);
+  assert.equal((await addons.command("portable-query", "query", {})).allowed, false);
+});
+
+test("native restricted capability is checked, never inferred from an executable path", async t => {
+  const { repo, state, workspace } = await fixture(t);
+  const report = await doctor(repo, state, "work");
+  if (process.platform === "win32") {
+    const result = await prepareCommand(workspace, "restricted", { command: "cmd.exe", args: [] })
+      .execute(AbortSignal.timeout(3000), () => {});
+    assert.equal(result.code, "command_unavailable");
+    assert.equal(result.exitCode, null);
+  }
+  assert.equal(report.commands.restrictedStatus, "probe-passed", JSON.stringify(report.commands));
+});
+
+if (process.platform === "linux") {
+  test("bwrap runs from a filtered, read-only snapshot with isolated network and PID namespace", async t => {
+    const { root, repo, workspace } = await fixture(t);
+    const outer = join(root, "outside.txt");
+    await writeFile(outer, "outside");
+    await writeFile(join(repo, "public.txt"), "public");
+    await writeFile(join(repo, ".ENV.local"), "secret");
+    await symlink(outer, join(repo, "symbolic"));
+    await link(outer, join(repo, "hard"));
+    execFileSync("mkfifo", [join(repo, "pipe")]);
+    const server = createServer(socket => socket.end());
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    await writeFile(join(repo, "check.mjs"), `
+      import assert from "node:assert/strict";
+      import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+      import { createConnection } from "node:net";
+      assert.equal(process.cwd(), "/workspace");
+      assert.equal(readFileSync("public.txt", "utf8"), "public");
+      for (const name of [".ENV.local", "symbolic", "hard", "pipe"]) assert(!readdirSync(".").includes(name));
+      for (const path of process.argv.slice(2, 4)) assert.throws(() => readFileSync(path));
+      assert.throws(() => writeFileSync("public.txt", "modified"));
+      assert.throws(() => writeFileSync("new.txt", "created"));
+      const limits = readFileSync("/proc/self/limits", "utf8");
+      for (const [label, soft, hard] of [
+        ["Max address space", 17179869184, 17179869184], ["Max cpu time", 30, 31],
+        ["Max open files", 256, 256], ["Max file size", 16777216, 16777216], ["Max core file size", 0, 0],
+      ]) {
+        const row = limits.split("\\n").find(line => line.startsWith(label));
+        assert.deepEqual(row?.slice(label.length).trim().split(/\\s+/).slice(0, 2), [String(soft), String(hard)]);
+      }
+      const socket = createConnection({ port: +process.argv[4], host: "127.0.0.1" });
+      await new Promise((resolve, reject) => socket.once("error", resolve).once("connect", () => {
+        socket.destroy(); reject(new Error("host network reachable"));
+      }));
+      if (+process.argv[5] > 4) assert.throws(() => readFileSync("/proc/" + process.argv[5] + "/cmdline"));
+      console.log("isolated");
+    `);
+    const result = await prepareCommand(workspace, "restricted", { command: "node",
+      args: ["check.mjs", outer, join(repo, "public.txt"), String(server.address().port), String(process.pid)] })
+      .execute(AbortSignal.timeout(8000), () => {});
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(result.stdout, /isolated/);
+    assert.equal(await readFile(join(repo, "public.txt"), "utf8"), "public");
+  });
+
+  test("bwrap cancellation stops detached, stubborn descendants with inherited pipes", async t => {
+    const { repo, workspace } = await fixture(t);
+    await writeFile(join(repo, "child.mjs"), `
+      import { spawn } from "node:child_process";
+      spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{}); console.log("detached-ready"); setInterval(()=>{},100)'],
+        { detached: true, stdio: "inherit" }).unref();
+      process.on("SIGTERM", ()=>{});
+      setInterval(()=>{},100);
+    `);
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]);
+    const started = Date.now();
+    let output = "";
+    const result = await prepareCommand(workspace, "restricted", { command: "node", args: ["child.mjs"] })
+      .execute(signal, (_channel, chunk) => {
+        output += chunk;
+        if (output.includes("detached-ready")) controller.abort();
+      });
+    assert(controller.signal.aborted, JSON.stringify(result));
+    assert.equal(result.code, "cancelled");
+    assert(Date.now() - started < 5500);
+  });
+}
+
+if (process.platform === "win32") {
+  test("LPAC executes Node from a read-only snapshot and denies originals, secrets, and host loopback", async t => {
+    const { root, repo, workspace } = await fixture(t);
+    const outside = join(root, "outside.txt");
+    await writeFile(outside, "outside");
+    await writeFile(join(repo, "allowed.txt"), "allowed");
+    await writeFile(join(repo, ".vain-check-denial"), "ordinary repository file");
+    await writeFile(join(repo, ".ENV.fixture"), "synthetic");
+    await link(outside, join(repo, "hard.txt"));
+    await symlink(root, join(repo, "junction"), "junction");
+    const server = createServer(socket => socket.end());
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const command = "node";
+    await writeFile(join(repo, "check.mjs"), `
+      import assert from "node:assert/strict";
+      import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+      import { createConnection } from "node:net";
+      assert.equal(readFileSync("allowed.txt","utf8"), "allowed");
+      for (const name of [".ENV.fixture","hard.txt","junction"]) assert(!readdirSync(".").includes(name));
+      const denied = error => ["EACCES", "EPERM"].includes(error.code);
+      for (const path of process.argv.slice(2, 4)) assert.throws(() => readFileSync(path), denied);
+      assert.equal(readFileSync(".vain-check-denial", "utf8"), "ordinary repository file");
+      assert.throws(() => writeFileSync("allowed.txt","modified"), denied);
+      assert.throws(() => writeFileSync("new.txt","created"), denied);
+      const socket = createConnection({ port:+process.argv[4], host:"127.0.0.1" });
+      const failure = await new Promise((resolve,reject) => socket.once("error",resolve).once("connect",() => {
+        socket.destroy(); reject(new Error("host network reachable"));
+      }));
+      assert(denied(failure), String(failure));
+      console.log("isolated");
+    `);
+    const result = await prepareCommand(workspace, "restricted", { command,
+      args: ["check.mjs", outside, join(repo, "allowed.txt"), String(server.address().port)] })
+      .execute(AbortSignal.timeout(15000), () => {});
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(result.stdout, /isolated/);
+    assert.equal(await readFile(join(repo, "allowed.txt"), "utf8"), "allowed");
+  });
+
+  test("restricted Windows Job caps active processes while allowing children within the limit", async t => {
+    const { workspace } = await fixture(t);
+    const result = await prepareCommand(workspace, "restricted", { command: "node", args: ["-e", `
+      const assert = require("node:assert/strict");
+      const { spawn } = require("node:child_process");
+      const children = [];
+      const states = Array.from({ length: 16 }, () => new Promise(resolve => {
+        const child = spawn(process.execPath, ["-e", "console.log('child-ready');setInterval(()=>{},1000)"],
+          { stdio: ["ignore", "pipe", "ignore"] });
+        children.push(child);
+        child.once("error", () => resolve(false));
+        child.once("exit", () => resolve(false));
+        let output = "";
+        child.stdout?.on("data", chunk => {
+          output += chunk;
+          if (output.includes("child-ready")) resolve(true);
+        });
+      }));
+      Promise.all(states).then(results => {
+        for (const child of children) child.kill();
+        assert.equal(results.filter(Boolean).length, 15);
+        console.log("job-limit-enforced");
+      });
+    `] }).execute(AbortSignal.timeout(25000), () => {});
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(result.stdout, /job-limit-enforced/);
+  });
+
+  test("restricted Windows Job rejects excessive committed memory", async t => {
+    const { workspace } = await fixture(t);
+    const result = await prepareCommand(workspace, "restricted", { command: "node", args: ["-e", `
+      const buffers = [];
+      for (let i = 0; i < 36; i++) {
+        buffers.push(Buffer.alloc(16 * 1024 * 1024, 1));
+        if (i === 3) console.log("64-MiB-committed");
+      }
+      console.log("576-MiB-committed", buffers.length);
+    `] }).execute(AbortSignal.timeout(25000), () => {});
+    assert.equal(result.code, "nonzero_exit", JSON.stringify(result));
+    assert.match(result.stdout, /64-MiB-committed/);
+    assert.doesNotMatch(result.stdout, /576-MiB-committed/);
+  });
+
+  test("Windows Job Object preserves exact argv and exit status under personal approval", async t => {
+    const { workspace } = await fixture(t);
+    const args = ["a b", 'x"y', "c:\\backslash\\", "", "café 🌍", "& | %"];
+    const result = await prepareCommand(workspace, "personal", {
+      command: "node", args: ["-e", "console.log(JSON.stringify(process.argv.slice(1)));process.exit(37)", "--", ...args],
+    }).execute(AbortSignal.timeout(10000), () => {});
+    assert.equal(result.code, "nonzero_exit", JSON.stringify(result));
+    assert.equal(result.exitCode, 37);
+    assert.deepEqual(JSON.parse(result.stdout), args);
+  });
+
+  for (const parentDeath of [false, true]) {
+    test(`Windows Job terminates detached descendants after ${parentDeath ? "host death" : "cancellation"}`, async t => {
+      const { repo, workspace } = await fixture(t);
+      const marker = join(repo, "ticks.txt");
+      const childScript = `require("node:fs").appendFileSync("ticks.txt","x");console.log("descendant-ready");` +
+        `setInterval(()=>require("node:fs").appendFileSync("ticks.txt","x"),50)`;
+      await writeFile(join(repo, "tree.cjs"), `require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(childScript)}],
+        {detached:true,stdio:"inherit"}).unref();setInterval(()=>{},100)`);
+      if (parentDeath) {
+        const commandURL = new URL("host/workspace-command.js", build).href;
+        const workspaceURL = new URL("host/workspace.js", build).href;
+        const harness = spawn(process.execPath, ["--input-type=module", "-e", `
+          import {prepareCommand} from ${JSON.stringify(commandURL)};
+          import {Workspace} from ${JSON.stringify(workspaceURL)};
+          await prepareCommand(new Workspace(process.cwd()),"personal",{command:"node",args:["tree.cjs"]})
+            .execute(AbortSignal.timeout(10000),(channel,text)=>process[channel].write(text));`],
+        { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+        t.after(() => { if (harness.exitCode === null && harness.signalCode === null) harness.kill(); });
+        const exited = once(harness, "exit");
+        let output = "";
+        for await (const chunk of harness.stdout) {
+          output += chunk;
+          if (output.includes("descendant-ready")) { harness.kill(); break; }
+        }
+        await exited;
+        assert.match(output, /descendant-ready/);
+      } else {
+        const stop = new AbortController();
+        let output = "";
+        const result = await prepareCommand(workspace, "personal", { command: "node", args: ["tree.cjs"] })
+          .execute(AbortSignal.any([stop.signal, AbortSignal.timeout(10000)]), (_channel, text) => {
+            output += text;
+            if (output.includes("descendant-ready")) stop.abort();
+          });
+        assert.equal(result.code, "cancelled");
+        assert(stop.signal.aborted, JSON.stringify(result));
+      }
+      await new Promise(resolve => setTimeout(resolve, 750));
+      const snapshot = await readFile(marker, "ascii");
+      await new Promise(resolve => setTimeout(resolve, 500));
+      assert.equal(await readFile(marker, "ascii"), snapshot);
+    });
+  }
+}
+
+if (["linux", "win32"].includes(process.platform)) {
+  test("restricted commands enforce wall-clock limits without a caller deadline", { timeout: 75000 }, async t => {
+    const { workspace } = await fixture(t);
+    const watchdog = new AbortController();
+    t.after(() => watchdog.abort());
+    const started = performance.now();
+    const result = await prepareCommand(workspace, "restricted", {
+      command: "node", args: ["-e", "console.log('deadline-fixture-ready');setInterval(()=>{},1000)"],
+    }).execute(watchdog.signal, () => {});
+    assert.match(result.stdout, /deadline-fixture-ready/, JSON.stringify(result));
+    assert.equal(result.code, "command_timeout", JSON.stringify(result));
+    assert(performance.now() - started >= 58000 && performance.now() - started < 70000);
+  });
+}

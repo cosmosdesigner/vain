@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { addonError, verifiedPackage, type Package } from "./addon-package.js";
 import type { PortableManifest } from "../sdk/index.js";
+import { ownerControlled } from "./private-state.js";
 
 type Trust = "trusted" | "third-party";
 export type LockedAddon = {
@@ -33,7 +34,7 @@ export class AddonLock {
   private exists() {
     try {
       const info = lstatSync(this.file);
-      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o022)) {
+      if (!info.isFile() || info.nlink !== 1 || !ownerControlled(this.file, info, 0o022)) {
         return addonError("untrusted_lockfile", "Add-on lockfile is not an owner-controlled regular file");
       }
       return true;

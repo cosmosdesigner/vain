@@ -12,7 +12,7 @@ import { createCodingApplication, providerPolicy, type HostTurnInput, type Profi
 import { openDailyConfig, type ChatGPTSettings, type ProfileKind } from "./daily-config.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
-import { accessSync, constants } from "node:fs";
+import { commandPlatform, restrictedCandidate, windowsRunnerAvailable } from "./native-platform.js";
 import { createHash } from "node:crypto";
 import type { DailyMode } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
@@ -91,12 +91,14 @@ export async function openDailyApplication(workspace: string, directory: string,
           return { id, access: "blocked" as const, reason: "profile" };
         }
         if (id === "run") {
-          if (mode === "disabled" || process.platform === "win32") return { id, access: "blocked" as const, reason: "disabled" };
-          if (mode === "restricted") {
-            try {
-              if (process.platform !== "darwin") throw new Error();
-              accessSync("/usr/bin/sandbox-exec", constants.X_OK);
-            } catch { return { id, access: "blocked" as const, reason: "sandbox_unavailable" }; }
+          if (mode === "disabled" || (mode === "personal" && !commandPlatform().personal)) {
+            return { id, access: "blocked" as const, reason: "disabled" };
+          }
+          if (mode === "personal" && commandPlatform().backend === "appcontainer" && !windowsRunnerAvailable()) {
+            return { id, access: "blocked" as const, reason: "sandbox_unavailable" };
+          }
+          if (mode === "restricted" && !restrictedCandidate()) {
+            return { id, access: "blocked" as const, reason: "sandbox_unavailable" };
           }
         }
         return { id, access: id === "run" || (definition.capabilityType === "write" && profile.approveWrites)
