@@ -785,7 +785,8 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     "probe-loopback-allowed", "probe-loopback-unverified", "probe-loopback-timeout", "probe-environment",
     "probe-guest-create-allowed", "probe-guest-create-unverified",
   };
-  // Map known Windows loader statuses only. Never forward a raw probe exit value.
+  // Map known Windows loader statuses only. Never use a raw probe exit value as a stage
+  // name; it is only appended to the status code for diagnostics.
   switch (checked) {
     case 0xC000007Bu: return failure.fail("probe-runtime-loader", ERROR_BAD_EXE_FORMAT);
     case 0xC0000135u: return failure.fail("probe-runtime-loader", ERROR_MOD_NOT_FOUND);
@@ -793,7 +794,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     case 0xC0000142u: return failure.fail("probe-runtime-loader", ERROR_DLL_INIT_FAILED);
   }
   if (checked != 0) return failure.fail(checked >= 40 && checked < 40 + std::size(probeStages)
-    ? probeStages[checked - 40] : "probe-runtime-exit");
+    ? probeStages[checked - 40] : "probe-runtime-exit", checked);
   const bool finished = launch(os, executable, cwd, {argv + 7, argv + argc}, &container, true, restrictedExecutionMs,
     code, timedOut, failure, guest);
   CloseHandle(directory.value);
