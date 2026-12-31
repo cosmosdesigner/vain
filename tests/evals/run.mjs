@@ -39,7 +39,7 @@ export async function runCase(spec, { timings = false } = {}) {
       (spec.profile === "personal" && spec.commands?.length && !host.personal)) {
     return { ...base, status: "skip", reason: "command execution unsupported for this profile on this platform" };
   }
-  const root = await mkdtemp(join(tmpdir(), "vain-eval-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "vain-eval-")));
   let app;
   try {
     execFileSync(process.execPath, [reset, join(root, "workspace")], { timeout: 5000 });
