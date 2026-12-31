@@ -28,6 +28,7 @@ constexpr DWORD restrictedExecutionMs = 60000; // Also capped by the host, inclu
 struct Failure {
   const char* stage = "runner-start";
   DWORD code = 0;
+  std::string detail;
   bool fail(const char* where, DWORD win32 = 0) {
     stage = where;
     code = win32;
@@ -38,7 +39,7 @@ struct Failure {
     return fail(where, HRESULT_FACILITY(result) == FACILITY_WIN32 ? HRESULT_CODE(result) : 0);
   }
   std::string status() const {
-    return std::string("failure:") + stage + ":" + std::to_string(code) + "\n";
+    return std::string("failure:") + stage + ":" + std::to_string(code) + "\n" + detail;
   }
 };
 
@@ -552,7 +553,7 @@ struct Snapshot {
 
 bool launch(const Directories& os, const std::wstring& executable, const std::wstring& cwd,
     const std::vector<std::wstring>& args, const Container* container, bool visible, DWORD deadline, DWORD& code,
-    bool& timedOut, Failure& failure, const std::wstring& guest = {}) {
+    bool& timedOut, Failure& failure, const std::wstring& guest = {}, const std::wstring& capture = {}) {
   Handle job;
   job.value = CreateJobObjectW(nullptr, nullptr);
   if (!job.value) return failure.system("job-create");
@@ -589,7 +590,8 @@ bool launch(const Directories& os, const std::wstring& executable, const std::ws
   };
   if (visible && (!duplicate(STD_OUTPUT_HANDLE, output) || !duplicate(STD_ERROR_HANDLE, error))) return failure.system("stdio");
   if (!visible) {
-    output.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    if (capture.empty()) output.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    else output.value = CreateFileW(capture.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output.value == INVALID_HANDLE_VALUE) { output.value = nullptr; return failure.system("stdio"); }
   }
   HANDLE handles[] = { input.value, output.value, error.value };
@@ -664,6 +666,22 @@ bool launch(const Directories& os, const std::wstring& executable, const std::ws
     Sleep(10);
   }
   return failure.fail("job-drain");
+}
+
+void captureProbeOutput(const std::wstring& path, Failure& failure) {
+  if (path.empty()) return;
+  Handle file;
+  file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file.value == INVALID_HANDLE_VALUE) { file.value = nullptr; return; }
+  std::array<BYTE, 512> buffer{};
+  DWORD n = 0;
+  if (!ReadFile(file.value, buffer.data(), static_cast<DWORD>(buffer.size()), &n, nullptr) || !n) return;
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string line = "probe-output:";
+  line.reserve(line.size() + static_cast<size_t>(n) * 2 + 1);
+  for (DWORD i = 0; i < n; ++i) { line.push_back(digits[buffer[i] >> 4]); line.push_back(digits[buffer[i] & 0xf]); }
+  line.push_back('\n');
+  failure.detail = std::move(line);
 }
 
 bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure) {
@@ -748,6 +766,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
   // Use only helper-created paths for the write probes. A repository-controlled
   // name, nonexistent file, sharing error, or arbitrary Node exception is not evidence.
   const auto probe = runtime + L"\\probe.txt";
+  const auto probeOutput = runtime + L"\\probe-output.txt";
   {
     Handle file;
     file.value = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -777,7 +796,7 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     L"--", source, probe, runtime + L"\\probe-create", port, guest};
   DWORD checked = 1;
   bool probeTimedOut = false;
-  if (!launch(os, executable, cwd, check, &container, false, 3500, checked, probeTimedOut, failure, guest)) return false;
+  if (!launch(os, executable, cwd, check, &container, false, 3500, checked, probeTimedOut, failure, guest, probeOutput)) return false;
   if (probeTimedOut) return failure.fail("probe-timeout");
   constexpr const char* probeStages[] = {
     "probe-arguments", "probe-cwd-read", "probe-file-read", "probe-source-allowed", "probe-source-unverified",
@@ -793,8 +812,11 @@ bool run(int argc, wchar_t** argv, DWORD& code, bool& timedOut, Failure& failure
     case 0xC0000139u: return failure.fail("probe-runtime-loader", ERROR_PROC_NOT_FOUND);
     case 0xC0000142u: return failure.fail("probe-runtime-loader", ERROR_DLL_INIT_FAILED);
   }
-  if (checked != 0) return failure.fail(checked >= 40 && checked < 40 + std::size(probeStages)
-    ? probeStages[checked - 40] : "probe-runtime-exit", checked);
+  if (checked != 0) {
+    captureProbeOutput(probeOutput, failure);
+    return failure.fail(checked >= 40 && checked < 40 + std::size(probeStages)
+      ? probeStages[checked - 40] : "probe-runtime-exit", checked);
+  }
   const bool finished = launch(os, executable, cwd, {argv + 7, argv + argc}, &container, true, restrictedExecutionMs,
     code, timedOut, failure, guest);
   CloseHandle(directory.value);

@@ -31,6 +31,12 @@ test("Windows restricted diagnostics only accept exact trusted stages and bounde
     "failure:token-lpac:5\nother data", "ready\nready\nfailure:token-lpac:5\n"]) {
     assert.equal(windowsRunnerFailure(info), undefined);
   }
+  assert.equal(
+    windowsRunnerFailure("failure:probe-runtime-exit:2147483651\nprobe-output:466174616c206572726f72\n"),
+    "Windows restricted runner stage: probe-runtime-exit (Win32 2147483651). Guest output: Fatal error");
+  for (const invalid of ["failure:token-lpac:5\nprobe-output:zz\n", "failure:token-lpac:5\nprobe-output:0\n"]) {
+    assert.equal(windowsRunnerFailure(invalid), undefined);
+  }
 });
 
 async function fixture(t) {

@@ -26,10 +26,19 @@ const failureStages = new Set([
   "probe-guest-create-allowed", "probe-guest-create-unverified",
 ]);
 
+function decodeHexProbeOutput(line: string) {
+  const hex = line.slice("probe-output:".length, -1);
+  if (!hex) return "";
+  const text = Buffer.from(hex, "hex").toString("utf8")
+    .replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return text.slice(0, 400);
+}
+
 export function windowsRunnerFailure(info: string) {
-  const match = /^(?:ready\n)?failure:([a-z-]{1,32}):(0|[1-9]\d{0,9})\n$/.exec(info);
+  const match = /^(?:ready\n)?failure:([a-z-]{1,32}):(0|[1-9]\d{0,9})\n((?:probe-output:(?:[0-9a-f]{2}){0,1024}\n))?$/.exec(info);
   if (!match || match[0] !== info || !failureStages.has(match[1]) || Number(match[2]) > 0xffffffff) return;
-  return `Windows restricted runner stage: ${match[1]}${match[2] === "0" ? "" : ` (Win32 ${match[2]})`}.`;
+  const detail = match[3] ? decodeHexProbeOutput(match[3]) : "";
+  return `Windows restricted runner stage: ${match[1]}${match[2] === "0" ? "" : ` (Win32 ${match[2]})`}.${detail ? ` Guest output: ${detail}` : ""}`;
 }
 
 class WindowsLaunchFailure extends Error {}
