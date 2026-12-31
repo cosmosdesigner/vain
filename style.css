@@ -438,3 +438,9 @@ ins,.outcome h3,.guide a,.guide code{color:var(--accent)}
 
 .replay tbody td{white-space:nowrap;overflow-wrap:normal}
 .replay thead th:last-child{min-width:9ch}
+
+#platforms .platforms{margin-block:20px}
+#platforms .platform-note{font-size:17px;color:var(--muted)}
+#platforms code{overflow-wrap:anywhere}
+#platforms .platforms strong{color:var(--accent)}
+#platforms .platforms button{padding-inline:clamp(7px,1vw,14px)}

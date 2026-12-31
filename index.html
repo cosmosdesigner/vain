@@ -13,7 +13,7 @@
 <header class="wrap bar">
 <a href="index.html" aria-label="Vain home"><img src="vain-lime.svg" width="124" alt="VAIN"></a>
 <button id="menu" aria-expanded="false" aria-controls="links">Menu +</button>
-<nav id="links"><a href="#demo">Demo</a><a href="#modes">Features</a><a href="#control">Permissions</a><a href="#install">Install</a><a href="sdk.html">SDK</a>
+<nav id="links"><a href="#demo">Demo</a><a href="#modes">Features</a><a href="#platforms">Platforms</a><a href="#install">Install</a><a href="sdk.html">SDK</a>
 <a href="https://github.com/cosmosdesigner/vain">GitHub ↗</a></nav>
 </header>
 <main id="content">
@@ -93,6 +93,19 @@
 <button aria-pressed="true" aria-controls="permissions-a">Review mode</button><button aria-pressed="false" aria-controls="permissions-b">Code mode</button>
 <div aria-live="polite"><p id="permissions-a">Vain can inspect the test and explain the bug. Edits and commands are blocked.</p><p id="permissions-b" hidden>Vain can propose an edit. Under default local settings, running the test needs a separate approval.</p></div>
 </div></details></div></article>
+<article class="feature" id="platforms">
+<div><p class="feature-label">Native execution preview</p><h4>Check what can run on your machine.</h4>
+<a class="further" href="https://github.com/cosmosdesigner/vain/blob/fdffd958edbccd836af45b5ab3a60e5e0397180d/release.md#install">Preview setup guide ↗</a></div>
+<div><p>Vain can still inspect files when it can’t run a protected command. It blocks that command instead of removing the protection. The preview adds native Linux and Windows options alongside macOS.</p>
+<div class="case platforms" role="group" aria-label="Restricted commands by operating system">
+<button aria-pressed="true" aria-controls="platform-mac">macOS</button><button aria-pressed="false" aria-controls="platform-linux">Linux</button><button aria-pressed="false" aria-controls="platform-win">Windows</button>
+<div aria-live="polite">
+<p id="platform-mac"><strong>Available on main.</strong> Vain uses the built-in macOS sandbox to run restricted commands. The system must allow <code>sandbox-exec</code>.</p>
+<p id="platform-linux" hidden><strong>Experimental.</strong> Linux needs Bubblewrap and <code>prlimit</code>. Your system must allow Bubblewrap to create an isolated environment.</p>
+<p id="platform-win" hidden><strong>Experimental. No WSL required.</strong> The Windows preview uses PowerShell and a native helper on local NTFS storage. Restricted commands can only run the same Node.js executable as Vain.</p>
+</div></div>
+<p class="platform-note">In the preview, run <code>vain doctor</code> to check file access, editing and protected commands separately. An unverified check means Vain couldn’t confirm it. External programs launched by add-ons still require macOS.</p>
+</div></article>
 <article class="feature" id="routing">
 <div><h4>Vain picks a model tested for the task.</h4></div>
 <div><p>Vain’s Auto mode checks which tasks a model has been tested on and whether the request fits. It prefers a suitable local model and tells you why it skipped others. If a request fails, Vain won’t quietly send it elsewhere.</p>
@@ -168,8 +181,8 @@
 </div></section>
 </section>
 <section id="install" class="section"><div class="wrap guide">
-<div><h2>Install Vain</h2><p>You’ll need Node.js 24 or later, pnpm and a POSIX terminal. Running restricted commands requires macOS with <code>sandbox-exec</code>.</p>
-<a href="https://github.com/cosmosdesigner/vain/blob/main/release.md">Release guide ↗</a></div>
+<div><h2>Install Vain</h2><p>These steps build the current <code>main</code> branch. You’ll need Git, Node.js 24+, pnpm 10 and an interactive terminal. Restricted commands on this branch require macOS.</p>
+<a href="https://github.com/cosmosdesigner/vain/blob/main/release.md">Release guide ↗</a><p>Using Linux or Windows? <a href="#platforms">Check the native preview ↑</a></p><p>Build from this repository. The <code>vain</code> package on npm belongs to another project.</p></div>
 <div><h3>1. Build from source</h3>
 <p>With Git installed, start in a folder where you want to keep Vain.</p>
 <div class="snippet"><pre>git clone https://github.com/cosmosdesigner/vain.git &amp;&amp;

@@ -14,7 +14,7 @@
 <header class="wrap bar">
 <a href="index.html" aria-label="Vain home"><img src="vain-lime.svg" width="124" alt="VAIN"></a>
 <button id="menu" aria-expanded="false" aria-controls="links">Menu +</button>
-<nav id="links"><a href="index.html#demo">Demo</a><a href="index.html#modes">Features</a><a href="index.html#control">Permissions</a><a href="index.html#install">Install</a><a href="sdk.html">SDK</a>
+<nav id="links"><a href="index.html#demo">Demo</a><a href="index.html#modes">Features</a><a href="index.html#platforms">Platforms</a><a href="index.html#install">Install</a><a href="sdk.html">SDK</a>
 <a href="https://github.com/cosmosdesigner/vain">GitHub ↗</a></nav>
 </header>
 <main id="content">
@@ -236,7 +236,7 @@
             <dl class="sdk-ports">
               <div><dt><code>read(path)</code> / <code>search(path, query)</code></dt><dd>Distinct read and search scopes, paths relative to the workspace and host policy. Reading returns content, total lines and a truncation indicator; search returns entries and truncation.</dd></div>
               <div><dt><code>storage.get(key)</code> / <code>storage.set(key, value)</code></dt><dd><code>storage:local</code> permission. Data separated by profile, add-on and workspace. Up to 128 keys per add-on, values up to 2 048 bytes.</dd></div>
-              <div><dt><code>process()</code></dt><dd>Returns the output of the pinned executable already run by the host, with exit code and truncation, without letting the guest launch another. The host runs it via <code>sandbox-exec</code> on macOS, without network, workspace writes or unrestricted fallback; 5 s timeout and an 8 KiB limit per channel. An unsuccessful process result is returned before opening the worker.</dd></div>
+              <div><dt><code>process()</code></dt><dd>Returns the output of the pinned executable already run by the host, with exit code and truncation, without letting the guest launch another. External programs launched by add-ons remain macOS-only, including in the <a href="index.html#platforms">native preview</a>. The host uses <code>sandbox-exec</code> without network, workspace writes or unrestricted fallback; 5 s timeout and an 8 KiB limit per channel. An unsuccessful process result is returned before opening the worker.</dd></div>
             </dl>
             <p class="sdk-sources"><a href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/addons.ts">Broker validation</a><a href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/workspace-path-policy.ts">Workspace boundary</a><a href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/workspace-command.ts">Process sandbox</a></p>
           </li>
