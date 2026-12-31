@@ -66,10 +66,17 @@ def wait_active(t, pattern, seconds):
 
 def approve_npm_test(t):
     t.wait("Approve run")
+    t.wait('Run "npm test"')
+    screen = t.screen.text()
+    assert 'Run "npm test"' in screen, \
+        f"Unexpected command requested; this approval was not granted:\n{screen}"
+    # Ctrl+O must still reveal the exact JSON request behind the conversational summary.
+    t.send(b"\x0f")
     t.wait('"command":')
     screen = t.screen.text()
     assert '"command": "npm"' in screen and re.search(r'"args": \[\s*"test"\s*\]', screen), \
-        f"Unexpected command requested; this approval was not granted:\n{screen}"
+        f"Ctrl+O did not reveal the exact command JSON:\n{screen}"
+    # Approve from the JSON view; approving also closes the sheet (same sheet title).
     t.send(CTRL_Y)
 
 

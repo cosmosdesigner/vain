@@ -17,6 +17,32 @@ export type Sheet = { title: string; choices: Choice[] } | { title: string; deta
   { title: string; prompt: (value: string) => void | Promise<void> };
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Unexpected error";
 
+/** Conversational command rendering shared by run approvals and command recovery. */
+function describeRun(target: Record<string, unknown>): string {
+  const command = typeof target.command === "string" ? target.command : "";
+  const args = Array.isArray(target.args) ? target.args.filter((arg): arg is string => typeof arg === "string") : [];
+  const cwd = typeof target.cwd === "string" ? target.cwd : "";
+  const commandText = [command, ...args].filter(Boolean).join(" ");
+  return `"${commandText}"${cwd ? ` in "${cwd}"` : ""}`;
+}
+
+/** Deterministic one-line summary of an approval request; the exact JSON stays in `detail`. */
+function approvalSummary(request: Approval): string {
+  const target = request.target;
+  if (request.preview) {
+    const model = typeof target.model === "string" ? target.model : "";
+    const destination = typeof target.destination === "string" ? target.destination : "";
+    return `Send this request for model "${model}" to "${destination}".`;
+  }
+  switch (request.capabilityType) {
+    case "run": return `Run ${describeRun(target)}.`;
+    case "write": return `Write "${typeof target.path === "string" ? target.path : ""}".`;
+    case "read": return `Read "${typeof target.path === "string" ? target.path : ""}".`;
+    case "search": return `Search "${typeof target.path === "string" ? target.path : ""}" for matching content.`;
+    default: return `Proceed with this ${request.capabilityType ?? "operation"}?`;
+  }
+}
+
 export class Conversation {
   private readonly subjects = new Map<string, NonNullable<ReturnType<typeof answer>>["subject"]>();
   transcript = new Transcript();
@@ -61,7 +87,7 @@ export class Conversation {
   session?: string;
   before?: number;
   sheet?: Sheet;
-  decision?: { title: string; detail: string; yes: () => void; no: () => void; trustRoute?: boolean };
+  decision?: { title: string; summary: string; detail: string; yes: () => void; no: () => void; trustRoute?: boolean };
   private load?: AbortController;
   private turn?: AbortController;
   private steering: string[] = [];
@@ -289,7 +315,7 @@ export class Conversation {
     this.transcript.append(event, performance.now());
     this.timer ??= setTimeout(() => { this.timer = undefined; this.changed(); }, 32);
   };
-  private ask<T>(signal: AbortSignal, title: string, detail: string, yes: T, no: T, trustRoute = false): Promise<T> {
+  private ask<T>(signal: AbortSignal, title: string, summary: string, detail: string, yes: T, no: T, trustRoute = false): Promise<T> {
     return new Promise((resolve) => {
       let answered = false;
       const finish = (answer: T) => {
@@ -305,9 +331,9 @@ export class Conversation {
       const abort = () => finish(no);
       if (signal.aborted) { resolve(no); return; }
       signal.addEventListener("abort", abort, { once: true });
-      this.decision = { title, detail, yes: () => finish(yes), no: () => finish(no), trustRoute };
+      this.decision = { title, summary, detail, yes: () => finish(yes), no: () => finish(no), trustRoute };
       this.state = "approval";
-      this.inspectDecision();
+      this.showDetail(title, () => summary);
       this.changed();
     });
   }
@@ -380,7 +406,7 @@ export class Conversation {
       try {
         const view = await action({
           signal, onSnapshot: publish, approve: this.hooks.approve,
-          confirm: (title, detail, promptSignal) => this.ask(promptSignal, title, detail, true, false),
+          confirm: (title, detail, promptSignal) => this.ask(promptSignal, title, detail, detail, true, false),
         });
         publish(view);
         const tone = view.status === "completed" ? "info" : view.status === "failed" ? "error" : "warning";
@@ -455,9 +481,11 @@ export class Conversation {
     if (this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
     if (this.tier === 1 && route && route === this.trustedRoute) return "allow";
     const remember = this.tier === 1 && route;
+    const summary = approvalSummary(request);
     const result = await this.ask(signal, request.preview
       ? `Send context to ${destination}${remember ? " · trust this model for this conversation" : ""}`
       : `Approve ${request.capabilityType ?? "operation"}`,
+      summary,
       (remember ? `Allow future sends to ${model} at ${destination} without another prompt, including tool results. Reset with /permissions 2.\n\n` : "") +
       (this.steering.length ? "Queued guidance has not been applied to this request. Deny or interrupt if it changes your decision.\n\n" : "") +
       JSON.stringify(request.preview ?? request.target, null, 2), "allow" as const, "deny" as const, !!remember);
@@ -470,7 +498,7 @@ export class Conversation {
     onSteeringApplied: (count: number) => { this.unappliedSteering -= count; },
     approve: (request: Approval, signal: AbortSignal) => this.approve(request, signal),
     recoverCommand: (request: RecoveryRequest, signal: AbortSignal) => this.ask(signal, "Previous command outcome unknown",
-      JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
+      `Repeat ${describeRun(request.target)}?`, JSON.stringify(request.target, null, 2), "retry" as const, "skip" as const),
   };
   private run(action: (signal: AbortSignal, hooks: typeof this.hooks) => ReturnType<DailyClient["resume"]>, onError?: () => void) {
     this.runOperation(true, async signal => {
@@ -844,7 +872,7 @@ export class Conversation {
       this.running = (async () => {
         try {
           const result = await host.command(id, name, args, controller.signal, target =>
-            this.ask(controller.signal, "Approve restricted process", JSON.stringify(target, null, 2), true, false), this.mode);
+            this.ask(controller.signal, "Approve restricted process", `Run ${describeRun(target)}.`, JSON.stringify(target, null, 2), true, false), this.mode);
           if (!controller.signal.aborted) {
             if (result.ok && typeof result.text === "string") this.showDetail(`${id} / ${name}`, () => String(result.text));
             else json(`${id} / ${name}`, result);

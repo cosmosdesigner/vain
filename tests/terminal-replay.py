@@ -262,7 +262,7 @@ def steer(binary, root, port):
 
 def approval(t, command):
     t.wait("Approve run")
-    t.wait(f'"{command}"')
+    t.wait(f'Run "{command}')
     t.send(CTRL_Y)
 
 
@@ -472,7 +472,7 @@ def dto(binary, root, port, live=None, modes=("auto", "pin"), wire_summary=False
                 if "Approve run" not in screen:
                     assert "completed · final_answer" in screen and approval_count, screen
                     break
-                assert re.search(r'"command": "npm"', screen) and re.search(r'"args": \[\s*"test"\s*\]', screen), screen
+                assert re.search(r'Run "npm test"', screen), screen
                 t.send(CTRL_Y)
                 approval_count += 1
                 t.wait(lambda current: "Approve run" not in current, max(.1, deadline - time.perf_counter()))
@@ -733,7 +733,7 @@ def answer_view(binary, root, port):
         t.wait(lambda screen: "Turn summary" not in screen)
         t.command("Run the slow presentation fixture")
         t.wait("Approve run")
-        t.wait('"node"')
+        t.wait('Run "node')
         t.wait("✓ write · +1 −0 · activity-note.txt")
         t.wait("? run · awaiting approval · node")
         assert "run · running" not in t.screen.text()
