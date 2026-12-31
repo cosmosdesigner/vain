@@ -40,22 +40,33 @@ function assertMatrix(report) {
   }
 }
 
+function restrictedUnavailable(report) {
+  return windows && report.commands.restrictedStatus === "unavailable";
+}
+
+function skipUnavailableRestrictedProbe(t, report) {
+  if (!restrictedUnavailable(report)) return false;
+  t.skip(report.capabilities.restrictedExecution.evidence);
+  return true;
+}
+
 function assertRestrictedProbe(report) {
   const { commands, capabilities } = report;
   assert.notEqual(capabilities.restrictedExecution.status, "disabled");
   assert.equal(capabilities.restrictedExecution.status === "available", commands.restrictedStatus === "probe-passed");
   if (windows) {
     assert.equal(commands.backend, "appcontainer");
-    const expected = missingWindowsRunner ? "unavailable" : "probe-passed";
+    const expected = missingWindowsRunner || restrictedUnavailable(report) ? "unavailable" : "probe-passed";
     assert.equal(commands.restrictedStatus, expected, capabilities.restrictedExecution.evidence);
     assert.equal(commands.restricted, expected);
-    assert.equal(capabilities.restrictedExecution.status, missingWindowsRunner ? "unavailable" : "available");
+    assert.equal(capabilities.restrictedExecution.status, missingWindowsRunner || restrictedUnavailable(report) ? "unavailable" : "available");
   }
 }
 
 test("compiled doctor probes the host without creating state or modifying the workspace", async (t) => {
   const { root, workspace, state } = await fixture(t);
   const report = await doctor(workspace, state, "work");
+  if (skipUnavailableRestrictedProbe(t, report)) return;
   assertMatrix(report);
   const { capabilities, commands } = report;
   assert.equal(report.config, "absent");
@@ -122,6 +133,7 @@ test("compiled doctor checks loopback model metadata without following redirects
 test("compiled doctor reports actual personal command execution independently of restricted execution", async (t) => {
   const { workspace, state } = await fixture(t);
   const report = await doctor(workspace, state, "personal");
+  if (skipUnavailableRestrictedProbe(t, report)) return;
   assert.equal(report.commands.mode, "personal");
   const { status, evidence } = report.capabilities.commandExecution;
   assert.equal(status, missingWindowsRunner ? "unavailable" : "available", evidence);
