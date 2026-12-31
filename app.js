@@ -54,15 +54,20 @@ if (plate) {
   byId('prev').onclick = () => show(stage-1)
   byId('next').onclick = () => show(stage+1)
   const reset = byId('reset')
+  let revised = false
   function decide(state) {
-    const active = !state ? 'edit' : state === 'apply' ? 'choices' : state === 'approved' ? 'running' : null
+    if (!state) revised = false
+    if (state === 'stale') revised = true
+    byId('duration').textContent = revised ? '1_800_000' : '3_600_000'
+    const result = state === 'finished' ? (revised ? 'reverified' : 'approved') : state
+    const active = !state ? 'edit' : ['apply','recheck'].includes(state) ? 'choices' : state === 'approved' ? 'running' : null
     for (const id of ['edit','choices','running']) byId(id).hidden = id !== active
     reset.hidden = !state
     for (const article of document.querySelectorAll('[data-outcome]')) {
-      article.hidden = !!active || article.id !== (state === 'finished' ? 'approved' : state)
+      article.hidden = !!active || article.id !== result
     }
     show(!state ? 0 : active ? 1 : 2)
-    const target = active ? byId(active).querySelector('button') : reset
+    const target = active ? byId(active).querySelector('button') : (byId(result).querySelector('button') || reset)
     target.focus()
   }
   document.querySelectorAll('[data-state]').forEach(button => button.onclick = () => decide(button.dataset.state))

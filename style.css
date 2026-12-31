@@ -380,3 +380,12 @@ ins,.outcome h3,.guide a,.guide code{color:var(--accent)}
 .story pre{margin:12px 0}
 .c4-help::after{content:" Swipe the diagram sideways to see the rest."}
 }
+
+.cover h1{font-size:min(6.3vw,102px)}
+.scope{margin:.4em 0 1.4em;color:var(--ink);font-size:.92em}
+.scope code{color:var(--accent);font-size:inherit}
+.modes dd pre{margin-top:10px;font:500 14px/1.5 var(--mono)}
+#demo button:focus-visible{outline-color:var(--ink)}
+#demo .outcome button{font-size:14px}
+#demo #stale h3,#demo #interrupted h3{color:var(--caution)}
+@media(max-width:800px){.cover h1{font-size:min(13vw,78px)}}

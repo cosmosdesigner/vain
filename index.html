@@ -2,8 +2,8 @@
 <html lang="en" id="top">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vain — Local-first coding agent</title>
-<meta name="description" content="See how Vain handles commands, permissions and verification in your terminal.">
+<title>Vain — AI coding with verifiable changes</title>
+<meta name="description" content="Vain is a local-first AI coding agent. Review edits, approve commands and see which file versions passed your checks.">
 <link rel="icon" href="favicon.svg">
 <link rel="stylesheet" href="fonts/vain.css">
 <link rel="stylesheet" href="style.css">
@@ -19,40 +19,41 @@
 <main id="content">
 <section class="wrap cover">
 <div class="opening">
-<h1>An AI coding<br>agent that<br><em>runs locally.</em></h1>
-<p>Ask Vain about your code, fix bugs and run tests from your terminal. You choose which changes to apply.</p>
-<div class="actions"><a class="action" href="#install">Install Vain <span>↓</span></a><a href="#demo">Try the demo <span>→</span></a></div>
+<h1>AI writes code.<br><em>Vain verifies<br>the work.</em></h1>
+<p>Vain is a local-first AI coding agent for your terminal. Review the edit, approve the command and see whether the test passed on the version you have now.</p>
+<div class="actions"><a class="action" href="#demo">Try the demo <span>→</span></a><a href="#install">Install Vain <span>↓</span></a></div>
 </div>
 <section class="console" id="demo" aria-label="Interactive terminal demo" tabindex="-1">
 <div class="strip"><img src="v-lime.svg" width="22" alt="">Vain / Code <span>Simulated demo</span></div>
 <div class="prompt">
 <p class="request"><em>›</em> Fix the failing login test.</p>
-<p class="read">Read auth.test.ts</p>
-<p>The test uses a token that expired in 2024. Set it to expire one hour after the test starts.</p>
+<p class="scope">Verify auth.test.ts with <code>`npm test`</code></p>
+<p>The test token expired in 2024. Give it an hour from the start of each run.</p>
 <div id="patch"><div class="file">auth.test.ts</div>
 <pre><del>− expiresAt: 1704067200000</del>
-<ins>+ expiresAt: Date.now() + 3600000</ins></pre></div>
+<ins>+ expiresAt: Date.now() + <span id="duration">3_600_000</span></ins></pre></div>
 <div id="edit"><p>Apply this change?</p><button data-state="apply">Apply fix</button><button data-state="skip">Decline</button></div>
 <div id="choices" hidden><p>Change applied. Run <em>npm test</em>?</p><button data-state="approved">Allow once</button><button data-state="denied">Deny</button></div>
-<div hidden id="running"><p>Running <em>npm test</em>…</p><button data-state="finished">Let tests finish</button><button data-state="interrupted">Interrupt</button></div>
+<div hidden id="running"><p>Running <em>npm test</em>…</p><button data-state="finished">Let tests finish</button><button data-state="interrupted">Simulate a crash</button></div>
 <div aria-live="polite" id="journal">
 <article hidden id="skip" data-outcome><h3>Change declined</h3>The file is unchanged. No tests ran.</article>
 <article hidden id="denied" data-outcome><h3>Test run declined</h3>The edit stays in place. The fix is unverified.</article>
-<article hidden id="approved" data-outcome><h3>Login test passed</h3>1 test passed. The command exited with code 0.</article>
-<article hidden id="interrupted" data-outcome><h3>Test interrupted</h3>The edit remains. Run the test again to check the fix.</article>
+<article hidden id="approved" data-outcome><h3>Verified · auth.test.ts</h3><p>npm test passed on this version. What if you change the expiry to 30 minutes?</p><button data-state="stale">Edit the file again</button></article>
+<article hidden id="stale" data-outcome><h3>Check out of date</h3><p>The test passed with a one-hour expiry. This version uses 30 minutes. It has not been tested.</p><button data-state="recheck">Review test command</button></article>
+<article hidden id="reverified" data-outcome><h3>Verified · auth.test.ts</h3>The new run passed with a 30-minute expiry. Both runs are in the session history.</article>
+<article hidden id="interrupted" data-outcome><h3>Outcome unknown</h3>Vain recorded the command but lost the result. Inspect the effects before deciding whether to retry. Vain won’t repeat it automatically.</article>
 </div><button hidden id="reset">↺ Start again</button>
-</div><div class="notice">This example never touches your files.</div>
+</div><div class="notice">Simulation only. No files change or commands run.</div>
 </section>
 </section>
 <section id="modes">
 <div class="wrap modes">
-<div><h2>What can I ask Vain?</h2>
-<p>Choose a mode to set the scope of the task.</p>
+<div><h2>Did the fix pass?</h2>
+<p>A passing test tells you what worked at one point in time. Vain links that result to the file versions you asked it to check.</p>
 <dl>
-<dt>Ask</dt><dd>Where does this app check my password?</dd>
-<dt>Plan</dt><dd>How would you add a password reset link?</dd>
-<dt>Code</dt><dd>Add the link and write a test for it.</dd>
-<dt>Review</dt><dd>Check my changes for missing error cases.</dd>
+<dt>Declare</dt><dd>Name the files and the check in your request.<pre>Verify auth.test.ts with `npm test`</pre></dd>
+<dt>Decide</dt><dd>Approve the edit and the test separately. If you skip the test, the edit stays unverified.</dd>
+<dt>Inspect</dt><dd>Open <code>/summary</code> to see what changed and which checks still apply. A passing command alone cannot verify files outside its declared scope.</dd>
 </dl></div>
 <figure class="print">
 <svg viewBox="0 0 640 580" id="plate" role="img" aria-label="Vain symbol in layered cross sections"><image href="v-lime.svg" x="85" y="95" width="470" height="385"/></svg>
@@ -89,14 +90,14 @@ cd ../vain-release &amp;&amp;
       <div class="wrap">
         <header class="section-head">
           <p class="eyebrow"><span>Product architecture</span></p>
-          <h2 id="architecture-title">Who controls a command?</h2>
-          <p>Vain checks each proposed action against your project’s permissions and records the outcome. <a href="sdk.html#use">See how an add-on reads a file</a> in four illustrated views.</p>
+          <h2 id="architecture-title">What can the model do on its own?</h2>
+          <p>The model can propose a tool. Vain checks the request against your permissions, even when it comes from an extension. <a href="sdk.html#use">See how an add-on reads a file</a> in four illustrated views.</p>
         </header>
         <ol class="layers">
-          <li><span class="layer-id">01 / Interface</span><h3>Terminal</h3><p>Ask, Plan, Code and Review modes scope the request. The interface shows approvals, tools and changes without requiring a Git repository.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/daily-interface.md">Daily interface <span aria-hidden="true">↗</span></a></li>
-          <li><span class="layer-id">02 / Core</span><h3>Routing and lifecycle</h3><p>Auto prefers an eligible local model. Registered capacity and context budget count; choosing a model explicitly does not bypass eligibility.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/core/routing.ts">Model selection <span aria-hidden="true">↗</span></a></li>
-          <li><span class="layer-id">03 / Execution</span><h3>Host and policy</h3><p>The host decides what the workspace allows. Remote inference is optional and off by default; at the default level, each remote send asks for approval.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/coding-application.ts">Coding application <span aria-hidden="true">↗</span></a></li>
-          <li><span class="layer-id">04 / Persistence</span><h3>SQLite journal</h3><p>Events, intents and results make the session resumable. The record separates what was proposed from what was executed and verified.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/sqlite-session-store.ts">Session persistence <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">01 / Modes</span><h3>Set the scope</h3><p>Ask, Plan and Review can inspect your project. Switch to Code for edits and commands. Your permission rules still apply.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/daily-interface.md">Daily interface <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">02 / Host</span><h3>Check access</h3><p>Vain checks each request before the tool runs. Portable add-ons run in isolation and must ask the host to read your files.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/29515b9e039b7b7d2410f2d85811383244c4ac98/src/host/coding-application.ts">Coding application <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">03 / Journal</span><h3>Recover a session</h3><p>If Vain stops after recording a command but before saving its result, it marks the outcome unknown. You decide whether to retry.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/main/durable-sessions.md">Session recovery ↗</a></li>
+          <li><span class="layer-id">04 / Core</span><h3>Verify the edit</h3><p>Vain compares the recorded check with the file versions it observed. Another edit can make a passing result stale.</p><a class="reference" href="https://github.com/cosmosdesigner/vain/blob/main/src/core/work-verification.ts">Verification logic ↗</a></li>
         </ol><div class="actions"><a href="sdk.html">Follow an add-on through Vain →</a><a href="#results">Benchmarks ↓</a></div>
       </div>
     </section>
