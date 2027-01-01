@@ -747,7 +747,7 @@ export class Conversation {
     this.providerRequested = true;
     this.dismiss();
     const controller = this.load = new AbortController();
-    const automatic = { label: "Auto · deterministic, local first", choose: () => this.setPin() };
+    const automatic = { label: "Auto · local primeiro", choose: () => this.setPin() };
     this.sheet = { title: "Models · checking availability…", choices: [automatic] };
     this.changed();
     try {
@@ -812,14 +812,14 @@ export class Conversation {
          ...models.map(({ model, evidenceLevel, displayName, reason, select, configureChat }) => ({
            label: configureChat
              ? model.runtime === "openrouter"
-               ? `openrouter · ${displayName ?? model.model} · discovered · add with tools`
-               : `openai · ${displayName ?? model.model} · discovered · add for chat (no tools)`
-             : select ? `ollama · ${model.model} · ${evidenceLevel} · installed; tool support unverified`
+               ? `openrouter · ${displayName ?? model.model} · adicionar (com tools)`
+               : `openai · ${displayName ?? model.model} · adicionar (só chat)`
+             : select ? `ollama · ${displayName ?? model.model} · instalado (não validado)`
               : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${!reason && evidenceLevel === "task-validated"
-                ? `tested ${model.tested.join("+")} · task-validated; ${model.contextTokens} context`
-                : `${evidenceLevel} · ${reason ?? (model.chatOnly ? `chat only; ${model.contextTokens} context`
-                  : model.functionTools ? (model.runtime === "openrouter" ? "function tools enabled · select explicitly" : "functions verified · select explicitly")
-                    : `${model.contextTokens} configured context; no task validation`)}`}`,
+                ? `verificado (${model.tested.join("+")})`
+                : reason ?? (model.chatOnly ? "só chat"
+                  : model.functionTools ? (model.runtime === "openrouter" ? "tools ativadas · selecionar" : "tools verificadas · selecionar")
+                    : evidenceLevel === "protocol-compatible" ? "compatível · não testado" : "não testado")}`,
           choose: () => {
             if (this.binding || this.client !== client) return;
             if (configureChat) {
