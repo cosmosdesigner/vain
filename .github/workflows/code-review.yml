@@ -1,0 +1,32 @@
+name: Code review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      npm_config_manage_package_manager_versions: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      # packageManager declares pnpm@10.x. Pin a compatible patch for this runner.
+      - name: Provision pnpm
+        run: npm install --global --ignore-scripts --no-audit --no-fund pnpm@10.11.0
+      - name: Provision locked dependencies
+        run: |
+          test "$(pnpm --version)" = 10.11.0
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Static typecheck
+        run: pnpm run typecheck
+      - name: Architectural boundaries
+        run: node --test tests/module-boundaries.test.mjs
