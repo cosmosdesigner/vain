@@ -50,20 +50,20 @@ test("offline catalog installs via TUI review without compilation or automatic g
   t.after(() => ui.shutdown());
   const pick = label => ui.sheet.choices.find(c => c.label.includes(label)).choose();
   await ui.addons();
-  await pick("Browse bundled");
+  await pick("Procurar add-ons incluídos");
   await pick("vain-git");
   assert.deepEqual(host.list(), []);
   await assert.rejects(host.review("install", "vain-git", { catalog: true, digest: "0".repeat(64) }),
     { code: "catalog_changed" });
-  await pick("Apply without granting");
+  await pick("Instalar sem dar");
   assert.deepEqual(host.installed("vain-git").grants, []);
   assert.equal(host.tools().length, 5);
   assert.equal(ui.client.runnerStarts, 0);
   if (process.platform !== "darwin") return;
-  assert.match(ui.sheet.detail(), /Queries limited/);
+  assert.match(ui.sheet.detail(), /Consultas limitadas/);
   await ui.addons();
   await pick("vain-git");
-  await pick("Enable all local");
+  await pick("Ativar todas as");
   assert.equal(host.queryAccess(git.id), "enabled");
 });
 
@@ -130,7 +130,7 @@ for (const kind of ["work", "personal"]) test(`bundled queries without prompts: 
     await ui.addons();
     await ui.sheet.choices[0].choose();
     await ui.sheet.choices.find(c => c.label.includes(git.id)).choose();
-    assert.match(ui.sheet.choices[0].label, /Apply and enable/);
+    assert.match(ui.sheet.choices[0].label, /Instalar e ativar/);
     await ui.sheet.choices[0].choose();
     const host = await ui.client.addons();
     assert.equal(host.queryAccess(git.id), "enabled");

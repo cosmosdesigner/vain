@@ -955,39 +955,39 @@ export class Conversation {
         id: selectedId, catalog: catalogDigest !== undefined, digest: catalogDigest,
       });
       const { id, version } = preview.manifest;
-      const label = preview.manifest.services ? "service" : "read";
-      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · review new ${label} grants` : "");
+      const label = preview.manifest.services ? "serviço" : "leitura";
+      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · rever novas permissões de ${label}` : "");
       const activate = async (grants: "allow" | "deny") => {
         this.canSwitch();
         const installed = apply(grants);
         const processes = installed.manifest.services?.processes;
         if (preview.automaticQueries) {
           this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
-            (host.queryAccess(id) === "enabled" ? "Local queries enabled · no further prompts." :
-              "Queries limited. Use /addons to enable local queries.") + "\n\n" +
+            (host.queryAccess(id) === "enabled" ? "Consultas locais ativadas · sem mais perguntas." :
+              "Consultas limitadas. Usa /addons para ativar consultas locais.") + "\n\n" +
             installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
         } else if (processes?.length) {
           const rules = new Map(processes.map(({ executable, metadata }) =>
             [JSON.stringify([executable, metadata]), { addon: id, executable, metadata }]));
           this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
-            "Process commands require personal mode and individual approval. Check profiles.personal.addonExecutables in your private config and restart after changes:\n" +
+            "Comandos de processo exigem modo pessoal e aprovação individual. Configura profiles.personal.addonExecutables na tua config privada e reinicia depois:\n" +
             JSON.stringify([...rules.values()], null, 2) + "\n\n" +
             installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
         } else json(`${id} @ ${installed.manifest.version} · ${action}`, installed);
       };
       const confirm = () => choose(heading, [
         ...(preview.automaticQueries && preview.requested.length ? [{
-          label: "Apply and enable local read-only queries · no further prompts", choose: () => activate("allow"),
+          label: "Instalar e ativar consultas locais só de leitura · sem mais perguntas", choose: () => activate("allow"),
         }] : []),
-        { label: "Inspect manifest, digest and requested scopes", choose: () => {
+        { label: "Ver manifesto, digest e permissões pedidas", choose: () => {
           this.dismiss();
           // Detail is read-only; Enter returns to the choices without changing the decision.
           this.sheet = { title: "Manifest and requested grants · Enter back", detail: () => JSON.stringify(preview, null, 2), back: confirm };
           this.changed();
         } },
-        { label: preview.requested.length ? `Apply without granting new ${label} scopes` : "Apply", choose: () => activate("deny") },
-        ...(preview.requested.length && !preview.automaticQueries ? [{ label: `Apply and grant all listed new ${label} scopes`, choose: () => activate("allow") }] : []),
-        { label: "Cancel", choose: list },
+        { label: preview.requested.length ? `Instalar sem dar as novas permissões de ${label}` : "Instalar", choose: () => activate("deny") },
+        ...(preview.requested.length && !preview.automaticQueries ? [{ label: `Instalar e dar todas as permissões de ${label} listadas`, choose: () => activate("allow") }] : []),
+        { label: "Cancelar", choose: list },
       ]);
       confirm();
     };
@@ -1020,28 +1020,28 @@ export class Conversation {
       this.canSwitch();
       const item = host.installed(id);
       const { enabled, grants, manifest } = item;
-      choose(`${id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${item.trust}`, [
+      choose(`${id} @ ${manifest.version} · ${enabled ? "ativado" : "desativado"} · ${item.trust}`, [
         ...(host.queryAccess(id) === "limited" ? [{
-          label: "Enable all local read-only queries · no further prompts",
+          label: "Ativar todas as consultas locais só de leitura · sem mais perguntas",
           choose: () => { this.canSwitch(); host.allowQueries(id, item.digest); manage(id); },
         }] : []),
-        { label: "Inspect installed manifest, digest and grants", choose: () => json(id, item) },
-        { label: enabled ? "Disable" : "Enable", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
-        { label: "Update · select archive or bundle", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
-        ...(item.previous ? [{ label: `Roll back to ${item.previous}`, choose: () => review("rollback", id) }] : []),
+        { label: "Ver manifesto instalado, digest e permissões", choose: () => json(id, item) },
+        { label: enabled ? "Desativar" : "Ativar", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
+        { label: "Atualizar · escolher ficheiro", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
+        ...(item.previous ? [{ label: `Repor versão ${item.previous}`, choose: () => review("rollback", id) }] : []),
         ...item.scopes.map(scope => ({
-          label: `${grants.includes(scope) ? "Revoke" : "Grant"} ${scope.includes(":") ? scope : `read: ${scope}`}`,
+          label: `${grants.includes(scope) ? "Retirar" : "Permitir"} ${scope.includes(":") ? scope : `leitura: ${scope}`}`,
           choose: () => { this.canSwitch(); host.grant(id, scope, !grants.includes(scope)); manage(id); },
         })),
         ...(enabled ? manifest.contributions.commands.map(({ name, description }) => ({
-          label: `Run ${name} · ${description}`,
-          choose: () => prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input)),
+          label: `Executar ${name} · ${description}`,
+          choose: () => prompt(`${name} · introduz argumentos JSON`, input => invoke(id, name, input)),
         })) : []),
         { label: "Remove", choose: () => choose(`Remove ${id} and its grants?`, [
-          { label: "Cancel", choose: () => manage(id) },
-          { label: "Remove package and rollback version", choose: () => { this.canSwitch(); host.remove(id); return list(); } },
+          { label: "Cancelar", choose: () => manage(id) },
+          { label: "Remover pacote e versão de rollback", choose: () => { this.canSwitch(); host.remove(id); return list(); } },
         ]) },
-        { label: "Back to add-ons", choose: list },
+        { label: "Voltar aos add-ons", choose: list },
       ]);
     };
     const packages = host.list();
@@ -1051,10 +1051,10 @@ export class Conversation {
       if (!item || extra.length || !item.manifest.contributions.commands.some(c => c.name === name)) {
         throw new Error("Unknown or disabled add-on command. See /addons.");
       }
-      return prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input));
+      return prompt(`${name} · introduz argumentos JSON`, input => invoke(id, name, input));
     }
-    choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} installed`, [
-      { label: "Browse bundled add-ons · offline", choose: async () => {
+    choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} instalados`, [
+      { label: "Procurar add-ons incluídos · offline", choose: async () => {
         const catalog = await host.catalog();
         this.canSwitch();
         choose("Bundled add-ons · select to review", [...catalog.map(({ manifest, digest }) => {
@@ -1062,16 +1062,16 @@ export class Conversation {
           const installed = current?.manifest.version === manifest.version;
           const action = current ? "update" : "install";
           return {
-            label: `${manifest.name} · ${manifest.id} @ ${manifest.version} · ${installed ? "installed" : action}`,
+            label: `${manifest.name} · ${manifest.id} @ ${manifest.version} · ${installed ? "instalado" : action}`,
             choose: () => installed ? manage(manifest.id) : review(action, manifest.id, manifest.id, digest),
           };
-        }), { label: "Back to add-ons", choose: list }]);
+        }), { label: "Voltar aos add-ons", choose: list }]);
       } },
-      { label: "Inspect a bundle or archive", choose: () => prompt("Bundle or archive path", async (path) =>
+      { label: "Inspecionar um ficheiro de add-on", choose: () => prompt("Bundle or archive path", async (path) =>
         json("Package inspection", await host.inspect(path))) },
-      { label: "Install a bundle or archive", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
+      { label: "Instalar um ficheiro de add-on", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
       ...packages.map(({ manifest, enabled, grants }) => ({
-        label: `${manifest.id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${grants.length} grants`,
+        label: `${manifest.id} @ ${manifest.version} · ${enabled ? "ativado" : "desativado"} · ${grants.length} permissões`,
         choose: () => manage(manifest.id),
       })),
     ]);
