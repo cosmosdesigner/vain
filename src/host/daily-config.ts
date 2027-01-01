@@ -9,6 +9,7 @@ import { validModelMeasurements, type CatalogModel } from "../core/routing.js";
 import { checkModelBudget } from "../core/session-context.js";
 import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
+import type { McpServerConfig } from "./mcp.js";
 
 export type ProfileKind = Exclude<Profile["kind"], "local">;
 export type ChatGPTSettings = { allowRemoteInference?: boolean; openAIHostId?: string; openRouterApiKey?: string };
@@ -16,6 +17,7 @@ export type AddonExecutable = { addon: string; executable: string; metadata?: st
 export type DailyConfig = {
   models: CatalogModel[];
   turnBudget?: Partial<TurnBudget>;
+  mcp?: { servers?: McpServerConfig[] };
   profiles?: {
     personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
       openRouterApiKey?: string; addonExecutables?: AddonExecutable[]; allowedCommands?: string[] };
@@ -50,6 +52,24 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
       parallelReads: { type: "integer", minimum: 1, maximum: 4 },
       repeatFailures: { type: "integer", minimum: 1, maximum: 20 },
     }, not: { required: ["timeoutMs", "maxActiveMs"] } },
+    mcp: { type: "object", required: [], additionalProperties: false, properties: {
+      servers: { type: "array", maxItems: 8, items: {
+        type: "object", required: ["id", "command", "allowlist"], additionalProperties: false, properties: {
+          id: { type: "string", pattern: "^[A-Za-z0-9._-]{1,128}$" },
+          command: { type: "string", minLength: 1, maxLength: 128 },
+          args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 1024, pattern: "^[^\\u0000]*$" } },
+          allowlist: { type: "array", minItems: 1, maxItems: 8, items: {
+            type: "object", required: ["name", "description", "inputSchema"], additionalProperties: false, properties: {
+              name: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
+              description: { type: "string", minLength: 1, maxLength: 256 },
+              inputSchema: { type: "object", required: ["type", "additionalProperties"], properties: {
+                type: { const: "object" }, additionalProperties: { const: false },
+              } },
+            },
+          } },
+        },
+      } },
+    } },
     profiles: { type: "object", additionalProperties: false, properties: {
       personal: profiles(["personal", "restricted", "disabled"], { ...remote, ...allowedCommands,
         addonExecutables: { type: "array", maxItems: 32, uniqueItems: true, items: {

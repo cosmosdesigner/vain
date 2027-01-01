@@ -30,6 +30,15 @@ function describeRun(target: Record<string, unknown>): string {
   return `"${commandText}"${cwd ? ` in "${cwd}"` : ""}`;
 }
 
+/** MCP calls name their logical destination with the reserved `mcp:` commandName prefix. */
+function mcpSummary(request: Approval): string {
+  const target = request.target ?? {};
+  const parts = typeof request.commandName === "string" ? request.commandName.split(":") : [];
+  const server = typeof target.server === "string" && target.server ? target.server : parts[1] ?? "";
+  const tool = typeof target.tool === "string" && target.tool ? target.tool : parts.slice(2).join(":");
+  return `Chamar a ferramenta MCP "${tool}" no servidor "${server}".`;
+}
+
 /** Deterministic one-line summary of an approval request; the exact JSON stays in `detail`. */
 function approvalSummary(request: Approval): string {
   const target = request.target;
@@ -38,6 +47,9 @@ function approvalSummary(request: Approval): string {
     const destination = typeof target.destination === "string" ? target.destination : "";
     return `Send this request for model "${model}" to "${destination}".`;
   }
+  // MCP tool calls are external effects on a named third-party server: show the
+  // logical destination explicitly instead of the generic run summary.
+  if (typeof request.commandName === "string" && request.commandName.startsWith("mcp:")) return mcpSummary(request);
   switch (request.capabilityType) {
     case "run": return `Run ${describeRun(target)}.`;
     case "write": return `Write "${typeof target.path === "string" ? target.path : ""}".`;
@@ -549,8 +561,12 @@ export class Conversation {
     const { destination, model } = request.target;
     const route = request.preview && typeof destination === "string" && typeof model === "string"
       ? JSON.stringify([request.sessionId, this.provider, destination, model]) : undefined;
-    if (this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
-    if (this.tier === 1 && route && route === this.trustedRoute) return "allow";
+    // MCP tool calls are external effects on a third-party server: the operator must
+    // confirm every call. Never auto-allow, not even in tier 0 (YOLO), and never trust
+    // it as a remembered route (runtime-mcp.md).
+    const mcp = typeof request.commandName === "string" && request.commandName.startsWith("mcp:");
+    if (!mcp && this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
+    if (!mcp && this.tier === 1 && route && route === this.trustedRoute) return "allow";
     const remember = this.tier === 1 && route;
     const summary = approvalSummary(request);
     const result = await this.ask(signal, request.preview

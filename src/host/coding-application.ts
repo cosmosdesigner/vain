@@ -18,6 +18,7 @@ import { SqliteSessionStore } from "./sqlite-session-store.js";
 import { Workspace } from "./workspace.js";
 import type { CommandMode } from "./workspace-command.js";
 import type { Addons } from "./addons.js";
+import type { McpHost } from "./mcp.js";
 import { inspectionTool } from "../core/questions.js";
 import type { Inspector } from "../sdk/inspection.js";
 import { isDailyMode, storedDailyBinding, withDailyMode } from "./daily-mode.js";
@@ -61,6 +62,7 @@ export async function createCodingApplication(options: {
   database?: string;
   modelBudgets?: Readonly<Record<string, ModelBudget>>;
   addons?: Addons;
+  mcp?: McpHost;
 }) {
   const profile = structuredClone(options.profile);
   const modelBudgets = new Map(Object.entries(structuredClone(options.modelBudgets ?? {})));
@@ -115,6 +117,7 @@ export async function createCodingApplication(options: {
        tools: () => selection?.chatOnly ? [] : [...registry.getTools().filter(({ capabilityType }) =>
          !inspectionOnly || capabilityType === "read" || capabilityType === "search").map(({ name }) => byName.get(name)!),
          ...(options.addons?.tools(dailyMode) ?? []),
+         ...(options.mcp?.tools(dailyMode) ?? []),
          ...(inspect ? [inspect] : [])],
       decide(request: Parameters<typeof validateCapability>[0]): Decision {
         if (inspectionOnly && (request.capabilityType === "run" || request.capabilityType === "write")) return "deny";

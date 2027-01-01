@@ -11,6 +11,7 @@ import { ChatGPTDiscoveryError, OpenAILogin } from "../providers/openai-login.js
 import { ScriptedProvider } from "../providers/scripted-provider.js";
 import { createCodingApplication, providerPolicy, type HostTurnInput, type Profile } from "./coding-application.js";
 import { openDailyConfig, type ChatGPTSettings, type ProfileKind } from "./daily-config.js";
+import { McpHost } from "./mcp.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
 import { commandPlatform, restrictedCandidate, windowsRunnerAvailable } from "./native-platform.js";
@@ -85,12 +86,17 @@ export async function openDailyApplication(workspace: string, directory: string,
           profile.commands ?? (kind === "work" ? "restricted" : "personal"),
           kind === "personal" ? state.config.profiles?.personal?.addonExecutables : undefined));
     };
+    // MCP servers are reviewed host config (config.json). Tools exist only in code mode of
+    // a bound profile; local mode and every other daily mode expose none. A missing or
+    // empty `mcp` section is not an error: it just exposes no tools.
+    let mcpHost: McpHost | undefined;
+    const mcp = () => mcpHost ??= new McpHost(kind === "local" ? [] : state.config.mcp?.servers ?? [], workspace);
     // Skills are plain context text, so unlike add-ons they work in every profile kind.
     let skillsHost: Promise<Skill[]> | undefined;
     const skills = () => skillsHost ??= discoverSkills(join(state.directory, "skills"), join(workspace, ".vain", "skills"));
     let populated: ReturnType<typeof entries> | undefined;
     const getApp = () => app ??= (kind === "local" ? Promise.resolve(undefined) : addons()).then((addons) => createCodingApplication({
-      workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),
+      workspace, profile, addons, mcp: mcp(), database: state.database, provider: new ScriptedProvider([]),
     }));
     const catalog = () => populated ??= entries();
     let configured = state.config.models;
@@ -389,6 +395,7 @@ export async function openDailyApplication(workspace: string, directory: string,
          return work.scripts(cwd);
        },
        addons,
+      mcp,
        skills,
        async orchestration(id: string) {
          if (!id.startsWith("orchestration-")) return undefined;
@@ -667,7 +674,10 @@ export async function openDailyApplication(workspace: string, directory: string,
         const turn = measured(input, entry, "Resume · original backend");
         return turn.record(await application.resumeTurn(turn.hooks, selection(entry, input.sessionId)));
       },
-      async close() { (await app)?.close(); },
+      async close() {
+        try { (await app)?.close(); }
+        finally { await mcpHost?.close(); }
+      },
     };
   }
 }
