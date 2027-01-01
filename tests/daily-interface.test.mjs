@@ -648,6 +648,27 @@ test("composer wraps printable ASCII without changing caret placement", () => {
   ]);
 });
 
+test("wrap keeps middle-dot labels on one row", () => {
+  for (const label of ["vain · local", "ready · idle", "notice · saved"]) {
+    assert.deepEqual(wrap(label, label.length), [{ before: label, caret: "", after: "" }]);
+  }
+});
+
+test("wrap preserves caret placement and row boundaries with a middle dot", () => {
+  assert.deepEqual(wrap("a·b", 3, 1), [{ before: "a", caret: "·", after: "b" }]);
+  assert.deepEqual(wrap("a·b", 4, 3), [{ before: "a·b", caret: " ", after: "" }]);
+  assert.deepEqual(wrap("a·b", 3, 3), [
+    { before: "a·b", caret: "", after: "" }, { before: "", caret: " ", after: "" },
+  ]);
+});
+
+test("wrap preserves combining marks and wide graphemes next to a middle dot", () => {
+  assert.deepEqual(wrap("a·\u0301😃", 5, 1), [{ before: "a", caret: "·\u0301", after: "😃" }]);
+  assert.deepEqual(wrap("a·\u0301😃", 3, 3), [
+    { before: "a·\u0301", caret: "", after: "" }, { before: "", caret: "😃", after: "" },
+  ]);
+});
+
 test("transcript joins an older call with its persisted result and expands full output", () => {
   const t = new Transcript();
   const ids = { sessionId: "s", turnId: "t", callId: "c" };

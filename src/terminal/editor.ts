@@ -86,9 +86,9 @@ export class PromptHistory {
 }
 
 export function wrap(text: string, width: number, cursor?: number) {
-  // The initial composer and ordinary short ASCII input fit on one row.
+  // Printable ASCII and U+00B7 (the label separator) each occupy one cell.
   // Leave room for an end caret; a full row puts it on the next line.
-  if ((text.length < width || (text.length === width && cursor !== text.length)) && !/[^ -~]/.test(text)) {
+  if ((text.length < width || (text.length === width && cursor !== text.length)) && !/[^ -~\u00b7]/.test(text)) {
     if (cursor === text.length) return [{ before: text, caret: " ", after: "" }];
     if (cursor !== undefined && Number.isInteger(cursor) && cursor >= 0 && cursor < text.length) {
       return [{ before: text.slice(0, cursor), caret: text[cursor], after: text.slice(cursor + 1) }];
