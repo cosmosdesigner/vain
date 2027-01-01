@@ -1,6 +1,6 @@
 {
   "profiles": {
-    "personal": { "commands": "personal", "allowRemoteInference": false, "openRouterApiKey": "sk-or-v1-REPLACE_ME" },
+    "personal": { "commands": "personal", "allowRemoteInference": false, "openRouterApiKey": "sk-or-v1-REPLACE_ME", "allowedCommands": ["git", "ls"] },
     "work": { "commands": "restricted", "approveWrites": true }
   },
   "models": [

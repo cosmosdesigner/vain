@@ -52,6 +52,8 @@ function routeIdentity({ backend, destination, model }: Entry) {
     model.contextTokens, model.reserveTokens, model.think]);
 }
 
+const defaultAllowedCommands = ["git", "ls", "find", "pwd", "cat", "grep", "head", "tail", "wc", "sort", "uniq", "diff"];
+
 export async function openDailyApplication(workspace: string, directory: string, initialProfile?: ProfileKind) {
   const state = await openDailyConfig(directory, workspace);
   if (initialProfile) await state.bind(initialProfile);
@@ -70,7 +72,7 @@ export async function openDailyApplication(workspace: string, directory: string,
     const { openAIHostId: hostId, allowRemoteInference, openRouterApiKey } = config ?? {};
     const profile: Profile = kind === "local" ? { kind, commands: "restricted" }
       : kind === "work" ? { kind, ...state.config.profiles?.work }
-      : { kind, ...state.config.profiles?.personal };
+      : { kind, ...(state.config.profiles?.personal ?? {}), allowedCommands: state.config.profiles?.personal?.allowedCommands ?? defaultAllowedCommands };
     let app: ReturnType<typeof createCodingApplication> | undefined;
     let addonHost: Promise<import("./addons.js").Addons> | undefined;
     let openedAddons: import("./addons.js").Addons | undefined;

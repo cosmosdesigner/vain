@@ -22,7 +22,7 @@ import { inspectionTool } from "../core/questions.js";
 import type { Inspector } from "../sdk/inspection.js";
 import { isDailyMode, storedDailyBinding, withDailyMode } from "./daily-mode.js";
 
-export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean } & (
+export type Profile = { grants?: ExtensionPolicy; approveWrites?: boolean; allowedCommands?: readonly string[] } & (
   | { kind: "local"; commands?: "restricted" | "disabled" }
   | { kind: "work"; commands?: "restricted" | "disabled"; allowRemoteInference?: boolean }
   | { kind: "personal"; commands?: CommandMode; allowRemoteInference?: boolean }
@@ -119,6 +119,7 @@ export async function createCodingApplication(options: {
       decide(request: Parameters<typeof validateCapability>[0]): Decision {
         if (inspectionOnly && (request.capabilityType === "run" || request.capabilityType === "write")) return "deny";
         if (request.capabilityType === "run" && mode === "disabled") return "deny";
+        if (request.capabilityType === "run" && request.commandName && profile.allowedCommands?.includes(request.commandName)) return "allow";
         // Add-on effects are checked separately at the broker with the actual path and grant.
         if (request.capabilityType && profile.grants && validateCapability(request, profile.grants) !== "allow") return "deny";
         return request.capabilityType === "run" || (request.capabilityType === "write" && profile.approveWrites)

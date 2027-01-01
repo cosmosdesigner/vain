@@ -18,9 +18,9 @@ export type DailyConfig = {
   turnBudget?: Partial<TurnBudget>;
   profiles?: {
     personal?: { commands?: "personal" | "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
-      openRouterApiKey?: string; addonExecutables?: AddonExecutable[] };
+      openRouterApiKey?: string; addonExecutables?: AddonExecutable[]; allowedCommands?: string[] };
     work?: { commands?: "restricted" | "disabled"; approveWrites?: boolean; allowRemoteInference?: boolean; openAIHostId?: string;
-      openRouterApiKey?: string };
+      openRouterApiKey?: string; allowedCommands?: string[] };
   };
 };
 const text = { type: "string", minLength: 1, maxLength: 256 };
@@ -30,6 +30,9 @@ const bool = { type: "boolean" };
 const remote = { allowRemoteInference: bool,
   openAIHostId: { type: "string", pattern: "^urn:uuid:[0-9a-fA-F-]{36}$" },
   openRouterApiKey: { type: "string", pattern: "^sk-or-v1-[a-zA-Z0-9_-]+$", maxLength: 256 } };
+const allowedCommands = { allowedCommands: { type: "array", maxItems: 32, uniqueItems: true, items: {
+  type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9._+-]*$", maxLength: 64,
+} } };
 const profiles = (commands: string[], extra = {}) => ({ type: "object", additionalProperties: false,
   properties: { commands: { enum: commands }, approveWrites: bool, ...extra } });
 const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyConfig>({
@@ -48,13 +51,13 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
       repeatFailures: { type: "integer", minimum: 1, maximum: 20 },
     }, not: { required: ["timeoutMs", "maxActiveMs"] } },
     profiles: { type: "object", additionalProperties: false, properties: {
-      personal: profiles(["personal", "restricted", "disabled"], { ...remote,
+      personal: profiles(["personal", "restricted", "disabled"], { ...remote, ...allowedCommands,
         addonExecutables: { type: "array", maxItems: 32, uniqueItems: true, items: {
           type: "object", required: ["addon", "executable"], additionalProperties: false,
           properties: { addon: text, executable: text, metadata: text },
         } },
       }),
-      work: profiles(["restricted", "disabled"], { ...remote }),
+      work: profiles(["restricted", "disabled"], { ...remote, ...allowedCommands }),
     } },
     models: { type: "array", maxItems: 40, items: {
       type: "object", additionalProperties: false,

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { readFile, writeFile, mkdir, mkdtemp, rm, symlink, link, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -189,6 +190,23 @@ test("policy denies remote work inference and commands/writes without approval o
   assert.equal(first.events.some(({ type }) => type === "tool-intent"), false);
   assert.equal(first.outcome.reason, "unresolved_tool_failures");
   await assert.rejects(() => readFile(join(directory, "denied.txt")), { code: "ENOENT" });
+});
+
+test("allowedCommands run without an approval prompt; unlisted commands still prompt", { skip: process.platform === "win32" }, async (t) => {
+  const directory = await fixture(t);
+  execFileSync("git", ["init", directory]);
+  const profile = { kind: "personal", allowedCommands: ["git"] };
+  const allowed = await turn(directory, [batch(run("git", ["status"])), final], {
+    approve: () => { throw new Error("allowedCommands must skip the approval prompt"); },
+  }, profile);
+  assert.equal(allowed.outcome.status, "completed");
+  assert.equal(allowed.events.some(({ type }) => type === "approval"), false);
+  assert.equal(allowed.results[0].ok, true);
+
+  const denied = await turn(directory, [batch(run("node", ["--version"])), final], { approve: () => "deny" }, profile);
+  assert.deepEqual(denied.events.filter(({ type }) => type === "approval").map(({ data }) => data.decision), ["pending", "deny"]);
+  assert.equal(denied.results[0].code, "denied");
+  assert.equal(denied.outcome.reason, "unresolved_tool_failures");
 });
 
 test("malformed and incomplete calls, duplicate IDs, repeated failures and budgets", async (t) => {
