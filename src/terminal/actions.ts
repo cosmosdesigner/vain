@@ -3,6 +3,7 @@ export const actions = [
   ["/mode", "Choose a turn mode"],
   ["/permissions", "Choose permission tier", ""],
   ["/permit", "Permitir comandos (correr sem pedir aprovação)"],
+  ["/skill", "Gerir skills reutilizáveis"],
   ["/sessions", "Open saved sessions", "Ctrl+R"],
   ["/status", "Show current state, profile, route and next step"],
   ["/history", "Search session activity"],

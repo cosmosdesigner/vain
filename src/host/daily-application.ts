@@ -15,6 +15,8 @@ import { inspector, type Observation, type KnowledgeState } from "../core/knowle
 import { Workspace } from "./workspace.js";
 import { commandPlatform, restrictedCandidate, windowsRunnerAvailable } from "./native-platform.js";
 import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { discoverSkills, type Skill } from "./skills.js";
 import type { DailyMode } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { isDailyMode, storedDailyBinding } from "./daily-mode.js";
@@ -83,6 +85,9 @@ export async function openDailyApplication(workspace: string, directory: string,
           profile.commands ?? (kind === "work" ? "restricted" : "personal"),
           kind === "personal" ? state.config.profiles?.personal?.addonExecutables : undefined));
     };
+    // Skills are plain context text, so unlike add-ons they work in every profile kind.
+    let skillsHost: Promise<Skill[]> | undefined;
+    const skills = () => skillsHost ??= discoverSkills(join(state.directory, "skills"), join(workspace, ".vain", "skills"));
     let populated: ReturnType<typeof entries> | undefined;
     const getApp = () => app ??= (kind === "local" ? Promise.resolve(undefined) : addons()).then((addons) => createCodingApplication({
       workspace, profile, addons, database: state.database, provider: new ScriptedProvider([]),
@@ -384,6 +389,7 @@ export async function openDailyApplication(workspace: string, directory: string,
          return work.scripts(cwd);
        },
        addons,
+       skills,
        async orchestration(id: string) {
          if (!id.startsWith("orchestration-")) return undefined;
          await assertBinding();

@@ -8,6 +8,8 @@ import { isDailyMode } from "../host/daily-mode.js";
 import type { DailyMode } from "../sdk/index.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { applySkills, type Skill } from "../host/skills.js";
 import type { OrchestrationSnapshot, OrchestrationControls } from "../host/orchestration-contract.js";
 import { orchestrationDetail, statusLabel } from "./orchestration-view.js";
 import { activityLabel, sanitizedReport } from "./session-activity.js";
@@ -64,6 +66,9 @@ export class Conversation {
   private roundSince?: number;
   private activeRound = 0;
   private stagnantRounds = 0;
+  // Named skillList: a `skills` field would shadow the public skills() command method.
+  private skillList?: Skill[];
+  private activeSkills = new Set<string>();
   get timing() { return this.activeSince !== undefined; }
   get activity() {
     if (this.state === "routing") return "Selecting a model…";
@@ -135,6 +140,7 @@ export class Conversation {
         if (this.client.kind === "local") this.message(
           "Local mode · no cloud or sign-in required. Start Ollama with an installed model, then choose it in /models (Ctrl+T).");
         else this.changed();
+        this.skillList = await this.client.skills().catch(() => []);
       } catch (error) { this.report(error); }
     })();
   }
@@ -220,7 +226,7 @@ export class Conversation {
     }
     this.subjects.delete(key);
     let started = false;
-    this.run((signal, hooks) => this.clientRequired().run({ instruction: text, mode, ...hooks, onEvent: (event) => {
+    this.run((signal, hooks) => this.clientRequired().run({ instruction: this.withSkills(text), mode, ...hooks, onEvent: (event) => {
       if (event.type === "start") started = true;
       hooks.onEvent(event);
     } }, this.session, pin, signal, (info) => this.routed(info)), () => {
@@ -506,6 +512,37 @@ export class Conversation {
       { label: "Cancelar", choose: () => this.dismiss() },
     ] };
     this.changed();
+  }
+  async skills(name?: string) {
+    await this.open();
+    this.canSwitch();
+    if (name !== undefined) {
+      const skill = this.skillList?.find((item) => item.name === name);
+      if (!skill) throw new Error(`Unknown skill: ${name}. Use /skill to list the available skills.`);
+      const active = this.activeSkills.has(name);
+      if (active) this.activeSkills.delete(name);
+      else this.activeSkills.add(name);
+      this.dismiss();
+      this.message(active ? `Skill desativada: ${name}.` : `Skill ativada: ${name} · entra no próximo turno.`);
+      return;
+    }
+    const list = this.skillList ?? [];
+    if (!list.length) {
+      return this.message(`No skills found. Add <name>.md or <name>/SKILL.md under ${join(this.directory, "skills")} ` +
+        `(global) or ${join(this.workspace, ".vain", "skills")} (project), then reopen /skill.`);
+    }
+    this.dismiss();
+    this.sheet = { title: `Skills · ${list.length} disponíveis`, choices: [
+      ...list.map((skill) => ({
+        label: `${this.activeSkills.has(skill.name) ? "Ativa" : "Inativa"} · ${skill.name} · ${skill.description}`,
+        choose: () => this.skills(skill.name),
+      })),
+      { label: "Cancelar", choose: () => this.dismiss() },
+    ] };
+    this.changed();
+  }
+  private withSkills(text: string) {
+    return applySkills(text, this.skillList ?? [], this.activeSkills);
   }
   private async approve(request: Approval, signal: AbortSignal): Promise<"allow" | "deny"> {
     if (signal.aborted) return "deny";

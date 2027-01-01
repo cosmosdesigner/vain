@@ -74,6 +74,7 @@ const help = `# Conversation
  - /show PATH — show a local text file here. /show --from LINE PATH — continue.
 - /addons — manage add-ons.
 - /addon ID.COMMAND — invoke an enabled command.
+- /skill — list, activate or deactivate reusable skills (.md in ~/.vain/skills or .vain/skills).
 - /profile — optionally bind the workspace to a personal or work profile.
 - /config — show configuration diagnostics.
 
@@ -405,6 +406,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        case "/chatgpt": return c.chatGPT();
        case "/permissions": return c.permissions(arg);
       case "/permit": return c.permit();
+      case "/skill": return c.skills(arg?.trim() || undefined);
       case "/auto": return c.setPin();
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
