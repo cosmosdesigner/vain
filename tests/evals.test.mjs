@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { cases } from "./evals/cases.mjs";
 import { runCase, runSuite } from "./evals/run.mjs";
@@ -11,6 +14,28 @@ test("offline coding evals pass and produce a repeatable report without timings"
   const statuses = ["pass", commandPlatform().personal ? "pass" : "skip", restricted, restricted, "pass", "pass"];
   assert.deepEqual(first.results.map(({ status }) => status), statuses, JSON.stringify(first, null, 2));
   assert.deepEqual(await runSuite(), first);
+});
+
+test("offline eval CLI runs and cleans up under an aliased temp directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vain-eval-alias-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, "target");
+  const alias = join(root, "alias");
+  await mkdir(target);
+  await symlink(target, alias, "junction"); // Directory symlink on POSIX; junction on Windows.
+
+  const runner = new URL("./evals/run.mjs", import.meta.url).href;
+  const fixtures = new URL("./evals/cases.mjs", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import { runCli } from ${JSON.stringify(runner)};
+    import { cases } from ${JSON.stringify(fixtures)};
+    process.exitCode = await runCli([], [cases.find(({ id }) => id === "find-callers")]);
+  `], { encoding: "utf8", timeout: 10000, env: { ...process.env, TMPDIR: alias, TEMP: alias, TMP: alias } });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr + child.stdout);
+  const report = JSON.parse(child.stdout);
+  assert.deepEqual(report.results.map(({ id, status }) => [id, status]), [["find-callers", "pass"]]);
+  assert.deepEqual(await readdir(target), []);
 });
 
 test("offline eval rejects an unintended file even if the agent turn completed", async () => {

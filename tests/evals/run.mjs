@@ -39,10 +39,13 @@ export async function runCase(spec, { timings = false } = {}) {
       (spec.profile === "personal" && spec.commands?.length && !host.personal)) {
     return { ...base, status: "skip", reason: "command execution unsupported for this profile on this platform" };
   }
-  const root = await realpath(await mkdtemp(join(tmpdir(), "vain-eval-")));
+  const temporaryRoot = await mkdtemp(join(tmpdir(), "vain-eval-"));
+  let root;
   let app;
   try {
-    execFileSync(process.execPath, [reset, join(root, "workspace")], { timeout: 5000 });
+    root = await realpath(temporaryRoot);
+    // Reset checks lexical containment under tmpdir(), which may be an alias.
+    execFileSync(process.execPath, [reset, join(temporaryRoot, "workspace")], { timeout: 5000 });
     const cwd = await realpath(join(root, "workspace"));
     const state = process.platform === "win32" ? join(root, "private-state") : root;
     if (process.platform === "win32") createWindowsPrivateDirectory(state);
@@ -115,7 +118,7 @@ export async function runCase(spec, { timings = false } = {}) {
     };
   } finally {
     try { app?.close(); }
-    finally { await rm(root, { recursive: true, force: true }); }
+    finally { await rm(root ?? temporaryRoot, { recursive: true, force: true }); }
   }
 }
 
