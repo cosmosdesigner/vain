@@ -7,9 +7,32 @@ passed your tests, control what tools can access and recover interrupted
 work without automatically repeating commands.
 
 [Try the interactive demo](https://cosmosdesigner.github.io/vain/#demo) ·
+[Platform support](#platform-support) ·
 [Quick start](#quick-start) ·
 [Explore the SDK](https://cosmosdesigner.github.io/vain/sdk.html) ·
 [Terminal guide](daily-interface.md)
+
+## Platform support
+
+The current `main` branch supports restricted commands on macOS.
+The [native execution preview](https://cosmosdesigner.github.io/vain/#platforms)
+adds Linux and Windows. Both are experimental. A working terminal alone
+doesn’t tell you whether Vain can run a protected command.
+
+| System | Restricted commands | What you need |
+| --- | --- | --- |
+| macOS | Available on `main` | The built-in macOS sandbox with `sandbox-exec` enabled |
+| Linux | Experimental preview | Bubblewrap and `prlimit`, with permission to create an isolated environment |
+| Windows | Experimental preview, no WSL | PowerShell, local NTFS storage and the native helper for your architecture. Only the Node.js executable running Vain is supported for restricted commands. |
+
+**Check your setup.** With the preview installed, run `vain doctor` in your
+project. It checks file access, editing and command execution separately.
+If protected commands are unavailable, you can still use the file tools
+your profile allows. An unverified result means the check was inconclusive.
+
+The preview covers workspace commands. Add-ons that launch external programs
+still require macOS. Use the [preview build and installation guide](https://github.com/cosmosdesigner/vain/blob/fdffd958edbccd836af45b5ab3a60e5e0397180d/release.md#install)
+for the platform installers. The npm package named `vain` belongs to another project.
 
 ## What makes Vain different?
 
@@ -25,7 +48,7 @@ work without automatically repeating commands.
 
 ### Who decides what can run?
 
-**[Permissions by task](https://cosmosdesigner.github.io/vain/#permissions)** · Ask, Plan and Review allow inspection only. Code can request changes. The host checks the active profile and permissions even when a model asks for more access. Restricted commands stop if the platform sandbox is unavailable.
+**[Permissions by task](https://cosmosdesigner.github.io/vain/#permissions)** · Ask, Plan and Review allow inspection only. Code can request changes. The host checks the active profile and permissions even when a model asks for more access. If the required protection is unavailable, Vain blocks the command. It never retries it without that protection.
 
 **[Model selection](https://cosmosdesigner.github.io/vain/#routing)** · Auto checks whether a model is online, has room for the request and has been tested for the task. It prefers eligible local models and explains rejected choices. A failed request never silently switches the current turn to another provider.
 
