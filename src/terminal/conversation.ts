@@ -478,6 +478,35 @@ export class Conversation {
     };
     this.changed();
   }
+  async permit() {
+    await this.open();
+    this.canSwitch();
+    const client = this.clientRequired();
+    if (client.kind === "local") throw new Error("Choose a profile with /profile before permitting commands.");
+    const allowed = client.allowedCommands ?? [];
+    const toggle = (command: string) => this.saveAllowed(client, allowed.includes(command)
+      ? allowed.filter((c) => c !== command) : [...allowed, command]);
+    const addOther = () => {
+      this.dismiss();
+      this.sheet = { title: "Permitir comando · nome (ex.: git)", prompt: (value) => {
+        const trimmed = value.trim();
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(trimmed)) throw new Error("Nome de comando inválido (ex.: git, npm, pytest).");
+        if (allowed.includes(trimmed)) throw new Error(`${trimmed} já está permitido.`);
+        return this.saveAllowed(client, [...allowed, trimmed]);
+      } };
+      this.changed();
+    };
+    const commonMissing = ["git", "npm", "node", "python3", "pytest", "docker"].filter((c) => !allowed.includes(c));
+    this.dismiss();
+    this.sheet = { title: `Comandos permitidos · ${client.kind}`, choices: [
+      ...allowed.map((command) => ({ label: `Remover · ${command}`, choose: () => toggle(command) })),
+      ...commonMissing.map((command) => ({ label: `Permitir · ${command}`, choose: () => toggle(command) })),
+      { label: "Permitir outro comando…", choose: addOther },
+      ...(allowed.length ? [{ label: "Limpar todos", choose: () => this.saveAllowed(client, []) }] : []),
+      { label: "Cancelar", choose: () => this.dismiss() },
+    ] };
+    this.changed();
+  }
   private async approve(request: Approval, signal: AbortSignal): Promise<"allow" | "deny"> {
     if (signal.aborted) return "deny";
     const { destination, model } = request.target;
@@ -738,6 +767,20 @@ export class Conversation {
       } },
     ] };
     this.changed();
+  }
+  private async saveAllowed(client: DailyClient, commands: string[]) {
+    this.canSwitch();
+    if (this.exiting || this.client !== client) throw new Error("Reopen /permit before saving.");
+    this.dismiss();
+    const saving = this.binding = (async () => {
+      const next = await client.saveAllowedCommands(commands);
+      this.trustedRoute = undefined;
+      await client.close();
+      this.client = next;
+      this.message(`Comandos permitidos: ${commands.join(" · ") || "(nenhum)"}.`);
+    })();
+    try { await saving; }
+    finally { this.binding = undefined; }
   }
   async models() {
     await this.open();

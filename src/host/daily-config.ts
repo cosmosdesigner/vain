@@ -241,6 +241,11 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       }
       return { ...current, models: [...current.models, model] };
     }),
+    saveAllowedCommands: (profile: ProfileKind, commands: string[]) => updateConfig(profile, (current) => {
+      const active = current.profiles?.[profile];
+      if (!active) throw new Error(`Profile ${profile} is not configured yet.`);
+      return { ...current, profiles: { ...current.profiles, [profile]: { ...active, allowedCommands: commands } } };
+    }),
     setChatGPTModelMode: (profile: ProfileKind, hostId: string, model: CatalogModel, enable: boolean) => updateConfig(profile, (current) => {
       const active = current.profiles?.[profile];
       if (!active?.allowRemoteInference || active.openAIHostId !== hostId) throw new Error("ChatGPT settings changed. Restart Vain.");

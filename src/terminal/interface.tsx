@@ -38,6 +38,7 @@ const help = `# Conversation
  - /models or Ctrl+T — choose a model.
  - /chatgpt — edit ChatGPT settings for the active profile.
  - /permissions — choose tier 2 (ask), 1 (trust a remote model), or 0 (YOLO).
+ - /permit — allow commands to run without an approval prompt, per profile.
 - /pin KEY — pin a model. /auto — select automatically.
 - /sessions or Ctrl+R — open a saved conversation.
  - /resume — continue an unfinished turn.
@@ -403,6 +404,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        case "/models": return c.models();
        case "/chatgpt": return c.chatGPT();
        case "/permissions": return c.permissions(arg);
+      case "/permit": return c.permit();
       case "/auto": return c.setPin();
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();

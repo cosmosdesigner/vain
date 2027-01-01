@@ -238,6 +238,26 @@ test("concurrent ChatGPT settings saves merge updates from two bound workspaces"
   });
 });
 
+test("allowed commands default to git for personal and /permit saves persist to config.json", async (t) => {
+  const { workspace, state } = await dirs();
+  t.after(async () => { await rm(dirname(state), { recursive: true, force: true }); });
+  await writeFile(join(state, "config.json"), JSON.stringify({ models: [], profiles: { personal: {} } }));
+  const daily = await openDailyApplication(workspace, state, "personal");
+  t.after(() => daily.client.close());
+  assert.ok(daily.client.allowedCommands.includes("git"), "personal defaults must permit git");
+  const updated = await daily.client.saveAllowedCommands(["git", "npm"]);
+  assert.deepEqual(updated.allowedCommands, ["git", "npm"]);
+  const saved = JSON.parse(await readFile(join(state, "config.json"), "utf8"));
+  assert.deepEqual(saved.profiles.personal.allowedCommands, ["git", "npm"]);
+  const reopened = await openDailyApplication(workspace, state);
+  t.after(() => reopened.client.close());
+  assert.deepEqual(reopened.client.allowedCommands, ["git", "npm"]);
+  const unbound = await openDailyApplication(join(dirname(state), "other-workspace"), state);
+  t.after(() => unbound.client.close());
+  assert.equal(unbound.client.kind, "local");
+  await assert.rejects(unbound.client.saveAllowedCommands([]), /Choose a profile with \/profile/);
+});
+
 test("ChatGPT discovery, TUI configuration and text streaming without tools", async (t) => {
   const { workspace, state } = await dirs();
   const conversation = new Conversation(workspace, state, "work");

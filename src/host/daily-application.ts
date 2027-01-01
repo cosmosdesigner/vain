@@ -353,6 +353,13 @@ export async function openDailyApplication(workspace: string, directory: string,
         Object.assign(state.config, updated);
         return client(kind);
       },
+      get allowedCommands() { return profile.allowedCommands; },
+      async saveAllowedCommands(commands: readonly string[]) {
+        if (kind === "local") throw new Error("Choose a profile with /profile before permitting commands.");
+        const updated = await state.saveAllowedCommands(kind, [...commands]);
+        Object.assign(state.config, updated);
+        return client(kind);
+      },
        inspection,
        file: state.file,
        async readPreview(path: string, startLine: number) {
