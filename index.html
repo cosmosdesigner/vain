@@ -48,7 +48,8 @@
 </section>
 <section id="modes" aria-labelledby="features-title">
 <div class="wrap features-head"><h2 id="features-title">What runs through Vain?</h2>
-<p>The AI suggests what to do. Vain enforces your permissions and uses the results of each command to track what actually happened. You can see which edits passed your checks, which need another test and which actions are still unconfirmed.</p></div>
+<p>The AI suggests what to do. Vain enforces your permissions and uses the results of each command to track what actually happened. You can see which edits passed your checks, which need another test and which actions are still unconfirmed.</p>
+<p>Items marked <strong>Branch preview</strong> describe work on the native execution branch, not the <code>main</code> build in the install guide. Some changes are still in development and aren’t in the published preview checkout yet.</p></div>
 <nav class="wrap feature-nav" aria-label="Feature groups"><a href="#evidence">01 &nbsp; Check the work ↓</a><a href="#control">02 &nbsp; Control access ↓</a><a href="#continuity">03 &nbsp; Keep your progress ↓</a></nav>
 <section id="evidence" class="chapter"><div class="wrap"><h3><span>01</span>See what’s verified.</h3>
 <article class="feature" id="checks">
@@ -93,6 +94,19 @@
 <button aria-pressed="true" aria-controls="permissions-a">Review mode</button><button aria-pressed="false" aria-controls="permissions-b">Code mode</button>
 <div aria-live="polite"><p id="permissions-a">Vain can inspect the test and explain the bug. Edits and commands are blocked.</p><p id="permissions-b" hidden>Vain can propose an edit. Under default local settings, running the test needs a separate approval.</p></div>
 </div></details></div></article>
+<article class="feature" id="permit">
+<div><p class="feature-label">Branch preview</p><h4>Choose which commands skip the prompt.</h4></div>
+<div><p>In a configured Personal or Work profile, <code>/permit</code> saves the command names that can run without a separate prompt. Without a saved list, Personal defaults to names including <code>git</code>, <code>ls</code> and <code>grep</code>; Work starts with none. Clear the list to save it empty. The implicit Local profile does not use it.</p>
+<details class="example"><summary>See an example</summary>
+<small>Simulation</small>
+<div class="case" role="group" aria-label="Command approval and execution limits example">
+<p><code>git</code> is on the profile’s list</p>
+<button aria-pressed="true" aria-controls="permit-a">Personal commands</button><button aria-pressed="false" aria-controls="permit-b">Restricted commands</button><button aria-pressed="false" aria-controls="permit-c">Commands disabled</button>
+<div aria-live="polite">
+<p id="permit-a">The list matches the command name, not its arguments. It does not make <code>git</code> read-only: Personal command mode is unsandboxed, and a Git subcommand can change your repository. Remove <code>git</code> if you want to review each run under the default approval settings.</p>
+<p id="permit-b" hidden>The list can skip the prompt, not the sandbox. Restricted commands still obey platform limits, including no workspace writes or network. If the sandbox is unavailable, the command is blocked.</p>
+<p id="permit-c" hidden>Vain blocks the command even if it is listed. The list also cannot enable commands in Ask, Plan or Review, or change file-write approvals or add-on grants.</p>
+</div></div></details></div></article>
 <article class="feature" id="platforms">
 <div><p class="feature-label">Native execution preview</p><h4>Check what can run on your machine.</h4>
 <a class="further" href="https://github.com/cosmosdesigner/vain/blob/fdffd958edbccd836af45b5ab3a60e5e0397180d/release.md#install">Preview setup guide ↗</a></div>
@@ -104,17 +118,18 @@
 <p id="platform-linux" hidden><strong>Experimental.</strong> Linux needs Bubblewrap and <code>prlimit</code>. Your system must allow Bubblewrap to create an isolated environment.</p>
 <p id="platform-win" hidden><strong>Experimental. No WSL required.</strong> The Windows preview uses PowerShell and a native helper on local NTFS storage. Restricted commands can only run the same Node.js executable as Vain.</p>
 </div></div>
-<p class="platform-note">In the preview, run <code>vain doctor</code> to check file access, editing and protected commands separately. An unverified check means Vain couldn’t confirm it. External programs launched by add-ons still require macOS.</p>
+<p class="platform-note">In the preview, run <code>vain doctor</code> to probe file access, editing and protected commands separately. An unverified check means Vain couldn’t confirm it. For a read-only check that makes no network requests and doesn’t run those probes, use <code>vain doctor --offline</code>. External programs launched by add-ons still require macOS.</p>
 </div></article>
 <article class="feature" id="routing">
 <div><h4>Vain picks a model tested for the task.</h4></div>
 <div><p>Vain’s Auto mode checks which tasks a model has been tested on and whether the request fits. It prefers a suitable local model and tells you why it skipped others. If a request fails, Vain won’t quietly send it elsewhere.</p>
+<p>With a local Splash model, seeing the ID in the server’s model list confirms availability, not that the model has passed a coding task.</p>
 <details class="example"><summary>See an example</summary>
 <small>Simulation</small>
 <div class="case" role="group" aria-label="Model selection example">
 <p>Task requires file editing</p>
-<button aria-pressed="true" aria-controls="routing-a">Chat only</button><button aria-pressed="false" aria-controls="routing-b">Editing tested</button>
-<div aria-live="polite"><p id="routing-a">Auto skips this model. A successful chat does not establish that it can edit code.</p><p id="routing-b" hidden>The model can qualify if it is available, fits the request and meets the other checks. A pin cannot override those checks.</p></div>
+<button aria-pressed="true" aria-controls="routing-a">Chat only</button><button aria-pressed="false" aria-controls="routing-b">Editing tested</button><button aria-pressed="false" aria-controls="routing-c">Splash model listed</button>
+<div aria-live="polite"><p id="routing-a">Auto skips this model. A successful chat does not establish that it can edit code.</p><p id="routing-b" hidden>The model can qualify if it is available, fits the request and meets the other checks. A pin cannot override those checks.</p><p id="routing-c" hidden>The configured model ID appears in Splash’s <code>/v1/models</code> list. That confirms the served alias, not the weights, usable context size or editing ability. Verify the setup separately and record evidence from actual tasks before relying on it in Auto.</p></div>
 </div></details></div></article>
 <article class="feature" id="models">
 <div><h4>You choose what leaves your machine.</h4></div>
@@ -135,12 +150,44 @@
 <p>vain-docs requests src/router.ts</p>
 <button aria-pressed="true" aria-controls="extensions-a">Read allowed</button><button aria-pressed="false" aria-controls="extensions-b">Revoke access</button>
 <div aria-live="polite"><p id="extensions-a">The worker gets the source and returns a Markdown draft. The bundled tool leaves your file unchanged.</p><p id="extensions-b" hidden>A new read is refused. Installing a package alone does not grant file access.</p></div>
-</div><a class="further" href="sdk.html#use">Explore the C4 diagrams →</a></details></div></article>
+</div><a class="further" href="sdk.html#sdk-map">Explore the C4 diagrams →</a></details></div></article>
+<article class="feature" id="mcp">
+<div><p class="feature-label">Branch preview</p><h4>Approve each call to a local MCP server.</h4></div>
+<div><p>Set up local Model Context Protocol servers under <code>mcp.servers</code> in Vain’s private <code>config.json</code>. Vain exposes only the names, descriptions and input schemas you put on each server’s allowlist. It does not discover tools from the server. Setup is config-only, and the transport is local standard input and output (stdio), not HTTP.</p>
+<p>Tools are available only in Code with an explicit Personal or Work profile. Every call names the server and tool and needs approval, even with automatic approvals enabled. Only bounded text comes back, and Vain treats it as untrusted. A local server runs as a separate program, not in the add-on sandbox: configure only servers you trust.</p>
+<details class="example"><summary>See an example</summary>
+<small>Simulation</small>
+<div class="case" role="group" aria-label="Local MCP tool approval and recovery example">
+<p>Call <code>lookup</code> on the <code>docs</code> server</p>
+<button aria-pressed="true" aria-controls="mcp-a">In Code</button><button aria-pressed="false" aria-controls="mcp-b">In Review</button><button aria-pressed="false" aria-controls="mcp-c">No result</button>
+<div aria-live="polite"><p id="mcp-a">With Personal or Work active and <code>lookup</code> on the <code>docs</code> allowlist, Vain asks you to approve <code>mcp:docs:lookup</code> before calling it.</p><p id="mcp-b" hidden>The tool is not offered in Review, even if it is on the allowlist.</p><p id="mcp-c" hidden>After an approved call, no result does not mean nothing happened. Vain cannot confirm the effect and does not replay the call. Check what the server actually did.</p></div>
+</div></details></div></article>
 </div></section>
 <section id="continuity" class="chapter"><div class="wrap"><h3><span>03</span>Pick up where you left off.</h3>
+<article class="feature" id="skills">
+<div><p class="feature-label">Branch preview</p><h4>Keep recurring instructions in Markdown.</h4></div>
+<div><p>Put Skills in <code>.vain/skills/</code> for a project or <code>~/.vain/skills/</code> for all projects with the default state directory. Use <code>&lt;name&gt;.md</code> or <code>&lt;name&gt;/SKILL.md</code>, with optional YAML frontmatter. A project Skill takes precedence over a global one with the same name.</p>
+<p>Use <code>/skill</code> to list or toggle Skills, or <code>/skill NAME</code> to toggle one directly. Vain also matches the Skill name or a <code>when</code> keyword in your prompt, ignoring case. The Markdown is added to the model’s context; it does not run code or grant permissions. Review project Skills before using them.</p>
+<details class="example"><summary>See the Conventional Commits example</summary>
+<p>Vain’s own project uses <code>.vain/skills/commits.md</code>. Here’s a short English version:</p>
+<pre><code>---
+name: commits
+description: Write Conventional Commits messages
+when:
+  - commit
+  - mensagem
+---
+Use prefixes like feat:, fix: and docs:.
+Keep the title under 72 characters and use the imperative.</code></pre>
+<small>Simulation</small>
+<div class="case" role="group" aria-label="Manual and automatic Skill activation example">
+<button aria-pressed="true" aria-controls="skills-a">Activate manually</button><button aria-pressed="false" aria-controls="skills-b">Match the prompt</button>
+<div aria-live="polite"><p id="skills-a"><code>/skill commits</code> turns on the instructions for later prompts in this conversation. Toggle it again to stop manual activation; keyword matches still apply.</p><p id="skills-b" hidden>“Draft a commit message” matches <code>commit</code> and adds the instructions for this turn. A draft might read <code>fix: refresh the login test token</code>. No Git command runs just because the Skill matched.</p></div>
+</div></details></div></article>
 <article class="feature" id="loops">
 <div><h4>Vain spots repeated work.</h4></div>
 <div><p>Vain compares what the AI learns from each search. If it keeps finding the same information, Vain can stop the loop and show you how far it got.</p>
+<p><strong>Branch preview:</strong> New turns default to 128 tool calls and 48 model rounds, up from 32 and 16 on <code>main</code>. There’s still a 30-minute active-time limit by default, excluding time spent waiting for your decisions.</p>
 <details class="example"><summary>See an example</summary>
 <small>Simulation</small>
 <div class="case" role="group" aria-label="Progress detection example">
@@ -151,6 +198,7 @@
 <article class="feature" id="continuation">
 <div><h4>Keep your progress when switching models.</h4></div>
 <div><p>When a smaller model can’t take the full conversation, Vain keeps your instructions, decisions, edits and failed checks. If even those won’t fit, it asks you to choose a larger model. The full history stays on your machine.</p>
+<p><strong>Branch preview:</strong> Use <code>/fork</code> to copy the conversation through a completed turn, or pick an earlier one with <code>/checkpoints</code>. The copy doesn’t roll back files or replay tools. Vain can block a fork if earlier effects are still unknown.</p>
 <details class="example"><summary>See an example</summary>
 <small>Simulation</small>
 <div class="case" role="group" aria-label="Session continuity example">
@@ -181,7 +229,7 @@
 </div></section>
 </section>
 <section id="install" class="section"><div class="wrap guide">
-<div><h2>Install Vain</h2><p>These steps build the current <code>main</code> branch. You’ll need Git, Node.js 24+, pnpm 10 and an interactive terminal. Restricted commands on this branch require macOS.</p>
+<div><h2>Install Vain</h2><p>These steps build the current <code>main</code> branch, not the branch preview described above. You’ll need Git, Node.js 24+, pnpm 10 and an interactive terminal. Restricted commands on this branch require macOS.</p>
 <a href="https://github.com/cosmosdesigner/vain/blob/main/release.md">Release guide ↗</a><p>Using Linux or Windows? <a href="#platforms">Check the native preview ↑</a></p><p>Build from this repository. The <code>vain</code> package on npm belongs to another project.</p></div>
 <div><h3>1. Build from source</h3>
 <p>With Git installed, start in a folder where you want to keep Vain.</p>
@@ -197,11 +245,14 @@ cd ../vain-release &amp;&amp;
 <h3>3. Choose a model</h3>
 <p>Start <a href="https://ollama.com/">Ollama ↗</a> with a model installed. Inside Vain, type <code>/models</code> and select it. Discovered models are marked unverified, so tool support may vary.</p>
 <p>Try asking <strong>“Where does this project start?”</strong></p>
-<a href="https://github.com/cosmosdesigner/vain/blob/main/daily-interface.md">Terminal guide ↗</a></div>
+<a href="https://github.com/cosmosdesigner/vain/blob/main/daily-interface.md">Terminal guide ↗</a>
+<h3>What’s different in the preview terminal?</h3>
+<p>Look for <span lang="pt-PT">“instalado (não validado)”</span> in <code>/models</code> for an installed model that hasn’t been validated for tasks. In <code>/addons</code>, <span lang="pt-PT">“Ver manifesto, digest e permissões pedidas”</span> lets you review what a package requests before installing it.</p>
+<p>The prompt marker separates your messages from model replies. The status shows a short reason when a turn stops; open <code>/summary</code> for file and command details. Approval prompts give you a plain-language summary, with the exact request available via <kbd>Ctrl+O</kbd>.</p></div>
 </div></section>
 <section id="product" class="wrap modes section">
 <div><h2>Follow a file request.</h2><p>See how Vain decides whether an add-on can read your code. Follow one request from the terminal to the worker in four C4 diagrams.</p>
-<div class="actions"><a href="sdk.html#use">Explore the SDK →</a><a href="#results">Benchmarks ↓</a></div></div>
+<div class="actions"><a href="sdk.html">Explore the SDK →</a><a href="#results">Benchmarks ↓</a></div></div>
 <figure class="print">
 <svg viewBox="0 0 640 580" id="plate" role="img" aria-label="Vain symbol in layered cross sections"><image href="v-lime.svg" x="85" y="95" width="470" height="385"/></svg>
 <figcaption><span id="caption" aria-live="polite">01 / Proposal</span><div><button id="prev" aria-label="Previous stage">←</button><button id="next" aria-label="Next stage">→</button></div></figcaption>
