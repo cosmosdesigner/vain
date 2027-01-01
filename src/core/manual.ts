@@ -17,8 +17,9 @@ export function commands(): string[] {
   } catch { /* Missing index: do not infer commands from workspace files. */ }
   return [];
 }
-export const topics = ["identity", "start", "models", "auto", "login", "openrouter", "commands", "tools",
-  "permissions", "diagnostics", "limits", "architecture", "sdk", "addons"] as const;
+export const topics = ["identity", "start", "models", "local-models", "model-verification", "auto", "login", "openrouter",
+  "commands", "tools", "permissions", "permit", "diagnostics", "limits", "budgets", "architecture", "sdk", "addons",
+  "skills", "mcp"] as const;
 export type Topic = typeof topics[number];
 export type Language = "pt" | "en";
 type Section = { id: Topic; aliases: string[]; title: string; pt: string; en: string };

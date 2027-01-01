@@ -121,6 +121,45 @@ test("the conversation explains local mode, live operations and distinct limits 
   assert.equal(answer("O que significa context_budget e cria um teste", ui.client.inspection()), undefined);
 });
 
+test("recent product features are explained offline in Portuguese and English", async (t) => {
+  const { workspace, state } = await fixture(t);
+  const ui = new Conversation(workspace, state, "work");
+  await ui.open();
+  t.after(() => ui.shutdown());
+  const unexpected = () => assert.fail("installed manual answers must not run a turn or contact a provider");
+  const run = t.mock.method(ui.client, "run", unexpected);
+  const fetch = t.mock.method(globalThis, "fetch", unexpected);
+  const questions = [
+    ["Como configuro o Splash?", /Ollama, llama-server e Splash.*config\.json privado.*127\.0\.0\.1:8000/],
+    ["How do I configure Splash?", /Ollama, llama-server and Splash.*private config\.json.*127\.0\.0\.1:8000/],
+    ["O que significa modelo verificado?", /instalado \(não validado\).*compatível · não testado.*protocolo, não capacidade.*verificado \(read\+edit\+run\).*capacidades efetivamente registadas/],
+    ["What does model verification mean?", /instalado \(não validado\).*installed Ollama trial.*compatível · não testado.*protocol compatibility, not task capability.*verificado \(read\+edit\+run\).*capabilities recorded/],
+    ["Como funciona /permit?", /personal ou work.*git, ls, find.*não se limita a git status.*não vence o modo disabled.*sem sandbox/],
+    ["How does /permit work?", /personal or work.*git, ls, find.*not limited to git status.*override disabled.*unsandboxed/],
+    ["Como funcionam as skills?", /~\/\.vain\/skills.*\.vain\/skills no projeto.*\/skill NOME.*inativa.*palavra-chave when.*commits\.md.*pedido remoto/],
+    ["How do skills work?", /~\/\.vain\/skills.*project's \.vain\/skills.*\/skill NAME.*inactive.*when keyword.*commits\.md.*remote request/],
+    ["Como configuro MCP?", /mcp\.servers.*config\.json privado.*allowlist.*Só em Code.*personal ou work.*aprovação explícita.*YOLO.*não há repetição automática/],
+    ["How do I configure MCP?", /mcp\.servers.*private config\.json.*allowlist.*Requires Code.*personal or work.*explicit approval.*YOLO.*no automatic replay/],
+    ["Quais são os limites do turno?", /48 rondas.*128 chamadas.*30 minutos.*\/resume.*context_budget é outro limite/],
+    ["What are the turn limits?", /48 model rounds.*128 tool calls.*30 minutes.*\/resume.*context_budget is a separate limit/],
+    ["Que add-ons estão incluídos?", /Procurar add-ons incluídos · offline.*manifesto, o digest.*vain addons template/],
+    ["Which addons are included?", /Procurar add-ons incluídos · offline.*manifest, digest.*vain addons template/],
+  ];
+  for (const [index, [question, expected]] of questions.entries()) {
+    assert.ok(ui.send(question), question);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui.transcript.rows.at(-2)?.text, question, question);
+    const reply = ui.transcript.rows.at(-1);
+    assert.equal(reply.kind, "vain", question);
+    assert.match(reply.text, expected, question);
+    assert.ok(reply.text.includes(index % 2 ? "Installed manual" : "Manual instalado"), question);
+  }
+  assert.equal(run.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(ui.providerRequested, false);
+  assert.equal(ui.session, undefined);
+});
+
 test("Conversation preserves token counts and separates disclosure from work", async t => {
   const { workspace, state } = await fixture(t);
   const ui = new Conversation(workspace, state, "work");
