@@ -10,10 +10,12 @@ import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
 import type { OrchestrationSnapshot, OrchestrationControls } from "../host/orchestration-contract.js";
 import { orchestrationDetail, statusLabel } from "./orchestration-view.js";
+import { activityLabel, sanitizedReport } from "./session-activity.js";
 
 type Configuration = Awaited<ReturnType<typeof openDailyApplication>>;
-export type Choice = { label: string; choose: () => void | Promise<void> };
-export type Sheet = { title: string; choices: Choice[] } | { title: string; detail: () => string; back?: () => void; markdown?: boolean } |
+export type Choice = { label: string; search?: string; choose: () => void | Promise<void> };
+export type Sheet = { title: string; choices: Choice[]; older?: () => Promise<void> } |
+  { title: string; detail: () => string; back?: () => void; markdown?: boolean; isolated?: boolean } |
   { title: string; prompt: (value: string) => void | Promise<void> };
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Unexpected error";
 
@@ -102,6 +104,7 @@ export class Conversation {
   private timer?: ReturnType<typeof setTimeout>;
   private exiting = false;
   private binding?: Promise<void>;
+  private forking?: Promise<void>;
   private tier: 0 | 1 | 2 = 2;
   private trustedRoute?: string;
   get permissionTier() { return this.tier; }
@@ -129,7 +132,8 @@ export class Conversation {
         this.metrics = host.metrics;
         this.config = await host.openDailyApplication(this.workspace, this.directory, this.requestedProfile);
         this.client = this.config.client;
-        if (this.client.kind === "local") this.message("Local mode · /models to choose an installed Ollama model · /profile optional");
+        if (this.client.kind === "local") this.message(
+          "Local mode · no cloud or sign-in required. Start Ollama with an installed model, then choose it in /models (Ctrl+T).");
         else this.changed();
       } catch (error) { this.report(error); }
     })();
@@ -179,7 +183,7 @@ export class Conversation {
     return this.client;
   }
   send(text: string) {
-    if (this.exiting || this.binding || !text.trim() || this.queued.length >= 16) return false;
+    if (this.exiting || this.binding || this.forking || !text.trim() || this.queued.length >= 16) return false;
     this.queuedModes[this.queued.length] = this.mode;
     this.queued.push(text);
     this.changed();
@@ -187,7 +191,7 @@ export class Conversation {
     return true;
   }
   private pump() {
-    if (!this.client || this.turn || this.previewing || this.paused || this.exiting || !this.queued.length) return;
+    if (!this.client || this.turn || this.previewing || this.forking || this.paused || this.exiting || !this.queued.length) return;
     const submitted = this.queued.shift()!;
     const mode = this.queuedModes.shift();
     const secret = redactDisclosure(submitted);
@@ -276,6 +280,7 @@ export class Conversation {
       await this.opening;
       await this.previewing?.catch(() => {});
       await this.binding?.catch(() => {});
+      await this.forking?.catch(() => {});
       await this.client?.close();
       clearTimeout(this.timer);
     })();
@@ -426,7 +431,7 @@ export class Conversation {
   private resumeOrchestration(clarification?: string) {
     const id = this.session;
     if (!id || !this.orchestration?.resumable) throw new Error("No resumable orchestration in this session.");
-    if (this.turn || this.previewing || this.binding) throw new Error("Wait for the current operation.");
+    if (this.turn || this.previewing || this.binding || this.forking) throw new Error("Wait for the current operation.");
     if (this.unfinished) throw new Error("Resume the active coding turn first.");
     if (this.orchestration.question && clarification === undefined) {
       this.dismiss();
@@ -572,7 +577,7 @@ export class Conversation {
     const client = this.clientRequired();
     const id = this.session;
     if (!id) throw new Error("Choose a session with /sessions first.");
-    if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
+    if (this.turn || this.previewing || this.forking) throw new Error("Wait for the current operation.");
     if (!this.unfinished && this.orchestration?.resumable) return this.resumeOrchestration();
     if (!this.unfinished && this.orchestration) throw new Error("This orchestration is not resumable. See /orchestrate.");
     this.run((signal, hooks) => client.resume({ sessionId: id, signal, ...hooks }, this.routed.bind(this)));
@@ -581,7 +586,7 @@ export class Conversation {
     const client = this.clientRequired();
     const id = this.session;
     if (!id) throw new Error("Choose a session with /sessions first.");
-    if (this.turn || this.previewing) throw new Error("Wait for the current operation.");
+    if (this.turn || this.previewing || this.forking) throw new Error("Wait for the current operation.");
     this.run((signal, hooks) => client.run({ ...hooks,
       instruction: "Continue the original objective from the previous partial turn. Verify current files before editing. Do not replay previous external effects." },
     id, this.pin, signal, this.routed.bind(this), true));
@@ -606,6 +611,84 @@ export class Conversation {
   showDetail(title: string, detail: () => string, markdown = false) {
     this.dismiss();
     this.sheet = { title, detail, markdown };
+    this.changed();
+  }
+  showStatus() {
+    if (this.decision) return this.inspectDecision();
+    this.showDetail("Status", () => {
+      const last = this.transcript.latestTurn();
+      const profile = this.client?.kind ?? (this.config ? this.config.kind : "not loaded");
+      const route = [this.provider, this.model].filter(Boolean).join(" · ");
+      const next = this.forking ? "Wait for the local session copy" :
+        this.state !== "idle" ? "Ctrl+C to interrupt" :
+        this.queued.length && this.paused ? "/go to release queue · /drop to discard oldest" :
+        this.unfinished || this.orchestration?.resumable ? "/recover to inspect before resuming" :
+        !this.client ? "vain doctor --offline for local prerequisites" :
+        !this.pin && !this.session ? "/models to choose an installed or configured model · /sessions for saved work" :
+        last && last.status !== "completed" ? "/recover to inspect recorded work" : "/history to browse activity";
+      return [
+        `Profile: ${profile} · permissions tier ${this.tier}`,
+        `State: ${this.forking ? "forking" : this.state} · queue: ${this.queued.length}${this.paused && this.queued.length ? " (paused)" : ""}`,
+        `Next mode: ${this.mode ?? "infer"} · model: ${this.pin ? `pin ${this.pinLabel ?? this.pin}` : "Auto"}`,
+        ...(this.activeMode ? [`Active mode: ${this.activeMode}`] : []),
+        ...(route ? [`${this.state === "idle" ? "Last" : "Observed"} route: ${route}`] : []),
+        `Session: ${this.unfinished || this.orchestration?.resumable ? "unfinished" : this.session ? "open" : "none open"}`,
+        ...(last ? [`Latest recorded outcome: ${last.status}`] : []),
+        `Next: ${next}`,
+      ].join("\n");
+    });
+  }
+  showHistory() {
+    if (this.decision) return this.inspectDecision();
+    this.dismiss();
+    const { client, session, transcript } = this;
+    const snapshot = transcript.historySnapshot();
+    let before = this.before, loading = false;
+    const choices = (): Choice[] => snapshot.rows.toReversed().map(row => ({
+      label: activityLabel(row), search: [row.text, row.operationTarget, row.route, row.mode].filter(Boolean).join(" "),
+      choose: () => {
+        if (this.decision) return this.inspectDecision();
+        this.showDetail("Local activity detail", () => rowDetail(row));
+        if (this.sheet && "detail" in this.sheet) this.sheet.back = () => {
+          this.sheet = sheet;
+          this.changed();
+        };
+      },
+    }));
+    const sheet: Extract<Sheet, { choices: Choice[] }> = {
+      get title() {
+        return `Session activity · ${loading ? "loading older…" : before !== undefined ? "partial" : "loaded"} · newest first`;
+      },
+      choices: choices(),
+      get older() {
+        return before !== undefined && client && session ? loadOlder : undefined;
+      },
+    };
+    const loadOlder = async () => {
+      if (!client || !session || before === undefined || loading) return;
+      // The cursor only exists after this client's session store has already been opened.
+      // Use its scoped SELECT without loading another app or changing the transcript's cursor.
+      loading = true;
+      this.changed();
+      try {
+        const page = await client.historyPage(session, before);
+        if (this.sheet !== sheet || this.transcript !== transcript || this.decision || this.exiting) return;
+        snapshot.prepend(page.events);
+        before = page.before;
+        sheet.choices = choices();
+      } finally {
+        loading = false;
+        if (this.sheet === sheet) this.changed();
+      }
+    };
+    this.sheet = sheet;
+    this.changed();
+  }
+  showSanitizedReport() {
+    if (this.decision) return this.inspectDecision();
+    const body = sanitizedReport(this.transcript.rows, this.before !== undefined);
+    this.dismiss();
+    this.sheet = { title: "Sanitized report", detail: () => body, isolated: true };
     this.changed();
   }
   async chatGPT() {
@@ -658,6 +741,7 @@ export class Conversation {
   }
   async models() {
     await this.open();
+    if (this.forking) throw new Error("Wait for the session fork.");
     if (this.binding) throw new Error("Wait for the profile change.");
     const client = this.clientRequired();
     this.providerRequested = true;
@@ -950,7 +1034,57 @@ export class Conversation {
     ]);
   }
   private canSwitch() {
-    if (this.turn || this.binding || this.previewing || this.queued.length) throw new Error("Finish the current operation and clear queued follow-ups before switching.");
+    if (this.turn || this.binding || this.forking || this.previewing || this.queued.length) {
+      throw new Error("Finish the current operation and clear queued follow-ups before switching.");
+    }
+  }
+  private forkSource() {
+    if (this.decision || this.exiting) throw new Error("Resolve the pending operation before forking.");
+    this.canSwitch();
+    if (!this.session) throw new Error("Open a saved conversation with /sessions before forking.");
+    if (this.session.startsWith("orchestration-")) throw new Error("Cannot fork an orchestration session.");
+    return this.session;
+  }
+  checkpoints() {
+    const source = this.forkSource();
+    const prompts = new Map<string, string>();
+    const choices: Choice[] = [];
+    for (const row of this.transcript.rows) {
+      if (!row.turnId) continue;
+      const id = row.turnId;
+      if (row.kind === "you" && !row.steering) prompts.set(id, row.text);
+      if (!row.completion) continue;
+      const prompt = prompts.get(id)?.replace(/\s+/g, " ").trim();
+      choices.push({
+        label: `${row.completion.status} · ${id}${prompt ? ` · ${prompt.slice(0, 100)}` : ""}`,
+        search: prompt,
+        choose: () => {
+          if (this.session !== source) throw new Error("Reopen /checkpoints in the current session.");
+          return this.fork(id);
+        },
+      });
+    }
+    if (!choices.length) return this.showDetail("Fork checkpoints", () => this.before === undefined
+      ? "No completed turn is loaded in this session."
+      : "No completed turn is loaded. Browse older pages in /details, then reopen /checkpoints.");
+    this.dismiss();
+    this.sheet = {
+      title: "Fork checkpoints · loaded turns · Enter to fork",
+      choices: choices.reverse(),
+    };
+    this.changed();
+  }
+  async fork(throughTurnId?: string) {
+    const source = this.forkSource();
+    const client = this.clientRequired();
+    this.dismiss();
+    const copying = this.forking = (async () => {
+      const id = await client.forkSession(source, throughTurnId);
+      if (!this.exiting) this.message(`Fork created · ${id}\nOpen it with /sessions. The original conversation remains open.`);
+    })();
+    this.changed();
+    try { await copying; }
+    finally { this.forking = undefined; this.changed(); }
   }
   async sessions() {
     await this.open();

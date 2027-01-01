@@ -5,7 +5,7 @@ import { hostPlatform } from "./native-platform.js";
 import { createWindowsPrivateDirectory, openNewPrivateFile, ownerControlled } from "./private-state.js";
 import { setTimeout as delay } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
-import type { CatalogModel } from "../core/routing.js";
+import { validModelMeasurements, type CatalogModel } from "../core/routing.js";
 import { checkModelBudget } from "../core/session-context.js";
 import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
@@ -64,6 +64,14 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
         tested: { type: "array", uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+        measurements: { type: "array", minItems: 1, maxItems: 3, items: {
+          type: "object", required: ["capability", "attempts", "successes"], additionalProperties: false,
+          properties: {
+            capability: { enum: ["read", "edit", "run"] },
+            attempts: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            successes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+          },
+        } },
         chatOnly: { const: true },
         functionTools: { const: true },
         think: { oneOf: [{ type: "boolean" }, { type: "string" }] },
@@ -79,6 +87,14 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
     } },
   },
 });
+
+function validateMeasurements({ models }: DailyConfig) {
+  for (const model of models) {
+    if (!validModelMeasurements(model)) {
+      throw new Error(`Invalid Vain config.json: ${model.key} measurements require unique task-validated capabilities and successes <= attempts`);
+    }
+  }
+}
 
 export const isProfile = (value: unknown): value is ProfileKind => value === "personal" || value === "work";
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -130,6 +146,7 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     try { config = JSON.parse(raw); } catch { throw new Error("Invalid JSON in Vain config.json"); }
   }
   if (!validate(config)) throw new Error(`Invalid Vain config.json: ${validate.errors?.[0]?.instancePath || "/"} ${validate.errors?.[0]?.message}`);
+  validateMeasurements(config);
   const keys = new Set<string>();
   const identities = new Set<string>();
   for (const model of config.models) {
@@ -173,8 +190,9 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       try {
         const fresh = await openDailyConfig(location, workspace, { readOnly: true });
         if (fresh.binding !== profile) throw new Error("ChatGPT settings require the active bound profile.");
-        const next = edit(fresh.config);
-        if (!validate(next)) throw new Error("Invalid settings or model catalogue limit reached.");
+         const next = edit(fresh.config);
+         if (!validate(next)) throw new Error("Invalid settings or model catalogue limit reached.");
+         validateMeasurements(next);
         const contents = `${JSON.stringify(next, null, 2)}\n`;
         if (Buffer.byteLength(contents) > 64 * 1024) throw new Error("Updated Vain config.json exceeds 64 KiB.");
         const temporary = join(location, `.config-${randomUUID()}.tmp`);

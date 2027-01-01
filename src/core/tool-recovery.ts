@@ -1,4 +1,4 @@
-import type { ToolResult } from "./coding-turn.js";
+import type { ToolResult } from "./execution-turn.js";
 
 type Call = { name: string; argumentsRaw: string };
 

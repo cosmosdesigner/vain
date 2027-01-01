@@ -5,12 +5,12 @@ import { createServer } from "node:http";
 import { changedFiles, snapshot } from "../dto-acceptance.mjs";
 import { SqliteSessionStore } from "../../build/host/sqlite-session-store.js";
 
-if (process.argv[2] === "seed") {
+if (["seed", "seed-activity", "seed-fork"].includes(process.argv[2])) {
   const [, , , workspace, database] = process.argv;
   const store = new SqliteSessionStore(database, { workspace: realpathSync(workspace), profile: "personal" });
   const id = "long-pty-session";
   await store.withWriter(id, true, async () => {
-    for (let i = 0; i < 420; i++) {
+    for (let i = 0; i < (process.argv[2] === "seed-fork" ? 3 : 420); i++) {
       const turnId = `seed-${i}`;
       const make = (type, data) => ({ id: randomUUID(), sessionId: id, turnId, type, data });
       await store.appendEvents(id, turnId, [
@@ -19,6 +19,24 @@ if (process.argv[2] === "seed") {
         make("model-round", { round: 1 }),
         make("delta", { delta: `Historical answer ${i}` }),
         make("complete", { status: "completed", reason: "final_answer", rounds: 1, calls: 0 }),
+      ]);
+    }
+    if (process.argv[2] === "seed-activity") {
+      const turnId = "synthetic-private-turn";
+      const event = (type, data, callId) => ({ id: randomUUID(), sessionId: id, turnId, type, data, callId });
+      await store.appendEvents(id, turnId, [
+        event("start", { instruction: "Synthetic private prompt", provider: "ollama-native",
+          model: "fixture-auto", workspace: realpathSync(workspace), profile: "personal" }),
+        event("tool-call", { toolName: "run", argumentsRaw: '{"command":"synthetic-command","cwd":"/private/synthetic-path"}' },
+          "synthetic-private-call"),
+        event("tool-result", { result: JSON.stringify({ ok: false, code: "synthetic-private-code", exitCode: 17,
+          stdout: "synthetic-private-output" }) }, "synthetic-private-call"),
+        event("tool-intent", { toolName: "run", target: { command: "synthetic-interrupted-command" } }, "synthetic-unknown-call"),
+        event("delta", { delta: "Synthetic private answer" }),
+        event("complete", { status: "blocked", reason: "synthetic-private-reason", rounds: 1, calls: 2, work: {
+          state: "blocked_or_interrupted", verification: "unverified", files: ["/private/synthetic-edit"], checks: [],
+          unknownEffects: true, untrackedCommands: true, nextStep: "synthetic-private-next-step",
+        } }),
       ]);
     }
   });

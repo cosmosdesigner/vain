@@ -217,6 +217,8 @@ export async function createCodingApplication(options: {
       await requireStore().withWriter(sessionId, true, async () => {});
       return sessionId;
     },
+    forkSession: (sessionId: string, throughTurnId?: string): Promise<string> =>
+      exclusive(() => requireStore().forkSession(sessionId, throughTurnId)),
     listSessions: () => requireStore().listSessions(),
     listResumable: () => requireStore().listResumable(),
     readHistory: (sessionId: string) => requireStore().readHistory(sessionId),

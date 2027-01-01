@@ -35,7 +35,7 @@ export function verifyPackedManifest(source, packed) {
     "missing packed production dependencies");
 }
 
-export function verifyTestReport(output) {
+export function verifyTestReport(output, { required = requiredTests, expectedSkips = [unsupportedTest] } = {}) {
   const lines = output.split(/\r?\n/);
   const summary = (key) => {
     const values = lines.flatMap((line) => {
@@ -66,10 +66,10 @@ export function verifyTestReport(output) {
     if (directive) skippedNames.push(name);
     if (!indent) seen.set(name, [...(seen.get(name) ?? []), Boolean(directive)]);
   }
-  assert.deepEqual(skippedNames, [unsupportedTest], "unexpected skipped tests");
-  assert.equal(skipped, 1, "unexpected TAP skip total");
-  assert.deepEqual(seen.get(unsupportedTest), [true], "missing expected unsupported-platform test");
-  for (const name of requiredTests) assert.deepEqual(seen.get(name), [false], `missing or non-passing test: ${name}`);
+  assert.deepEqual(skippedNames, expectedSkips, "unexpected skipped tests");
+  assert.equal(skipped, expectedSkips.length, "unexpected TAP skip total");
+  for (const name of expectedSkips) assert.deepEqual(seen.get(name), [true], `missing expected skipped test: ${name}`);
+  for (const name of required) assert.deepEqual(seen.get(name), [false], `missing or non-passing test: ${name}`);
   return { passed, skipped: skippedNames };
 }
 

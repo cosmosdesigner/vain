@@ -1,5 +1,5 @@
 import type { RunEvent, RunValue, RunVerification } from "../sdk/index.js";
-import type { TurnBudget } from "../core/coding-turn.js";
+import type { ExecutionBudget } from "../core/execution-turn.js";
 import { createEngineImplementation } from "./engine-implementation.js";
 
 export type EngineValue = RunValue;
@@ -7,8 +7,7 @@ export type EngineArguments = Record<string, EngineValue>;
 export type EngineResources = Readonly<Record<string, EngineValue>>;
 export type EngineDecision = "allow" | "deny" | "pending";
 export type EngineEffect = "read" | "write" | "external";
-export type EngineBudget = Pick<TurnBudget, "modelRounds" | "toolCalls" | "timeoutMs" | "maxActiveMs" |
-  "providerIdleMs" | "toolTimeoutMs" | "repeatFailures">;
+export type EngineBudget = ExecutionBudget;
 export type EngineEvent = RunEvent;
 type Awaitable<T> = T | Promise<T>;
 

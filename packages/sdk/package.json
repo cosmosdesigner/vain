@@ -17,6 +17,10 @@
     "./schemas": {
       "types": "./dist/schemas.d.ts",
       "import": "./dist/schemas.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "files": [
@@ -25,8 +29,10 @@
     "!dist/**/*.map"
   ],
   "scripts": {
-    "build": "cd ../.. && pnpm exec tsc -p packages/sdk/tsconfig.json",
-    "test": "echo 'SDK has no self-tests'"
+    "build": "node ../../node_modules/typescript/bin/tsc -p tsconfig.json",
+    "build:consumer": "node --run build && node ../../node_modules/typescript/bin/tsc -p tsconfig.consumer.json",
+    "test": "node --run build:consumer && node --test .consumer-build/tests/consumer.test.js",
+    "example": "node --run build:consumer && node .consumer-build/examples/word-count.js"
   },
   "engines": {
     "node": ">=24.0.0"

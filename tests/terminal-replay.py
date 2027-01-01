@@ -26,7 +26,7 @@ FIXTURE = ROOT / "tests/fixtures"
 NODE = shutil.which("node")
 ENTER, ESC, DOWN, LEFT, PGUP, PGDN = b"\r", b"\x1b", b"\x1b[B", b"\x1b[D", b"\x1b[5~", b"\x1b[6~"
 CTRL_C, CTRL_D, CTRL_R, CTRL_T, CTRL_Y = b"\x03", b"\x04", b"\x12", b"\x14", b"\x19"
-CTRL_P = b"\x10"
+CTRL_L, CTRL_P = b"\x0c", b"\x10"
 INSTRUCTION = ("Add optional locale to AccountDto and use it in both consumers, preserving displayName fallback. "
                "Add regression coverage. For this fixture the two functions should return locale when present, "
                "otherwise displayName. Preserve USER-NOTE.txt and run npm test.")
@@ -275,6 +275,8 @@ def welcome_view(binary, root):
         t.ready()
         t.wait("vain / signal")
         t.wait("──●──┼── /sessions")
+        t.wait("vain doctor --offline")
+        t.wait("Start Ollama, then /models to select an installed model.")
         t.wait("Ctrl+J newline")
         t.send("/mo")
         t.wait("╭─ /models ")
@@ -294,6 +296,118 @@ def welcome_view(binary, root):
         t.dispose()
     assert not log.exists()
     print(json.dumps({"welcome_view": "pass"}), flush=True)
+
+
+def daily_views(binary, root):
+    workspace, state, log = root / "activity-workspace", root / "activity-state", root / "activity-network"
+    workspace.mkdir()
+    state.mkdir(mode=0o700)
+    subprocess.run([NODE, str(FIXTURE / "terminal-provider.mjs"), "seed-activity", str(workspace),
+                    str(state / "sessions.sqlite")], check=True)
+    t = Terminal(binary, workspace, state, log, ("--profile", "personal", "--model", "private-pin"), details=False)
+
+    def files():
+        # Ignore SQLite's shared-memory coordination; compare all durable bytes and paths.
+        return {p: p.read_bytes() for base in (workspace, state) for p in base.rglob("*")
+                if p.is_file() and not p.name.endswith("-shm")}
+
+    try:
+        t.ready()
+        t.command("/report")
+        t.wait("No turn outcomes, pause checkpoints or tool activity recorded.")
+        t.send(ESC)
+        t.wait("activity-workspace · personal")
+        t.send(CTRL_R)
+        t.wait("long-pty-session")
+        t.send(b"long-pty-session\r")
+        t.wait("Turn blocked")
+        baseline = files()
+        t.command("/status")
+        t.wait("Profile: personal · permissions tier 2")
+        t.wait("State: idle · queue: 0")
+        t.wait("Next mode: infer · model: pin private-pin")
+        t.wait("Latest recorded outcome: blocked")
+        t.send(ESC)
+        t.wait("Turn blocked")
+        t.command("/history")
+        t.wait("Session activity · partial · newest first")
+        t.send("historical answer 370")
+        t.wait("No matches.")
+        t.send(CTRL_L)
+        t.wait("Answer · Historical answer 370")
+        t.send(ENTER)
+        t.wait("Local activity detail")
+        t.wait("Historical answer 370")
+        t.send(ESC)
+        t.wait("Turn blocked")
+        t.send(b"synthetic-private-draft" + CTRL_P + b"sanitized report\r")
+        t.wait("Sanitized report")
+        t.wait("Scope: loaded transcript only; older records omitted.")
+        t.wait("Tools: 0 ok, 1 failed or denied, 1 unknown, 0 pending.")
+        t.wait("Counts reflect recorded evidence, not independent verification.")
+        for marker in ("synthetic", "historical answer", "recorded request", "long-pty-session", "private-pin",
+                       "activity-workspace", "fixture-auto", str(workspace), str(state)):
+            assert marker not in t.screen.text().lower(), t.screen.text()
+        t.send(ESC)
+        t.wait("synthetic-private-draft")
+        assert files() == baseline, "opening or browsing views changed workspace or durable state"
+        assert t.close()["addonRunnerStarts"] == 0
+    finally:
+        t.dispose()
+    assert not log.exists(), "opening or browsing views attempted a network request"
+    print(json.dumps({"daily_views": "pass", "provider_calls": 0}), flush=True)
+
+
+def fork_view(binary, root):
+    workspace, state, log = root / "fork-workspace", root / "fork-state", root / "fork-network"
+    workspace.mkdir()
+    state.mkdir(mode=0o700)
+    sentinel = workspace / "README.md"
+    sentinel.write_text("Working files are not part of the fork.\n")
+    subprocess.run([NODE, str(FIXTURE / "terminal-provider.mjs"), "seed-fork", str(workspace),
+                    str(state / "sessions.sqlite")], check=True)
+    t = Terminal(binary, workspace, state, log, ("--profile", "personal"), details=False)
+
+    def open_session(id):
+        t.send(CTRL_R)
+        t.wait("Sessions · unfinished first")
+        t.send(id + "\r")
+        t.wait("Session opened.")
+
+    def fork_id():
+        return re.search(r"Fork created · ([0-9a-f-]{36})", t.screen.text())[1]
+
+    try:
+        t.ready()
+        open_session("long-pty-session")
+        t.wait("Historical answer 2")
+        t.command("/fork seed-0")
+        t.wait("The original conversation remains open.")
+        first = fork_id()
+        assert "Historical answer 2" in t.screen.text()
+        t.command("/checkpoints")
+        t.wait("Fork checkpoints · loaded turns · Enter to fork")
+        t.send(b"recorded request 1")
+        t.wait("completed · seed-1")
+        t.send(ENTER)
+        t.wait(lambda screen: "Fork created · " in screen and first not in screen)
+        second = fork_id()
+        assert first != second
+        open_session(first)
+        t.wait("Historical answer 0")
+        assert "Historical answer 1" not in t.screen.text()
+        open_session(second)
+        t.wait("Historical answer 1")
+        assert "Historical answer 2" not in t.screen.text()
+        open_session("long-pty-session")
+        t.wait("Historical answer 2")
+        assert list(workspace.iterdir()) == [sentinel]
+        assert sentinel.read_text() == "Working files are not part of the fork.\n"
+        assert t.close()["addonRunnerStarts"] == 0
+    finally:
+        t.dispose()
+    assert not log.exists(), "forking or selecting a fork attempted a network request"
+    print(json.dumps({"fork_view": "pass", "provider_calls": 0}), flush=True)
 
 
 def launches(binary, root, samples):
@@ -712,6 +826,10 @@ def answer_view(binary, root, port):
         assert "› Approve run" in t.screen.text()
         assert "› Actions" not in t.screen.text()
         assert "? run · awaiting approval · node" in t.screen.text()
+        t.send(ESC)
+        t.wait(lambda screen: "› Approve run" not in screen)
+        t.command("/fork")
+        t.wait(re.compile(r"Resolve the pending operation\s+before\s+forking").search)
         t.send(b"\x0e")  # Deny rather than executing the command.
         t.wait("Approval declined.")
         t.wait("Turn blocked · unresolved tool failures")
@@ -886,6 +1004,8 @@ def main():
             if not args.work_read_only:
                 startup = launches(binary, root, args.launches)
                 welcome_view(binary, root)
+                daily_views(binary, root)
+                fork_view(binary, root)
             server = subprocess.Popen([NODE, str(FIXTURE / "terminal-provider.mjs")], stdout=subprocess.PIPE, text=True)
             try:
                 port = int(server.stdout.readline())

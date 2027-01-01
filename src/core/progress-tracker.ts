@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ToolResult } from "./coding-turn.js";
+import type { ToolResult } from "./execution-turn.js";
 import { commandKey, confirmedChange, isFileEdit, observedExit, pathKey } from "./tool-effects.js";
 
 const historyLimit = 512;

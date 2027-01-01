@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
@@ -33,8 +33,13 @@ try {
 await mkdir(output, { mode: 0o700, recursive: true });
 const stage = await mkdtemp(join(dirname(output), ".vain-build-"));
 try {
+  const sdkReadme = "packages/sdk/README.md";
+  const readme = join(root, sdkReadme);
+  if (!(await lstat(readme)).isFile() || await realpath(readme) !== readme) {
+    throw new Error("SDK README must be a regular source file");
+  }
   for (const file of ["src", "tsconfig.json", "package.json", "manual.json", "packages/sdk/tsconfig.json",
-    "packages/sdk/package.json", "release.md", "daily-interface.md", "add-ons.md", "vain.config.example.json"]) {
+    "packages/sdk/package.json", sdkReadme, "release.md", "daily-interface.md", "add-ons.md", "vain.config.example.json"]) {
     await cp(join(root, file), join(stage, file), { recursive: true });
   }
   await symlink(join(root, "node_modules"), join(stage, "node_modules"), process.platform === "win32" ? "junction" : "dir");
@@ -61,7 +66,7 @@ try {
         ...(process.platform === "win32" ? [helper] : [])]) {
         if (!entries.has(file)) throw new Error(`Missing package asset: ${file}`);
       }
-    }
+    } else if (!files.some(({ path }) => path === "README.md")) throw new Error("Missing SDK package README.md");
     hashes.push(`${createHash("sha256").update(await readFile(join(output, filename))).digest("hex")}  ${filename}`);
   }
   const checksums = hashes.join("\n") + "\n";

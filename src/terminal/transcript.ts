@@ -257,6 +257,15 @@ export class Transcript {
     return this.rows.findLast((row) => row.pausedWork || row.completion || beginsTurn(row))?.pausedWork;
   }
 
+  /** Browsing can merge older pages without changing the view's transcript or scroll anchors. */
+  historySnapshot() {
+    const snapshot = new Transcript();
+    snapshot.beginsWithDelta = this.beginsWithDelta;
+    snapshot.rows = this.rows.map((row) => ({ ...row }));
+    for (const row of snapshot.rows) if (row.kind === "tool") snapshot.tools.set(row.id, row);
+    return snapshot;
+  }
+
   prepend(events: readonly RunEvent[]) {
     const older = new Transcript();
     for (const event of events) older.append(event);

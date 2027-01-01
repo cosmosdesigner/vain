@@ -53,7 +53,34 @@ Replace `SHA256` with the inspected digest and run in a workspace bound to the p
 
 ## SDK 1.1 authoring kit (wire version 1)
 
-Use `import { bundle } from "@vain/sdk/bundle"` in a Node build script.
+### Offline CLI
+
+```sh
+vain addons template > input.json
+# Edit the manifest and the guest source string in input.json.
+vain addons pack < input.json > hello-addon.vain-addon
+vain addons validate hello-addon.vain-addon
+```
+
+`template` prints JSON for a no-grants starter command. `pack` accepts one
+UTF-8 JSON object `{ "manifest": { ... }, "source": "..." }` (up to 384 KiB on
+stdin). Leave out `entrySha256`: the SDK derives it from the supplied guest
+source. Vain validates the resulting archive against the same rules as
+installation before emitting it to stdout. The shell redirections above, not
+Vain, create files.
+
+`validate` reads one explicit local regular `.vain-addon` file (no directories,
+symlinks or hard links). It prints only the package digest, SDK wire version
+and contribution/read-scope counts, not manifest text, paths or source. Invalid
+input exits `1` with a diagnostic on stderr and no archive or summary on stdout.
+These commands do not open profile state, contact providers, execute any guest
+source, or check its JavaScript syntax or runtime behaviour. Do not pipe secrets
+or environment files into authoring commands.
+
+### SDK build scripts and services
+
+Use `import { bundle } from "@vain/sdk/bundle"` in a Node build script when you
+want a programmatic build.
 `bundle(manifest, source)` fills in `entrySha256` and returns `{ archive, sha256 }`.
 Write the archive as UTF-8. Never import host modules. The optional `services`
 field requests additional grants, independent of `capabilities` read scopes:

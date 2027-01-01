@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { runCodingTurn, ToolError, type CodingTool } from "../core/coding-turn.js";
+import { runExecutionTurn, ToolError, type ExecutionTool } from "../core/execution-turn.js";
 import { stable } from "../core/progress-tracker.js";
 import type { InternalRequest, StreamEvent, StreamProvider } from "../providers/internal-types.js";
 import type * as API from "./engine.js";
@@ -126,8 +126,13 @@ export function createEngineImplementation(options: API.EngineOptions): API.Engi
         throw new TypeError("Runtime resources must be an object");
       }
       operation.budget = { ...initialBudget, ...operation.budget };
-    } else if (operation.approval) operation.approval = { ...operation.approval };
+    } else if (operation.approval !== undefined) operation.approval = { ...operation.approval };
     const drive = async () => {
+      if (!("objective" in operation) && operation.approval &&
+          (typeof operation.approval.id !== "string" || !operation.approval.id ||
+            (operation.approval.decision !== "allow" && operation.approval.decision !== "deny"))) {
+        throw new TypeError("Runtime approval requires an ID and an explicit allow or deny decision");
+      }
       const loaded = await journal.readSession(identity.sessionId, identity.turnId);
       let prior: readonly API.EngineEvent[] = [];
       let objective: string;
@@ -170,7 +175,7 @@ export function createEngineImplementation(options: API.EngineOptions): API.Engi
           yield { type: "complete", usage: response.usage };
         },
       };
-      const tools: CodingTool[] = [...definitions.values()].map(({ definition, execute, schemaHash }) => ({
+      const tools: ExecutionTool[] = [...definitions.values()].map(({ definition, execute, schemaHash }) => ({
         definition,
         prepare(input, callId) {
           if (!callId) throw new TypeError("Runtime tool execution requires a call ID");
@@ -196,7 +201,7 @@ export function createEngineImplementation(options: API.EngineOptions): API.Engi
       const recordedApproval = suppliedApproval && prior.findLast(({ type, callId, data }) =>
         type === "approval" && callId && data && "request" in data &&
         approvalFor(identity, callId, data.request.target).id === suppliedApproval.id)?.data;
-      await runCodingTurn({
+      await runExecutionTurn({
         ...identity, model: provider.id, instruction: objective, budget, signal,
         onEvent(event) {
           try { hooks?.onEvent?.(structuredClone(event)); } catch { /* observer only */ }
@@ -209,8 +214,7 @@ export function createEngineImplementation(options: API.EngineOptions): API.Engi
           return await approve?.(approval, approvalSignal) ?? "pending";
         },
       }, {
-        store: journal, provider, providerTarget: { destination: "host-callback" }, providerDecision: "allow",
-        profile: "runtime", workspace: "", modelBudget: { contextTokens: contextLimit - Buffer.byteLength(JSON.stringify(resources)),
+        store: journal, provider, modelBudget: { contextTokens: contextLimit - Buffer.byteLength(JSON.stringify(resources)),
           reserveTokens: contextReserve },
         tools: () => tools,
         decide(request) {
@@ -222,24 +226,22 @@ export function createEngineImplementation(options: API.EngineOptions): API.Engi
             return decision === "allow" || decision === "pending" ? decision : "deny";
           } catch { return "deny"; }
         },
-        durable: { output: async () => null, ...(prior.length && { resume: { turnId: identity.turnId, events: prior } }) },
-        headless: {
-          resources, verifyRequired,
-          acknowledgeUnknownEffect: "objective" in operation ? undefined : operation.acknowledgeUnknownEffect,
-          verify: verify && (async (answer, events, verificationSignal) => {
-            try {
-              const verification = json(await verify({ ...identity, objective, answer, resources: structuredClone(resources),
-                events: structuredClone(events), signal: verificationSignal }), resourceLimit);
-              return typeof verification?.ok === "boolean" && (verification.reason === undefined || typeof verification.reason === "string")
-                ? verification : { ok: false, reason: "invalid_verification" };
-            } catch {
-              verificationSignal.throwIfAborted();
-              return { ok: false, reason: "verifier_error" };
-            }
-          }),
-          reserve: hooks?.reserve && (async (kind, operationSignal, callId) =>
-            await hooks.reserve!({ ...identity, kind, callId, signal: operationSignal }) === true),
-        },
+        resume: prior.length ? { turnId: identity.turnId, events: prior } : undefined,
+        resources, verifyRequired,
+        acknowledgeUnknownEffect: "objective" in operation ? undefined : operation.acknowledgeUnknownEffect,
+        verify: verify && (async (answer, events, verificationSignal) => {
+          try {
+            const verification = json(await verify({ ...identity, objective, answer, resources: structuredClone(resources),
+              events: structuredClone(events), signal: verificationSignal }), resourceLimit);
+            return typeof verification?.ok === "boolean" && (verification.reason === undefined || typeof verification.reason === "string")
+              ? verification : { ok: false, reason: "invalid_verification" };
+          } catch {
+            verificationSignal.throwIfAborted();
+            return { ok: false, reason: "verifier_error" };
+          }
+        }),
+        reserve: hooks?.reserve && (async (kind, operationSignal, callId) =>
+          await hooks.reserve!({ ...identity, kind, callId, signal: operationSignal }) === true),
       });
       const committed = await journal.readSession(identity.sessionId, identity.turnId);
       const result = committed && readResult(identity, committed);

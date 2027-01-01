@@ -20,6 +20,56 @@ this file. Use `/profile` or `--profile` if you want to bind `personal` or `work
 Vain remembers that binding, keeps the session namespaces separate and refuses
 to silently change it.
 
+## Offline quick start and project baseline
+
+From the workspace you intend to use, run `vain doctor --offline` (or
+`node /path/to/vain/build/terminal/cli.js doctor --offline` from a checkout).
+Pass `--state-dir DIR` if you intend to use a different private directory.
+The JSON checks Node and SQLite, interactive terminal availability, workspace
+access, state location and POSIX ownership, config file metadata, and static
+restricted-runner prerequisites. Missing state and config are normal on first
+use. Exit `1` means a blocker or invalid arguments; a piped terminal or a
+missing sandbox prerequisite is a warning, not a launch blocker. `not-checked`
+is not a pass. Windows ACLs and actual sandbox operation are not verified.
+
+Offline doctor does not read config or profile binding contents, open sessions,
+probe providers (including loopback), access login stores, or create or change
+state. `--profile personal|work` only records your requested profile in this
+report; no existing binding is checked or changed. Plain `vain doctor` retains
+its loopback and disposable fixture probes; use `--offline` for a no-network,
+read-only check. Once prerequisites are in place, start `vain` interactively
+without `--profile` to retain an existing binding or use local mode if unbound.
+Use `/models` when you explicitly want to discover a model already installed
+on local Ollama. Start Ollama first; if the picker has only Auto and you have
+no configured catalogue, check that Ollama is running and has a model installed,
+then reopen the picker and select it. For a first prompt, use `/mode ask` and
+ask a small question about the project. `/status` shows what is selected and
+suggests a next step; `/help` includes the startup steps.
+
+From the repository root, with the current source already built:
+
+```sh
+node scripts/offline-baseline.mjs --samples 30
+# Equivalent project script:
+pnpm --silent run baseline:offline --samples 30
+```
+
+This checkout-only command runs the built CLI's `--help` in serial child
+processes and prints JSON with the project and runtime versions, requested,
+attempted and completed sample counts, individual timings and nearest-rank
+percentiles. It measures wall-clock time from spawn through exit and output
+capture, with no warmup or filesystem-cache reset. The launcher passes no
+user environment to children, disables the Node compile cache, and does not
+open user state, contact providers or start the interactive UI. The defaults
+are 30 samples, a 1–100 sample range and a 5 s timeout per sample. A failed
+sample stops the run and exits `1` (invalid arguments exit `2`); do not compare
+a partial sample set as a complete run. Compare on the same host, Node runtime
+and build procedure. This is not a TUI readiness, model quality or latency gate.
+The [scripted evals](tests/evals/README.md) and the existing PTY replay are
+separate checks for coding-loop behaviour and interactive performance.
+
+## Interactive controls
+
 - The default history shows your messages on the right and model responses on
   the left, without technical logs. Recent operations appear above the composer:
   the tool, target, approval state, elapsed time while running, and result.
@@ -44,6 +94,27 @@ to silently change it.
 - `/details` toggles technical history with prompts, routing, tool activity and
   turn outcomes. `--details` starts in that view. In technical history, Tab,
   arrows and Enter focus, select and expand rows.
+- `/status` is a compact read-only view of the profile, permissions tier, current
+  state, queue, next mode and model selection, observed route when available,
+  and latest recorded outcome. It does not check provider availability.
+- `/history` searches a snapshot of the open session's activity, newest first.
+  Type words to filter by prompts, answers, tool names and targets, or outcomes;
+  use arrows or PgUp/PgDn to navigate and Enter to inspect a match. When the
+  title marks the snapshot partial, Ctrl+L adds one older page from this session
+  and keeps the current filter. This does not move the conversation's scroll
+  position or fetch separate command-output blobs. Open saved sessions
+  explicitly with `/sessions`. History is local inspection, **not sanitized**.
+- `/report` explicitly opens a sanitized report in the TUI. It shows only fixed
+  labels and counts of observed turn outcomes, pause checkpoints, tool states,
+  and turns recorded as changed with or without verification. It excludes
+  identifiers, user and model text, routes, paths, commands, output, reasons and
+  credentials. The report covers only the main transcript's loaded evidence,
+  not the extra pages read inside `/history`, other sessions or orchestration
+  checkpoints. It marks when older records are omitted; zero counts describe
+  loaded evidence only. It does not run checks, write a file or send anything.
+  In `--scrollback`, older terminal output remains visible: share only the report.
+  None of these three views calls a provider, changes the session or resolves
+  an approval.
 - Ctrl+P or `/actions` opens the action palette. Type to filter by name,
    command or shortcut, use arrows to select, Enter to open and Escape to
    return to your draft. It does not replace a pending approval.
@@ -134,8 +205,21 @@ to silently change it.
    original backend. `/recover` opens the reason, recorded work, diff and failed
    check. A missing model conclusion is not evidence of success; unknown tool
    effects must be inspected. A cancelled turn is finished, not replayed; the
-   host only allows `/continue` on eligible partial results. Reopening does not
-   restore or send drafts or queues, and browsing does not replay effects.
+    host only allows `/continue` on eligible partial results. Reopening does not
+    restore or send drafts or queues, and browsing does not replay effects.
+- `/fork` explicitly copies the current session through its newest completed
+  turn. Use `/fork TURN-ID` for an earlier checkpoint, or `/checkpoints` to
+  filter and select a completed turn in the loaded transcript. Use `/details`
+  and PgUp to load older turns before reopening that picker. A checkpoint is
+  a recorded end of turn, not a guarantee of success or reproducibility.
+  The host can reject unsafe histories, including unknown effects. Forking is
+  unavailable while work, approvals or queued follow-ups are pending, and
+  does not support orchestration sessions.
+- The copy is a new conversation in the same workspace and profile, **not**
+  a copy or rollback of working files, grants or active approvals. It does not
+  replay tools, call a provider or switch any model. The original conversation
+  stays open and unchanged; use `/sessions` and the returned ID to open the
+  fork explicitly. Normal approval rules apply to new work in the fork.
 
 Auto uses deterministic Portuguese and English task rules and prefers a
 still-eligible local model, then catalog order. Ambiguous submissions use local

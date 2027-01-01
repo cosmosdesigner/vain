@@ -444,12 +444,55 @@ Run these commands from the Vain checkout.
 
 ```sh
 pnpm run typecheck
-pnpm test
-pnpm exec tsc -p packages/sdk/tsconfig.json
+pnpm run test
+(cd packages/sdk && node --run test)
+pnpm run eval
 ```
 
-`pnpm test` builds the project and runs the Node test suite. The POSIX terminal
-replay can also be run against the built CLI:
+`pnpm run test` builds the project and runs the root Node test suite. The SDK
+consumer test separately compiles the SDK and its TypeScript consumer, then
+tests the public SDK exports and the bundled word-count example. Run
+`node --run build:consumer` from `packages/sdk` to compile without running the
+test. Both SDK commands use Node 24 and the TypeScript compiler already
+provisioned at the repository root; they do not invoke a package manager.
+`pnpm run eval` runs the scripted coding evals.
+
+### SDK quickstart
+
+With Node.js 24 and the checkout dependencies provisioned, build the
+word-count add-on, which requests no file, process or network access:
+
+```sh
+cd packages/sdk
+node --run build:consumer
+node .consumer-build/examples/word-count.js > word-count.vain-addon
+node --run test
+```
+
+In an external ESM TypeScript project, use the `vain-sdk-<version>.tgz` from a
+verified Vain release. Import types and validators from `@vain/sdk`, the bundler
+from `@vain/sdk/bundle`, JSON schemas from `@vain/sdk/schemas` and the optional
+in-memory test harness from `@vain/sdk/testing`. See the [SDK guide](packages/sdk/README.md)
+and [portable add-on format](add-ons.md#portable-sdk-1).
+
+SDK 1.x minor releases may add public exports without breaking the existing
+root, bundle and schema contracts. `/testing` is an additive, **experimental**
+authoring API and can change between minor versions. Pin the exact SDK version
+you tested and review changes before upgrading. The package version is separate
+from the portable manifest's `sdkVersion: 1`. The harness runs trusted callbacks
+in-process; it is not the Vain sandbox or a replacement for host integration tests.
+
+### CLI checks
+
+After building, use `node build/terminal/cli.js doctor --offline` from the
+checkout (or `vain doctor --offline` from the intended workspace with an
+installed CLI) for read-only onboarding checks without provider calls. Run
+`pnpm run baseline:offline --samples 30` from the checkout for a report on CLI
+`--help` startup, not interactive readiness. See [daily interface](daily-interface.md#offline-quick-start-and-project-baseline)
+for the limits of both commands and [runtime metrics](runtime-metrics.md) for
+orchestration counters.
+
+The POSIX terminal replay can also be run against the built CLI:
 
 ```sh
 TEST_TMP=$(mktemp -d)
@@ -472,7 +515,14 @@ node scripts/quality.mjs
 
 The gate stages the selected source and checks in a private, canonical temporary
 directory, then runs `pnpm run typecheck`, `pnpm run test` (including build),
-`pnpm run eval`, release packing, CLI smoke and two required offline PTY replays.
+`node --run test` from `packages/sdk` as a required offline stage, `pnpm run eval`,
+release packing, the required packed SDK consumer, CLI smoke and two required
+offline PTY replays. The SDK smoke extracts the separate `vain-sdk-<version>.tgz`
+under an external ESM project's `node_modules`, with only provisioned SDK
+dependencies. It compiles the staged consumer and word-count example against the
+shipped declarations, then runs the emitted tests against the shipped JavaScript
+with network denied. No SDK sources, checkout package self-resolution, installs
+or downloads are used by this smoke.
 The release replay checks caller lookup, test repair, restarting after
 interrupted verification, and SQLite v1 migration and backup restore using a
 compatibility fixture (not a previous Vain binary). Locally all CLI checks
