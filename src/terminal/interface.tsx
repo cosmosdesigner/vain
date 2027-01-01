@@ -38,6 +38,7 @@ const help = `# Conversation
  - /models or Ctrl+T — choose a model.
  - /chatgpt — edit ChatGPT settings for the active profile.
  - /permissions — choose tier 2 (ask), 1 (trust a remote model), or 0 (YOLO).
+ - /permit — allow commands to run without an approval prompt, per profile.
 - /pin KEY — pin a model. /auto — select automatically.
 - /sessions or Ctrl+R — open a saved conversation.
  - /resume — continue an unfinished turn.
@@ -73,6 +74,7 @@ const help = `# Conversation
  - /show PATH — show a local text file here. /show --from LINE PATH — continue.
 - /addons — manage add-ons.
 - /addon ID.COMMAND — invoke an enabled command.
+- /skill — list, activate or deactivate reusable skills (.md in ~/.vain/skills or .vain/skills).
 - /profile — optionally bind the workspace to a personal or work profile.
 - /config — show configuration diagnostics.
 
@@ -91,6 +93,11 @@ const resetView = (previous: SheetView, sheet?: Sheet): SheetView => ({
 type PrintedAnswer = Pick<Row, "id" | "text" | "filePreview">;
 const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
 const safe = (text: string) => printable(text);
+const humanReason = (reason: string) => ({
+  tool_call_budget: "tool-call limit reached",
+  model_round_budget: "model-round limit reached",
+  stagnant_inspection: "no progress from repeated reads",
+}[reason] ?? reason.replaceAll("_", " "));
 const filterChoices = (choices: Choice[], filter: string) => !filter.trim() ? choices :
   choices.filter(({ label, search }) => matchesChoice(search ? `${label} ${search}` : label, filter));
 const commands = [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"];
@@ -257,8 +264,6 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const showRecovery = summary && summary.status !== "completed";
   const cardDetails = summary ? [
     ...(showRecovery ? ["/recover · /verify · /summary"] : []),
-    ...(summary.files.length ? [`/diff · Files: ${summary.files.slice(0, 3).join(", ")}${summary.files.length > 3 ? " …" : ""}`] : []),
-    ...(summary.commands.length ? [`Command: ${summary.commands.at(-1)}${summary.commands.length > 1 ? ` (+${summary.commands.length - 1} more)` : ""}`] : []),
   ].slice(0, Math.max(0, cardSpace - 2)) : [];
   const cardHeight = summary && !c.sheet && !details && cardSpace >= 2 ? 2 + cardDetails.length : 0;
   const focusedOperation = operations.findIndex(({ id }) => id === operationFocus);
@@ -384,7 +389,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         const latest = c.transcript.latestTurn();
         const paused = c.transcript.pausedWork();
         return c.showDetail("Turn summary", () => latest ? [
-           `${latest.status} · ${latest.reason}`,
+           `${latest.status} · ${humanReason(latest.reason)}`,
            ...(latest.work ? workLines(latest.work) : ["Verification was not recorded in this journal."]),
            ...(latest.diagnostics ? diagnosticLines(latest.diagnostics, latest) : []),
           latest.partial ? "Partial history · load older messages for the full turn." : "",
@@ -400,6 +405,8 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        case "/models": return c.models();
        case "/chatgpt": return c.chatGPT();
        case "/permissions": return c.permissions(arg);
+      case "/permit": return c.permit();
+      case "/skill": return c.skills(arg?.trim() || undefined);
       case "/auto": return c.setPin();
       case "/pin": if (arg && /^[\w-]{1,48}$/.test(arg)) return c.setPin(arg); throw new Error("Use /pin KEY.");
       case "/sessions": return c.sessions();
@@ -663,7 +670,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         ? <History rows={rows} version={version} position={position} width={width} count={historyCount} />
          : <Text color={theme.muted}>No messages yet  ·  /help for keys</Text>)
         : answers.slice(answerTop, answerTop + bodyHeight).map(({ key, text, prompt, ...line }) => prompt
-           ? <Box key={key} justifyContent="flex-end"><Text color={theme.accent}>{text || " "}</Text></Box>
+           ? <Box key={key} justifyContent="flex-end"><Text color={theme.accent}>{glyph.prompt} {text || " "}</Text></Box>
            : <MarkdownLine key={key} line={{ text, ...line }} />)}
       </Box>}
       {operations.length > 0 && <>
@@ -675,7 +682,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
        </>}
        {cardHeight > 0 && summary && <>
          <Text bold color={summary.status === "completed" ? theme.active : theme.warning}>
-             {cut(`Turn ${summary.status}${summary.partial ? " (history incomplete)" : ""} · ${summary.reason.replaceAll("_", " ")}${summary.work ? ` · ${workLabel(summary.work)}` : ""}`, width)}
+             {cut(`Turn ${summary.status}${summary.partial ? " (history incomplete)" : ""} · ${humanReason(summary.reason)}${summary.work ? ` · ${workLabel(summary.work)}` : ""}`, width)}
          </Text>
           <Text color={theme.muted}>{cut(showRecovery
             ? cardSpace >= 3 ? summaryCounts ?? "" : `/summary · ${summaryCounts}`

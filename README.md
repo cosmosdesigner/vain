@@ -52,7 +52,7 @@ for the platform installers. The npm package named `vain` belongs to another pro
 
 **[Model selection](https://cosmosdesigner.github.io/vain/#routing)** · Auto checks whether a model is online, has room for the request and has been tested for the task. It prefers eligible local models and explains rejected choices. A failed request never silently switches the current turn to another provider.
 
-**[Local and remote privacy](https://cosmosdesigner.github.io/vain/#models)** · New workspaces start in local mode with cloud models and add-ons off. Use Ollama or llama-server without a paid API key. Personal and work profiles keep separate sessions and grants. Remote inference requires explicit setup. By default, you review each outgoing request. Use `/context` to inspect the last recorded request locally or `/show PATH` to preview a file without sending it to a model.
+**[Local and remote privacy](https://cosmosdesigner.github.io/vain/#models)** · New workspaces start in local mode with cloud models and add-ons off. Use Ollama, llama-server or Splash on loopback without a paid API key. Personal and work profiles keep separate sessions and grants. Remote inference requires explicit setup. By default, you review each outgoing request. Use `/context` to inspect the last recorded request locally or `/show PATH` to preview a file without sending it to a model.
 
 **[Isolated add-ons](https://cosmosdesigner.github.io/vain/#extensions)** · The author declares access through `@vain/sdk`. The add-on runs inside QuickJS in a separate worker. It must ask the host for each read. The host checks the active package, grants and workspace rules.
 
@@ -162,9 +162,11 @@ or press **Ctrl+T** and choose the model for this session. Then try:
 
 > Where does this project start? Show me the entry file and explain what it loads.
 
-Vain discovers installed models on demand. It never downloads one for you.
-Discovery alone cannot tell you whether a model can use tools. If it can chat
-but cannot read a file, check its capabilities in `/models`.
+In unbound local mode, `/models` can discover installed Ollama models for a
+trial without editing JSON. Vain never downloads a model for you.
+If you already run llama-server or Splash, add the served model to the
+[local catalogue](#terminal-and-configuration-reference) instead.
+Discovery alone cannot tell you whether a model can use tools.
 
 ## Choose how much Vain can do
 
@@ -178,16 +180,124 @@ Switch to Code when you want Vain to make edits or run commands.
 | `/mode code` | Fix the login test and run it. |
 | `/mode review` | Check whether the fix still covers expired tokens. |
 
-Use `/changes` to inspect edits and `/tools` to see command output.
+The normal view marks your prompts separately from replies. The compact turn
+card shows the outcome; use `/summary` for files, command exits and budget use,
+`/changes` for edits and `/tools` for command output. Some model-picker and
+add-on labels are in Portuguese; the interface is not fully translated.
 Vain saves session history in SQLite. Open `/sessions` to revisit a conversation
 or `/resume` to continue an unfinished turn. If a command was interrupted,
 check its outcome before deciding whether to run it again.
+Use `/history` to search session activity, `/report` for sanitized counts from
+the loaded transcript and `/checkpoints` or `/fork` to copy a conversation
+through a completed turn, without copying files or grants.
 
 ## Extend Vain
 
-- [Build a portable add-on](add-ons.md) with `@vain/sdk`. To try an existing one, open `/addons` in a personal or work profile, choose **Browse bundled add-ons · offline** and review the read scope for `vain-docs`.
-- [Follow a file request through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html#use) and see what happens if you revoke access.
+- [Build a portable add-on](add-ons.md) with `@vain/sdk`. To try an existing one, open `/addons` in a personal or work profile, choose **Procurar add-ons incluídos · offline** and review the manifest, digest and requested grants before installing. Try `vain-docs` for a Markdown draft from JS/TS without writing files.
+- Author add-ons offline without a profile or state: `vain addons template` emits starter JSON, `vain addons pack < input.json` writes an archive to stdout and `vain addons validate FILE.vain-addon` checks a bundle.
+- Use [skills](#skills) for reusable instructions or [local MCP tools](#local-mcp-tools) to connect a trusted process. Neither is an SDK add-on.
+- [Follow a file request through four C4 diagrams](https://cosmosdesigner.github.io/vain/sdk.html) and see what happens if you revoke access.
 - [Embed the experimental runtime](release.md#experimental-headless-runtime) in your own app. Use `createEngine` for one turn or `createOrchestrator` for dependent tasks.
+
+### Skills
+
+At launch, Vain looks for `<name>.md` and `<name>/SKILL.md` in both the
+global skills directory (`~/.vain/skills` by default, or `DIR/skills` with
+`--state-dir DIR`) and the project's `.vain/skills`. The project copy wins
+when names collide. Restart Vain after changing files.
+
+Use `/skill` to list and toggle skills, or `/skill NAME` to toggle one
+directly. A manually active skill applies to subsequent submitted model
+turns until toggled off or Vain exits. Even when inactive in the picker,
+a skill matches automatically if the prompt contains its name or a `when`
+keyword (case-insensitive substring matching). The optional YAML frontmatter
+supports `name`, `description` and `when`. See the versioned
+[Conventional Commits skill](.vain/skills/commits.md): `/skill commits`
+activates it manually, and a prompt containing `commit` can match it
+automatically. It guides the wording; it does not run Git.
+
+Skills work in all profiles. They are instructions appended to the request,
+not executable code or permissions. Review workspace skills before using an
+unfamiliar repository: they can influence the model without a manual toggle
+and may be included in an approved remote request. Do not put secrets in them.
+
+### Local MCP tools
+
+Configure local MCP stdio servers under `mcp.servers` in the private Vain
+`config.json` outside the workspace (default `~/.vain/config.json`). There is
+no TUI setup, server discovery, or HTTP/SSE transport for this integration.
+Restart after editing. Only the tool names, descriptions and schemas you
+allowlist are exposed. Use a tool-capable model in Code mode with a bound
+`personal` or `work` profile that does not disable commands. An unbound
+workspace and Ask, Plan or Review do not expose MCP tools.
+
+For a no-dependencies example, save this as `echo-mcp.mjs` in a trusted
+directory outside the workspace. It only returns the supplied text; it does
+not modify files or use the network.
+
+```js
+import { createInterface } from "node:readline";
+
+const lines = createInterface({ input: process.stdin });
+const reply = (id, result) =>
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+
+for await (const line of lines) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    reply(id, {
+      protocolVersion: "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "vain-echo", version: "1.0.0" },
+    });
+  } else if (method === "tools/call" && params.name === "echo") {
+    reply(id, { content: [{ type: "text", text: params.arguments.text }] });
+  }
+}
+```
+
+In your private config, keep your existing `models` and profile settings and
+merge in the `mcp` section below. Replace both example paths with absolute
+paths to your trusted Node executable and the script. `models` is required;
+the empty array shown here is a minimal config, not a model setup.
+
+```json
+{
+  "models": [],
+  "mcp": {
+    "servers": [
+      {
+        "id": "demo",
+        "command": "/absolute/path/to/node",
+        "args": ["/absolute/path/to/echo-mcp.mjs"],
+        "allowlist": [
+          {
+            "name": "echo",
+            "description": "Echo a short plain-text message.",
+            "inputSchema": {
+              "type": "object",
+              "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 80 } },
+              "required": ["text"],
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+With a suitable model selected and `/mode code` active, ask it to call
+`mcp_demo_echo` with `{"text":"hello"}`. The approval identifies tool `echo`
+and server `demo`; check it before accepting. Every call needs explicit
+approval, even with `/permissions 0`; `/permit` cannot approve MCP calls.
+Vain starts the process on the first approved call, with the workspace as its working directory and
+literal arguments, not a shell. The process inherits the host environment and
+is **not** sandboxed by Vain. Only configure executables and scripts you trust.
+Results are bounded, untrusted text and may be included in later model requests.
+`mcp_unconfirmed_result` does not mean no effect happened. Vain does not
+automatically replay the call.
 
 ## Terminal and configuration reference
 
@@ -203,6 +313,8 @@ check its outcome before deciding whether to run it again.
 | Inspect technical history / tools / edits | `/details`, `Ctrl+D` or `/tools`, `/changes` |
 | Continue a paused queue / drop its oldest item | `/go`, `/drop` |
 | Allow or deny an approval | `Ctrl+Y`, `Ctrl+N` |
+| Inspect approval details | `Ctrl+O` |
+| Manage prompt exemptions / reusable instructions | `/permit`, `/skill [NAME]` |
 | Show all shortcuts | `/help` |
 | Exit | `/quit` or `Ctrl+C` when idle |
 
@@ -226,7 +338,12 @@ cp -n /path/to/vain/vain.config.example.json "$HOME/.vain/config.json"
 Edit `config.json` to match a model actually served on your machine, its
 effective context size, and capabilities you have tested. The example uses
 Ollama at `127.0.0.1:11434`; it is not a universal model or capability claim.
-Never put access tokens, passwords or credentials in this file.
+For a served llama-server or Splash model, set `runtime` to `llama-server`
+or `splash` and use the listener origin as `endpoint` (numeric loopback for
+local inference; no `/v1` suffix). The default origins are
+`http://127.0.0.1:9931` and `http://127.0.0.1:8000`, respectively. Use the
+actual served model ID. Never copy credentials into the catalogue or a shared
+example.
 
 To opt into a profile:
 
@@ -251,6 +368,9 @@ operation tested, not coding ability. **Task validation** is operator evidence f
 specific capabilities (`read`, `edit`, `run`). Auto filters by those capabilities
 and effective context, then prefers a usable local model (keeping the previous
 eligible local route where possible). A pin never falls back to another model.
+In `/models`, **instalado (não validado)** is an Ollama trial, **compatível · não testado**
+is not task validation and **verificado (read+edit+run)** lists the capabilities
+recorded in the catalogue for that model (the actual list can be shorter).
 
 When recording a real evaluation in the catalog's `evidence` field or a linked
 sanitized report, record the date, Vain and runtime versions, model ID/digest,
@@ -272,8 +392,8 @@ explicitly at the next turn boundary. No model is downloaded automatically.
 Use `/permissions` in the TUI. The tier applies to this launch and resets to 2
 on restart or when binding a workspace to a profile.
 
-- `/permissions 2` (default): review every remote send, commands and any
-  writes requiring approval under the active profile.
+- `/permissions 2` (default): review every remote send and any commands or
+  writes that require approval under the active profile.
 - `/permissions 1`: approve a remote destination and model once for the current
   conversation, including subsequent prompts, history and tool results. Tool
   prompts are unchanged. Changing conversation, reconnecting, changing ChatGPT
@@ -282,8 +402,38 @@ on restart or when binding a workspace to a profile.
   remote sends, commands and writes across conversations. Commands may change
   files or run programs without further notice. Only use in trusted workspaces.
 
-No tier enables a blocked destination, disables sandboxing, grants add-on scopes
-or retries a command with an unknown outcome without a decision.
+Use `/permit` to add or remove executable names (not arguments) for the active
+bound profile. The profile must have a section in the private config, such as
+`"profiles": {"personal": {}}`. The wizard saves `allowedCommands` and applies
+it immediately. In `personal`, if the list is absent, the defaults are `git`,
+`ls`, `find`, `pwd`, `cat`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq` and
+`diff`. An explicit list replaces the defaults; clearing it leaves no
+exemptions. `work` has no default exemptions; unbound `local` has no `/permit`.
+
+The list skips prompts by command name, not by subcommand or arguments:
+allowing `git` is not limited to `git status`. It does not enable commands
+in inspection-only modes or when commands are disabled, and does not change
+the command mode. `work` and unbound `local` cannot opt into unsandboxed
+`personal` command execution. The `personal` profile defaults to that command
+mode; select `restricted` or `disabled` in its config if needed.
+
+No tier enables a blocked destination, disables a sandbox required by the
+profile, grants add-on scopes, auto-approves MCP calls or retries a command
+with an unknown outcome without a decision.
+
+</details>
+
+<details>
+<summary>Turn budgets and context</summary>
+
+The defaults are 48 model rounds, 128 tool calls and 30 minutes of active time
+(excluding human decisions). Repeated tool results without new evidence can
+stop a turn sooner. Set `turnBudget.modelRounds`, `turnBudget.toolCalls` or
+`turnBudget.maxActiveMs` in the private config for new turns; `/resume` uses
+the recorded budget. Use `/summary` for counts and `/recover` after a block.
+`context_budget` is separate: the request plus response reserve does not fit
+the model's estimated context. Narrow the task, start a new conversation or
+choose a model with more context.
 
 </details>
 
@@ -297,7 +447,7 @@ select **Ligar conta ChatGPT**. Keep `work` local-only for the daily pilot;
 although it supports explicit remote configuration, no cloud test is required
 for either `work` or the unbound `local` profile.
 
-After sign-in, choose a discovered model marked **add for chat (no tools)**.
+After sign-in, choose a discovered model marked **adicionar (só chat)**.
 Enter a context budget, or press Enter to use 8,192 tokens as a starting budget
 (not a verified model limit). Vain saves the model and pins it for the next
 turn. Send a message and review the outbound context before approving it.
@@ -388,7 +538,7 @@ there is no OAuth or browser sign-in. Bind the workspace to `personal` or
 key can access. Vain lists model IDs from the OpenRouter model API; the key
 itself is never displayed.
 
-To add a model, pick a discovered entry marked **add with tools**. Enter a
+To add a model, pick a discovered entry marked **adicionar (com tools)**. Enter a
 context budget, or press Enter to use 8,192 tokens as a starting budget (not a
 verified model limit). Vain saves the model with function tools enabled and
 pins it for the next turn. Send a message and review the outbound context
@@ -438,8 +588,8 @@ responsibility.
 <details>
 <summary>Execution safeguards and add-on permissions</summary>
 
-- Ordinary startup does not contact a provider, scan a repository or start an
-  add-on runtime.
+- Ordinary startup does not contact a provider, scan the whole repository or
+  start an add-on runtime or MCP server. It does read the two skills locations.
 - Model discovery is on demand. A model's capabilities are operator-recorded
   evidence; Vain does not infer them from the model name or run inference to
   classify your request.
@@ -552,29 +702,30 @@ compatibility fixture (not a previous Vain binary). Locally all CLI checks
 use the extracted tarball and already provisioned dependencies;
 the installed package smoke is `SKIP`. The local command does not install anything.
 
-The hosted PR jobs use Node 24 and a pinned pnpm 10.x to provision
-`pnpm install --frozen-lockfile --ignore-scripts` before running the gates.
-The offline quality job runs on macOS with real `sandbox-exec`. The native
-platform quality job runs the same gates on a macOS, Linux and Windows matrix:
+The hosted PR code-review workflow runs static type checking and the
+architectural boundary checks. The heavier offline and native platform quality
+workflows are started manually. They provision Node 24 and pinned pnpm 10.x
+dependencies with `pnpm install --frozen-lockfile --ignore-scripts`. The offline
+quality job runs on macOS with real `sandbox-exec`. The native platform
+workflow runs on a macOS, Linux and Windows matrix:
 Linux provisions system Bubblewrap and `prlimit`; Windows compiles the native
-helper with MSVC and exercises the ConPTY smoke and the native security tests.
-All hosted CLI checks use the packed
-CLI in an equivalent installed layout under a disposable prefix: the package in
-`node_modules`, its `.bin/vain` launcher, and only its production dependency
-links from the provisioned lock graph. This does not run the release installer or
-test fresh package resolution. Neither mode publishes anything or uses user state.
-PTY traffic uses scripted loopback fixtures, not a live model.
+helper with MSVC. The offline workflow uses the packed CLI in an equivalent
+installed layout under a disposable prefix, without running the release
+installer or testing fresh package resolution. The native workflow builds and
+packs on all three platforms and exercises the installer and CLI lifecycle on
+POSIX; the Windows installer, ConPTY and native security smoke is opt-in via
+`ENABLE_WINDOWS_NATIVE_SMOKE`. These workflows do not publish or use user
+state. Offline PTY traffic uses scripted loopback fixtures, not a live model.
 
-The summary distinguishes `PASS`, `FAIL` and `SKIP`. Required failures, missing
+The offline gate summary distinguishes `PASS`, `FAIL` and `SKIP`. Required failures, missing
 or skipped cases (including handoff, the offline paired-baseline checks and
 scripted evals), and unavailable required stages make the gate exit nonzero.
 Files matching `tests/*.test.mjs` cannot be silently dropped from staging.
 On macOS, the only accepted test skip is the
 negative test for execution on an unsupported POSIX platform; the real sandbox
 test must pass. Live models and clean package installation are explicitly `SKIP`,
-never inferred from offline results. A local `PASS` is not a PR status. The
-workflow defines the `offline-quality` job; requiring it for merges needs a
-separate branch protection or ruleset change on the repository host.
+never inferred from offline results. A local `PASS` is not a PR status, and a
+passing PR code-review job is not evidence that the manual gates ran.
 
 The summary emits `TREE_ID` as 64 lowercase SHA-256 hex characters, with `HEAD`
 and `DIRTY` separately. Use the hex value (without `TREE_ID=`) when recording

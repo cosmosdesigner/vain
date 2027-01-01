@@ -8,8 +8,9 @@ interactive terminal are required). No Git repository or add-ons are required.
 An unbound workspace opens in local mode without a profile prompt or provider
 request. With a local Ollama daemon running, use `/models` to pick an already
 installed model without writing JSON. These models are tried only when selected
-explicitly and are labelled unverified. Local mode has no cloud or add-ons;
-commands require approval and restricted execution.
+explicitly and are labelled **instalado (não validado)**. Local mode has no
+cloud, add-ons or MCP tools; commands always use restricted execution and
+require approval by default.
 
 For an explicit model catalogue, use `vain.config.example.json` as a starting
 point for `config.json` in the private `~/.vain` directory (`0700`) outside the
@@ -141,9 +142,10 @@ separate checks for coding-loop behaviour and interactive performance.
   opens the first recorded failed required check; a fallback non-zero command
   exit is labelled as such, not as evidence of test coverage. If more history
   is needed, these commands load older pages on demand.
-- The turn card shows the recorded outcome, changed files, command exits and
-  tool failures. `/summary` opens the full card for the loaded turn. A command
-  exit is not a claim that tests ran or passed; partial history is marked.
+- The compact turn card shows the recorded outcome. `/summary` opens the
+  details for the loaded turn, including changed files, command exits and
+  tool failures. A command exit is not a claim that tests ran or passed;
+  partial history is marked.
   New turns record elapsed and active time, model/tool/approval time, first
   model output, repeat inspections, recoveries and reported token counts.
   Open the completion row in `/details` to inspect these counters there as well.
@@ -235,8 +237,9 @@ an Auto candidate; Vain requests an 8192-token context and rechecks the digest
 before inference. Select it again after restarting to reopen its unfinished
 turns. Digests are not inferred from model names: use
 the optional `digest` field to check the Ollama model identity at discovery.
-Ollama receives the configured `num_ctx`; for llama-server, record the actual
-server context and chat template in your evidence. Vain does not run inference
+Ollama receives the configured `num_ctx`. For llama-server or Splash, use a
+configured catalogue entry and record the actual server context and chat
+template in your evidence. Vain does not run inference
 to discover capabilities or classify requests.
 
 Transient inference failures do not reroute the active turn or replay tools.
@@ -254,8 +257,8 @@ The optional `turnBudget` object applies to new turns:
 | `providerIdleMs` | `300000` | Wait for provider output or meaningful stream activity |
 | `toolTimeoutMs` | `60000` | Cooperative cancellation deadline for a non-`run` tool |
 | `commandTimeoutMs` | `120000` | `run` deadline; cleanup and exit reporting still happen |
-| `modelRounds` | `16` | Includes a last round reserved for a text-only summary |
-| `toolCalls` | `32` | A batch that would exceed this is not executed, even in part |
+| `modelRounds` | `48` | Includes a last round reserved for a text-only summary |
+| `toolCalls` | `128` | A batch that would exceed this is not executed, even in part |
 | `maxStagnantRounds` | `4` | Consecutive evaluated tool rounds without new evidence before a text-only conclusion |
 | `repeatFailures` | `2` | Identical failed calls before stopping |
 
@@ -300,7 +303,9 @@ again. Press Escape in the sign-in or synthetic function-check sheet to cancel.
 Use **Test and enable** only if you intend to send up to two synthetic requests;
 this performs no workspace effects and tests function protocol, not coding
 competence. The chat/function request does not need to be tested to use Vain
-locally. No provider, repository scan or add-on runtime starts on ordinary launch.
+locally. Ordinary launch doesn't contact a provider, scan the whole repository
+or start an add-on runtime or MCP server. It looks for reusable instructions
+in the state directory's `skills` folder and the project's `.vain/skills`.
 
 Profile defaults: `local` is the implicit default and has no config section — its
 `commands` mode is always `restricted`, and it has no remote access, no add-ons
@@ -311,6 +316,13 @@ the `restricted` or `disabled` command modes and defaults to `restricted`, while
 workspace scope without a separate prompt; setting `approveWrites: true` makes
 every write an approval request. `allowRemoteInference` defaults to off in both
 named profiles.
+
+`/permit` persists command-name prompt exemptions in `allowedCommands` for a
+bound profile with a section in `config.json`. With no explicit list, `personal`
+exempts `git`, `ls`, `find`, `pwd`, `cat`, `grep`, `head`, `tail`, `wc`, `sort`,
+`uniq` and `diff`; `work` has no defaults. The list is not an argument filter:
+permitting `git` is not limited to read-only queries. It does not change the
+command mode, activate commands in inspection-only modes or override `disabled`.
 
 A `restricted` command runs inside the platform sandbox with a default-deny
 policy: macOS uses `sandbox-exec` (Seatbelt); Linux is experimental and uses
@@ -329,7 +341,11 @@ has no sandbox.
 The permission tier is per launch and resets on restart and on profile switch.
 Tier 2 is the default and asks before every remote send; tier 1 trusts an approved
 model and destination for the rest of the conversation while keeping tool prompts;
-tier 0 auto-approves remote sends, commands and writes for this launch.
+tier 0 auto-approves eligible remote sends, commands and writes for this launch.
+Local MCP stdio tools are configured in `mcp.servers` in the private
+`config.json`. They are exposed only in Code with a named profile and require
+approval on every call regardless of tier. A call whose result is unconfirmed
+is not replayed automatically.
 
 `/orchestrate OBJECTIVE` (up to 4096 characters) opens the experimental
 orchestration: a separate, read-only workspace session. A planner model produces

@@ -105,7 +105,7 @@ export class Transcript {
     if (type === "start" && "instruction" in data) this.rows.push({
       id, kind: "you", text: data.instruction, route: data.route, turnId: event.turnId, mode: data.mode, plan: data.plan,
     });
-    if (type === "steering" && "message" in data) this.rows.push({ id, kind: "you", steering: true, text: `/steer ${data.message}`, turnId: event.turnId });
+    if (type === "steering" && "message" in data) this.rows.push({ id, kind: "you", steering: true, text: `Steer: ${data.message}`, turnId: event.turnId });
     if (type === "delta" && "delta" in data) {
       if (!this.delta) {
         this.delta = { id, kind: "vain", text: "", turnId: event.turnId };
@@ -312,7 +312,7 @@ export function diagnosticLines(d: TurnDiagnostics, { rounds, calls }: Pick<Comp
   return [
     `Elapsed ${seconds(d.durationMs)} · active ${seconds(d.activeMs)}`,
     `Model ${seconds(d.inferenceMs)} · tools ${seconds(d.toolMs)} · approval ${seconds(d.approvalMs)}`,
-    `Rounds ${rounds}/${d.roundLimit} · calls ${calls}/${d.callLimit}`,
+    `Tool calls ${calls} of ${d.callLimit} · model rounds ${rounds} of ${d.roundLimit}`,
     ...(d.lastOperation ? [`Last operation: ${d.lastOperation}`] : []),
     ...(d.firstOutputMs === undefined ? [] : [`First model output: ${seconds(d.firstOutputMs)}`]),
     `Repeated inspections: ${d.repeatedInspections} · compacted: ${d.compactions}`,

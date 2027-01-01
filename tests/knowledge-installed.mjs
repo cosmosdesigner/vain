@@ -47,9 +47,9 @@ try {
     // Install from the packed catalog, with no SDK compiler or source checkout in the project.
     await ui.addons();
     const pick = label => ui.sheet.choices.find(choice => choice.label.includes(label)).choose();
-    await pick("Browse bundled");
+    await pick("Procurar add-ons incluídos");
     await pick("vain-git");
-    await pick("Apply without granting");
+    await pick("Instalar sem dar");
     const installed = (await ui.client.addons()).installed("vain-git");
     assert.deepEqual(installed.grants, []);
     assert.equal(ui.client.runnerStarts, 0);

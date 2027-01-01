@@ -1,10 +1,11 @@
 # Vain self-knowledge · SK-0
 
 This is the historical SK-0 baseline, not the current runtime reference. Vain
-answers product questions from the shipped bilingual `manual.json` and the
-generated product index. See [daily-interface.md](daily-interface.md) for the
-current UI, the `addons` topic in `manual.json` for the current add-on catalog,
-and `tests/knowledge.test.mjs` for offline answer coverage.
+answers product questions from the shipped bilingual [manual.json](manual.json);
+the build derives the product index from the command dispatcher and tool
+registry. For local models and verification, `/permit`, skills, MCP stdio and
+turn budgets, see the [README](README.md) and the corresponding manual topics.
+Offline answer coverage lives in [tests/knowledge.test.mjs](tests/knowledge.test.mjs).
 
 Node 24.22.1, pnpm 12.29.0, CLI 0.3.0, SDK 1.0.0. Authentication, discovery,
 streaming and lockfile changes predate SK. `pnpm test` initially failed in

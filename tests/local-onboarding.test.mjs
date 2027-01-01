@@ -57,7 +57,7 @@ test("a fresh workspace selects an installed Ollama model without a config or pr
   assert.deepEqual(requests, ["GET /api/tags"]);
   const choices = ui.sheet.choices;
   assert.equal(choices.length, 2, "only Auto and the confirmed local artifact");
-  assert.match(choices[1].label, /local-model:latest.*tool support unverified/);
+  assert.match(choices[1].label, /local-model:latest.*não validado/);
   await choices[1].choose();
   assert.equal(ui.pinLabel, "local-model:latest");
   const input = { instruction: "Explain the fixture." };

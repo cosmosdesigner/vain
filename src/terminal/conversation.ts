@@ -8,6 +8,8 @@ import { isDailyMode } from "../host/daily-mode.js";
 import type { DailyMode } from "../sdk/index.js";
 import { fileRequest } from "./file-request.js";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { applySkills, type Skill } from "../host/skills.js";
 import type { OrchestrationSnapshot, OrchestrationControls } from "../host/orchestration-contract.js";
 import { orchestrationDetail, statusLabel } from "./orchestration-view.js";
 import { activityLabel, sanitizedReport } from "./session-activity.js";
@@ -28,6 +30,15 @@ function describeRun(target: Record<string, unknown>): string {
   return `"${commandText}"${cwd ? ` in "${cwd}"` : ""}`;
 }
 
+/** MCP calls name their logical destination with the reserved `mcp:` commandName prefix. */
+function mcpSummary(request: Approval): string {
+  const target = request.target ?? {};
+  const parts = typeof request.commandName === "string" ? request.commandName.split(":") : [];
+  const server = typeof target.server === "string" && target.server ? target.server : parts[1] ?? "";
+  const tool = typeof target.tool === "string" && target.tool ? target.tool : parts.slice(2).join(":");
+  return `Chamar a ferramenta MCP "${tool}" no servidor "${server}".`;
+}
+
 /** Deterministic one-line summary of an approval request; the exact JSON stays in `detail`. */
 function approvalSummary(request: Approval): string {
   const target = request.target;
@@ -36,6 +47,9 @@ function approvalSummary(request: Approval): string {
     const destination = typeof target.destination === "string" ? target.destination : "";
     return `Send this request for model "${model}" to "${destination}".`;
   }
+  // MCP tool calls are external effects on a named third-party server: show the
+  // logical destination explicitly instead of the generic run summary.
+  if (typeof request.commandName === "string" && request.commandName.startsWith("mcp:")) return mcpSummary(request);
   switch (request.capabilityType) {
     case "run": return `Run ${describeRun(target)}.`;
     case "write": return `Write "${typeof target.path === "string" ? target.path : ""}".`;
@@ -64,6 +78,9 @@ export class Conversation {
   private roundSince?: number;
   private activeRound = 0;
   private stagnantRounds = 0;
+  // Named skillList: a `skills` field would shadow the public skills() command method.
+  private skillList?: Skill[];
+  private activeSkills = new Set<string>();
   get timing() { return this.activeSince !== undefined; }
   get activity() {
     if (this.state === "routing") return "Selecting a model…";
@@ -135,6 +152,7 @@ export class Conversation {
         if (this.client.kind === "local") this.message(
           "Local mode · no cloud or sign-in required. Start Ollama with an installed model, then choose it in /models (Ctrl+T).");
         else this.changed();
+        this.skillList = await this.client.skills().catch(() => []);
       } catch (error) { this.report(error); }
     })();
   }
@@ -220,7 +238,7 @@ export class Conversation {
     }
     this.subjects.delete(key);
     let started = false;
-    this.run((signal, hooks) => this.clientRequired().run({ instruction: text, mode, ...hooks, onEvent: (event) => {
+    this.run((signal, hooks) => this.clientRequired().run({ instruction: this.withSkills(text), mode, ...hooks, onEvent: (event) => {
       if (event.type === "start") started = true;
       hooks.onEvent(event);
     } }, this.session, pin, signal, (info) => this.routed(info)), () => {
@@ -478,13 +496,77 @@ export class Conversation {
     };
     this.changed();
   }
+  async permit() {
+    await this.open();
+    this.canSwitch();
+    const client = this.clientRequired();
+    if (client.kind === "local") throw new Error("Choose a profile with /profile before permitting commands.");
+    const allowed = client.allowedCommands ?? [];
+    const toggle = (command: string) => this.saveAllowed(client, allowed.includes(command)
+      ? allowed.filter((c) => c !== command) : [...allowed, command]);
+    const addOther = () => {
+      this.dismiss();
+      this.sheet = { title: "Permitir comando · nome (ex.: git)", prompt: (value) => {
+        const trimmed = value.trim();
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(trimmed)) throw new Error("Nome de comando inválido (ex.: git, npm, pytest).");
+        if (allowed.includes(trimmed)) throw new Error(`${trimmed} já está permitido.`);
+        return this.saveAllowed(client, [...allowed, trimmed]);
+      } };
+      this.changed();
+    };
+    const commonMissing = ["git", "npm", "node", "python3", "pytest", "docker"].filter((c) => !allowed.includes(c));
+    this.dismiss();
+    this.sheet = { title: `Comandos permitidos · ${client.kind}`, choices: [
+      ...allowed.map((command) => ({ label: `Remover · ${command}`, choose: () => toggle(command) })),
+      ...commonMissing.map((command) => ({ label: `Permitir · ${command}`, choose: () => toggle(command) })),
+      { label: "Permitir outro comando…", choose: addOther },
+      ...(allowed.length ? [{ label: "Limpar todos", choose: () => this.saveAllowed(client, []) }] : []),
+      { label: "Cancelar", choose: () => this.dismiss() },
+    ] };
+    this.changed();
+  }
+  async skills(name?: string) {
+    await this.open();
+    this.canSwitch();
+    if (name !== undefined) {
+      const skill = this.skillList?.find((item) => item.name === name);
+      if (!skill) throw new Error(`Unknown skill: ${name}. Use /skill to list the available skills.`);
+      const active = this.activeSkills.has(name);
+      if (active) this.activeSkills.delete(name);
+      else this.activeSkills.add(name);
+      this.dismiss();
+      this.message(active ? `Skill desativada: ${name}.` : `Skill ativada: ${name} · entra no próximo turno.`);
+      return;
+    }
+    const list = this.skillList ?? [];
+    if (!list.length) {
+      return this.message(`No skills found. Add <name>.md or <name>/SKILL.md under ${join(this.directory, "skills")} ` +
+        `(global) or ${join(this.workspace, ".vain", "skills")} (project), then reopen /skill.`);
+    }
+    this.dismiss();
+    this.sheet = { title: `Skills · ${list.length} disponíveis`, choices: [
+      ...list.map((skill) => ({
+        label: `${this.activeSkills.has(skill.name) ? "Ativa" : "Inativa"} · ${skill.name} · ${skill.description}`,
+        choose: () => this.skills(skill.name),
+      })),
+      { label: "Cancelar", choose: () => this.dismiss() },
+    ] };
+    this.changed();
+  }
+  private withSkills(text: string) {
+    return applySkills(text, this.skillList ?? [], this.activeSkills);
+  }
   private async approve(request: Approval, signal: AbortSignal): Promise<"allow" | "deny"> {
     if (signal.aborted) return "deny";
     const { destination, model } = request.target;
     const route = request.preview && typeof destination === "string" && typeof model === "string"
       ? JSON.stringify([request.sessionId, this.provider, destination, model]) : undefined;
-    if (this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
-    if (this.tier === 1 && route && route === this.trustedRoute) return "allow";
+    // MCP tool calls are external effects on a third-party server: the operator must
+    // confirm every call. Never auto-allow, not even in tier 0 (YOLO), and never trust
+    // it as a remembered route (runtime-mcp.md).
+    const mcp = typeof request.commandName === "string" && request.commandName.startsWith("mcp:");
+    if (!mcp && this.tier === 0 && (route || request.capabilityType === "run" || request.capabilityType === "write")) return "allow";
+    if (!mcp && this.tier === 1 && route && route === this.trustedRoute) return "allow";
     const remember = this.tier === 1 && route;
     const summary = approvalSummary(request);
     const result = await this.ask(signal, request.preview
@@ -739,6 +821,20 @@ export class Conversation {
     ] };
     this.changed();
   }
+  private async saveAllowed(client: DailyClient, commands: string[]) {
+    this.canSwitch();
+    if (this.exiting || this.client !== client) throw new Error("Reopen /permit before saving.");
+    this.dismiss();
+    const saving = this.binding = (async () => {
+      const next = await client.saveAllowedCommands(commands);
+      this.trustedRoute = undefined;
+      await client.close();
+      this.client = next;
+      this.message(`Comandos permitidos: ${commands.join(" · ") || "(nenhum)"}.`);
+    })();
+    try { await saving; }
+    finally { this.binding = undefined; }
+  }
   async models() {
     await this.open();
     if (this.forking) throw new Error("Wait for the session fork.");
@@ -747,7 +843,7 @@ export class Conversation {
     this.providerRequested = true;
     this.dismiss();
     const controller = this.load = new AbortController();
-    const automatic = { label: "Auto · deterministic, local first", choose: () => this.setPin() };
+    const automatic = { label: "Auto · local primeiro", choose: () => this.setPin() };
     this.sheet = { title: "Models · checking availability…", choices: [automatic] };
     this.changed();
     try {
@@ -812,14 +908,14 @@ export class Conversation {
          ...models.map(({ model, evidenceLevel, displayName, reason, select, configureChat }) => ({
            label: configureChat
              ? model.runtime === "openrouter"
-               ? `openrouter · ${displayName ?? model.model} · discovered · add with tools`
-               : `openai · ${displayName ?? model.model} · discovered · add for chat (no tools)`
-             : select ? `ollama · ${model.model} · ${evidenceLevel} · installed; tool support unverified`
+               ? `openrouter · ${displayName ?? model.model} · adicionar (com tools)`
+               : `openai · ${displayName ?? model.model} · adicionar (só chat)`
+             : select ? `ollama · ${displayName ?? model.model} · instalado (não validado)`
               : `${model.runtime} · ${model.key} (${displayName ?? model.model}) · ${!reason && evidenceLevel === "task-validated"
-                ? `tested ${model.tested.join("+")} · task-validated; ${model.contextTokens} context`
-                : `${evidenceLevel} · ${reason ?? (model.chatOnly ? `chat only; ${model.contextTokens} context`
-                  : model.functionTools ? (model.runtime === "openrouter" ? "function tools enabled · select explicitly" : "functions verified · select explicitly")
-                    : `${model.contextTokens} configured context; no task validation`)}`}`,
+                ? `verificado (${model.tested.join("+")})`
+                : reason ?? (model.chatOnly ? "só chat"
+                  : model.functionTools ? (model.runtime === "openrouter" ? "tools ativadas · selecionar" : "tools verificadas · selecionar")
+                    : evidenceLevel === "protocol-compatible" ? "compatível · não testado" : "não testado")}`,
           choose: () => {
             if (this.binding || this.client !== client) return;
             if (configureChat) {
@@ -912,39 +1008,39 @@ export class Conversation {
         id: selectedId, catalog: catalogDigest !== undefined, digest: catalogDigest,
       });
       const { id, version } = preview.manifest;
-      const label = preview.manifest.services ? "service" : "read";
-      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · review new ${label} grants` : "");
+      const label = preview.manifest.services ? "serviço" : "leitura";
+      const heading = `${action} ${id} @ ${version}` + (preview.requested.length ? ` · rever novas permissões de ${label}` : "");
       const activate = async (grants: "allow" | "deny") => {
         this.canSwitch();
         const installed = apply(grants);
         const processes = installed.manifest.services?.processes;
         if (preview.automaticQueries) {
           this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
-            (host.queryAccess(id) === "enabled" ? "Local queries enabled · no further prompts." :
-              "Queries limited. Use /addons to enable local queries.") + "\n\n" +
+            (host.queryAccess(id) === "enabled" ? "Consultas locais ativadas · sem mais perguntas." :
+              "Consultas limitadas. Usa /addons para ativar consultas locais.") + "\n\n" +
             installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
         } else if (processes?.length) {
           const rules = new Map(processes.map(({ executable, metadata }) =>
             [JSON.stringify([executable, metadata]), { addon: id, executable, metadata }]));
           this.showDetail(`${id} @ ${installed.manifest.version} · ${action}`, () =>
-            "Process commands require personal mode and individual approval. Check profiles.personal.addonExecutables in your private config and restart after changes:\n" +
+            "Comandos de processo exigem modo pessoal e aprovação individual. Configura profiles.personal.addonExecutables na tua config privada e reinicia depois:\n" +
             JSON.stringify([...rules.values()], null, 2) + "\n\n" +
             installed.manifest.contributions.commands.map(cmd => `/addon ${id}.${cmd.name}`).join("\n"));
         } else json(`${id} @ ${installed.manifest.version} · ${action}`, installed);
       };
       const confirm = () => choose(heading, [
         ...(preview.automaticQueries && preview.requested.length ? [{
-          label: "Apply and enable local read-only queries · no further prompts", choose: () => activate("allow"),
+          label: "Instalar e ativar consultas locais só de leitura · sem mais perguntas", choose: () => activate("allow"),
         }] : []),
-        { label: "Inspect manifest, digest and requested scopes", choose: () => {
+        { label: "Ver manifesto, digest e permissões pedidas", choose: () => {
           this.dismiss();
           // Detail is read-only; Enter returns to the choices without changing the decision.
           this.sheet = { title: "Manifest and requested grants · Enter back", detail: () => JSON.stringify(preview, null, 2), back: confirm };
           this.changed();
         } },
-        { label: preview.requested.length ? `Apply without granting new ${label} scopes` : "Apply", choose: () => activate("deny") },
-        ...(preview.requested.length && !preview.automaticQueries ? [{ label: `Apply and grant all listed new ${label} scopes`, choose: () => activate("allow") }] : []),
-        { label: "Cancel", choose: list },
+        { label: preview.requested.length ? `Instalar sem dar as novas permissões de ${label}` : "Instalar", choose: () => activate("deny") },
+        ...(preview.requested.length && !preview.automaticQueries ? [{ label: `Instalar e dar todas as permissões de ${label} listadas`, choose: () => activate("allow") }] : []),
+        { label: "Cancelar", choose: list },
       ]);
       confirm();
     };
@@ -977,28 +1073,28 @@ export class Conversation {
       this.canSwitch();
       const item = host.installed(id);
       const { enabled, grants, manifest } = item;
-      choose(`${id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${item.trust}`, [
+      choose(`${id} @ ${manifest.version} · ${enabled ? "ativado" : "desativado"} · ${item.trust}`, [
         ...(host.queryAccess(id) === "limited" ? [{
-          label: "Enable all local read-only queries · no further prompts",
+          label: "Ativar todas as consultas locais só de leitura · sem mais perguntas",
           choose: () => { this.canSwitch(); host.allowQueries(id, item.digest); manage(id); },
         }] : []),
-        { label: "Inspect installed manifest, digest and grants", choose: () => json(id, item) },
-        { label: enabled ? "Disable" : "Enable", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
-        { label: "Update · select archive or bundle", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
-        ...(item.previous ? [{ label: `Roll back to ${item.previous}`, choose: () => review("rollback", id) }] : []),
+        { label: "Ver manifesto instalado, digest e permissões", choose: () => json(id, item) },
+        { label: enabled ? "Desativar" : "Ativar", choose: () => { this.canSwitch(); host.enable(id, !enabled); manage(id); } },
+        { label: "Atualizar · escolher ficheiro", choose: () => prompt("Update bundle or archive path", (path) => review("update", path, id)) },
+        ...(item.previous ? [{ label: `Repor versão ${item.previous}`, choose: () => review("rollback", id) }] : []),
         ...item.scopes.map(scope => ({
-          label: `${grants.includes(scope) ? "Revoke" : "Grant"} ${scope.includes(":") ? scope : `read: ${scope}`}`,
+          label: `${grants.includes(scope) ? "Retirar" : "Permitir"} ${scope.includes(":") ? scope : `leitura: ${scope}`}`,
           choose: () => { this.canSwitch(); host.grant(id, scope, !grants.includes(scope)); manage(id); },
         })),
         ...(enabled ? manifest.contributions.commands.map(({ name, description }) => ({
-          label: `Run ${name} · ${description}`,
-          choose: () => prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input)),
+          label: `Executar ${name} · ${description}`,
+          choose: () => prompt(`${name} · introduz argumentos JSON`, input => invoke(id, name, input)),
         })) : []),
         { label: "Remove", choose: () => choose(`Remove ${id} and its grants?`, [
-          { label: "Cancel", choose: () => manage(id) },
-          { label: "Remove package and rollback version", choose: () => { this.canSwitch(); host.remove(id); return list(); } },
+          { label: "Cancelar", choose: () => manage(id) },
+          { label: "Remover pacote e versão de rollback", choose: () => { this.canSwitch(); host.remove(id); return list(); } },
         ]) },
-        { label: "Back to add-ons", choose: list },
+        { label: "Voltar aos add-ons", choose: list },
       ]);
     };
     const packages = host.list();
@@ -1008,10 +1104,10 @@ export class Conversation {
       if (!item || extra.length || !item.manifest.contributions.commands.some(c => c.name === name)) {
         throw new Error("Unknown or disabled add-on command. See /addons.");
       }
-      return prompt(`${name} · enter JSON arguments`, input => invoke(id, name, input));
+      return prompt(`${name} · introduz argumentos JSON`, input => invoke(id, name, input));
     }
-    choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} installed`, [
-      { label: "Browse bundled add-ons · offline", choose: async () => {
+    choose(`Add-ons · ${this.clientRequired().kind} · ${packages.length} instalados`, [
+      { label: "Procurar add-ons incluídos · offline", choose: async () => {
         const catalog = await host.catalog();
         this.canSwitch();
         choose("Bundled add-ons · select to review", [...catalog.map(({ manifest, digest }) => {
@@ -1019,16 +1115,16 @@ export class Conversation {
           const installed = current?.manifest.version === manifest.version;
           const action = current ? "update" : "install";
           return {
-            label: `${manifest.name} · ${manifest.id} @ ${manifest.version} · ${installed ? "installed" : action}`,
+            label: `${manifest.name} · ${manifest.id} @ ${manifest.version} · ${installed ? "instalado" : action}`,
             choose: () => installed ? manage(manifest.id) : review(action, manifest.id, manifest.id, digest),
           };
-        }), { label: "Back to add-ons", choose: list }]);
+        }), { label: "Voltar aos add-ons", choose: list }]);
       } },
-      { label: "Inspect a bundle or archive", choose: () => prompt("Bundle or archive path", async (path) =>
+      { label: "Inspecionar um ficheiro de add-on", choose: () => prompt("Bundle or archive path", async (path) =>
         json("Package inspection", await host.inspect(path))) },
-      { label: "Install a bundle or archive", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
+      { label: "Instalar um ficheiro de add-on", choose: () => prompt("Install bundle or archive path", (path) => review("install", path)) },
       ...packages.map(({ manifest, enabled, grants }) => ({
-        label: `${manifest.id} @ ${manifest.version} · ${enabled ? "enabled" : "disabled"} · ${grants.length} grants`,
+        label: `${manifest.id} @ ${manifest.version} · ${enabled ? "ativado" : "desativado"} · ${grants.length} permissões`,
         choose: () => manage(manifest.id),
       })),
     ]);
