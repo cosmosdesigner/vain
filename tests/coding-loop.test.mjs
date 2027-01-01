@@ -240,7 +240,7 @@ test("mixed rounds with repeated inspections receive guidance before the tool bu
     final,
   ]);
   assert.equal(outcome.status, "completed");
-  assert.match(provider.requests.at(-1).messages[0].content, /2; 27 tool calls left/);
+  assert.match(provider.requests.at(-1).messages[0].content, /2; 123 tool calls left/);
   assert.ok(provider.requests.at(-1).tools.length > 0);
 });
 

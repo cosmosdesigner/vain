@@ -153,7 +153,7 @@ export function runExecutionTurn(input: HeadlessInput, services: HeadlessService
   }, { headless: { resources, verifyRequired, verify, reserve, acknowledgeUnknownEffect } });
 }
 
-const defaults = { modelRounds: 16, toolCalls: 32, repeatFailures: 2, providerIdleMs: 300_000,
+const defaults = { modelRounds: 48, toolCalls: 128, repeatFailures: 2, providerIdleMs: 300_000,
   toolTimeoutMs: 60_000, commandTimeoutMs: 120_000, maxStagnantRounds: 4, parallelReads: 4 };
 const maxArguments = 64 * 1024;
 const maxText = 64 * 1024;
