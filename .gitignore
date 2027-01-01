@@ -4,6 +4,7 @@ dist/
 *.tsbuildinfo
 /release-artifacts/
 /state/
+/.tmp-cache/
 
 # Dependencies
 node_modules/
