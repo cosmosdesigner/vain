@@ -105,7 +105,8 @@ test("service validation rejects arbitrary executable paths and undeclared opera
   const { host, pack } = await setup(t);
   for (const op of [{ contribution: "query", executable: "./tool", args: [] },
     { contribution: "absent", executable: "/bin/echo", args: [] },
-    { contribution: "query", executable: "/bin/echo", args: [], metadata: "../outside" }]) {
+    { contribution: "query", executable: "/bin/echo", args: [], metadata: "../outside" },
+    { contribution: "query", executable: "/bin/echo", args: [], requires: "unrestricted" }]) {
     const file = await pack({ ...base, services: { processes: [op] } }, guest("return host.process()"));
     await assert.rejects(host.review("install", file), { code: "invalid_package" });
   }

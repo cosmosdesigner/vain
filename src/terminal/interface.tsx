@@ -5,7 +5,7 @@ import { answerLines, filePreviewLines, wrapProse, type AnswerLine } from "./ans
 import { edit, emptyDraft, maxDraft, printable, PromptHistory, wrap, type Draft } from "./editor.js";
 import { redactDisclosure } from "../core/questions.js";
 import { disablePointer, enablePointer, pointerReport } from "./pointer.js";
-import type { Conversation, Sheet } from "./conversation.js";
+import type { Choice, Conversation, Sheet } from "./conversation.js";
 import { diagnosticLines, rowTitle, workLabel, workLines, type Row } from "./transcript.js";
 import { operationLine } from "./activity.js";
 import { glyph, theme } from "./theme.js";
@@ -56,6 +56,11 @@ const help = `# Conversation
 - Ctrl+N — deny or skip a retry.
 
 # Tools and diagnostics
+ - /status — see profile, permissions, route, queue and next step.
+ - /history — search activity in this session. Type to filter, Enter to inspect; Ctrl+L loads older records when offered.
+ - /report — open sanitized evidence counts for the loaded transcript, without writing or sending a report.
+ - /checkpoints — choose a completed turn to fork. /fork [TURN-ID] — use that turn or the latest completed turn.
+ - Forks copy conversation history, not files or grants. Open the copy with /sessions.
  - /steer MESSAGE — guide the active turn at its next model round.
  - Live operations: Tab, arrows, Enter to inspect; click or tap when supported.
  - /details — toggle technical history. Tab focuses it; arrows select a row; Enter opens it.
@@ -69,7 +74,14 @@ const help = `# Conversation
 - /addons — manage add-ons.
 - /addon ID.COMMAND — invoke an enabled command.
 - /profile — optionally bind the workspace to a personal or work profile.
-- /config — show configuration diagnostics.`;
+- /config — show configuration diagnostics.
+
+# First run
+ - In your project, run vain doctor --offline to check prerequisites without provider calls.
+ - An unbound workspace starts local; no account or profile setup is required.
+ - Start Ollama with a model already installed, then use /models or Ctrl+T to select it.
+ - Choose /mode ask and start with a small question. Local trial models have unverified tool support.
+ - No model listed? Check that Ollama is running and has a model installed, then reopen /models.`;
 type Position = { top?: string; selected?: string };
 type SheetView = { sheet?: Sheet; index: number; offset: number; filter: string };
 const resetView = (previous: SheetView, sheet?: Sheet): SheetView => ({
@@ -79,14 +91,23 @@ const resetView = (previous: SheetView, sheet?: Sheet): SheetView => ({
 type PrintedAnswer = Pick<Row, "id" | "text" | "filePreview">;
 const cut = (text: string, width: number) => wrap(printable(text).slice(0, width * 4 + 16), width)[0]?.before ?? "";
 const safe = (text: string) => printable(text);
+const filterChoices = (choices: Choice[], filter: string) => !filter.trim() ? choices :
+  choices.filter(({ label, search }) => matchesChoice(search ? `${label} ${search}` : label, filter));
 const commands = [...actions.map(([cmd]) => cmd), "/actions", "/auto", "/pin", "/show", "/addon", "/quit"];
 
-const wordmark = [
-  "█     █   ▄███▄   █████  █▄   █",
-  "█     █  █     █    █    ██▄  █",
-  "▀█   █▀  █▄▄▄▄▄█    █    █ ▀█ █",
-  " ▀█ █▀   █     █    █    █  ▀██",
-  "  ▀█▀    █     █  █████  █   ▀█",
+// V-Cursor brand mark: two parallel strokes forming a "V" — the left arm in
+// Acid Green, the right in Ghost White — with an Acid Green underscore cursor
+// bar beneath it. Every row is 13 cells wide so the arms and the cursor bar
+// keep one fixed axis when the mark is centered.
+const vCursor: [string, string][] = [
+  ["██", "        ██ "],
+  ["██", "        ██ "],
+  ["███", "      ███ "],
+  ["███", "      ███ "],
+  [" ███", "    ███  "],
+  ["  ███", "  ███   "],
+  ["   ███", "███    "],
+  ["  ▄▄▄▄▄▄▄▄   ", ""],
 ];
 const branches = [
   ["╭──", "/models", "Ctrl+T"],
@@ -99,11 +120,16 @@ const WelcomePanel = memo(function WelcomePanel({ width, height }: { width: numb
   const logo = width >= 34 && height >= (wide ? 7 : 11);
   return <Box width={width} height={height} flexDirection="column" alignItems="center" justifyContent="center">
     <Box flexDirection={wide ? "row" : "column"} alignItems="center">
-      <Box flexDirection="column">
-        {logo ? wordmark.map((line, i) =>
-          <Text key={i} bold color={i < 3 ? theme.accent : theme.signal}>{line}</Text>)
-          : <Text bold color={theme.accent}>V A I N</Text>}
+      {wide && logo ? <Box flexDirection="column" alignItems="center">
+        <Box flexDirection="column">
+          {vCursor.map(([arm, stroke], i) => <Text key={i}>
+            <Text color={theme.accent}>{arm}</Text>{stroke && <Text color={theme.text}>{stroke}</Text>}
+          </Text>)}
+        </Box>
+        <Text bold color={theme.text}>V A I N</Text>
+        <Text color={theme.muted}>Your terminal. Amplified.</Text>
       </Box>
+        : <Text bold color={theme.accent}>V A I N</Text>}
       {height >= 6 && width >= 26 && <Box flexDirection="column" marginTop={wide ? 0 : 1}>
         {branches.map(([edge, command, shortcut], i) =>
           <Text key={command}>
@@ -112,8 +138,12 @@ const WelcomePanel = memo(function WelcomePanel({ width, height }: { width: numb
           </Text>)}
       </Box>}
     </Box>
-    {height >= (wide ? 9 : 13) && width >= 40 &&
-      <Box marginTop={1}><Text color={theme.muted}>/addons  extensions    /help  shortcuts</Text></Box>}
+    {height >= 13 && width >= 40 &&
+      <Box marginTop={1} flexDirection="column" alignItems="center">
+        <Text color={theme.muted}>{cut("First run? Check: vain doctor --offline", width)}</Text>
+        <Text color={theme.muted}>{cut("Start Ollama, then /models to select an installed model.", width)}</Text>
+        <Text color={theme.muted}>{cut("/status  current state    /addons  extensions    /help  first steps", width)}</Text>
+      </Box>}
   </Box>;
 });
 
@@ -283,6 +313,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const answerAnchor = answers.findIndex(({ key }) => key === position.top);
   const answerTop = answerAnchor < 0 ? answerTail : Math.min(answerTail, answerAnchor);
   const sheet = c.sheet;
+  const isolated = sheet && "detail" in sheet && sheet.isolated;
   const pointerActive = !details && !scrollback && !sheet &&
     (operations.length > 0 || !c.decision && (answerTail > 0 || c.before !== undefined));
   const dragY = useRef<number | undefined>(undefined);
@@ -298,12 +329,13 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
   const prompt = sheet && "prompt" in sheet ? sheet.prompt : undefined;
   const promptInput = useRef<{ sheet?: Sheet; value: string }>({ value: "" });
   if (promptInput.current.sheet !== sheet) promptInput.current = { sheet, value: "" };
-  const choices = sheet && "choices" in sheet ? sheet.choices.filter(({ label }) => matchesChoice(label, view.filter)) : undefined;
+  const choices = sheet && "choices" in sheet ? filterChoices(sheet.choices, view.filter) : undefined;
   const detail = useMemo(() => sheet && "detail" in sheet
     ? sheet.markdown ? answerLines(sheet.detail(), width)
       : wrap(safe(sheet.detail()), width).map(({ before }) => ({ text: before, style: "prose" as const }))
     : [], [sheet, version, width]);
-  const selectHeight = Math.max(1, bodyHeight - (bodyHeight >= 3 ? 2 : Number(bodyHeight === 2)));
+  const sheetHeight = isolated ? height : bodyHeight;
+  const selectHeight = Math.max(1, sheetHeight - (sheetHeight >= 3 ? 2 : Number(sheetHeight === 2)));
   const choiceIndex = Math.max(0, Math.min(view.index, (choices?.length ?? 0) - 1));
   const choiceTop = Math.max(0, choiceIndex - selectHeight + 1);
   const maxDetail = Math.max(0, detail.length - selectHeight);
@@ -337,6 +369,15 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     switch (name) {
       case "/help": return c.showDetail("Keys and commands", () => help, true);
       case "/actions": return openActions();
+      case "/status":
+      case "/history":
+      case "/report":
+        if (arg) throw new Error(`Use ${name} without arguments.`);
+        return name === "/status" ? c.showStatus() : name === "/history" ? c.showHistory() : c.showSanitizedReport();
+      case "/checkpoints":
+        if (arg) throw new Error("Use /checkpoints without arguments.");
+        return c.checkpoints();
+      case "/fork": return c.fork(arg);
       case "/context": return c.showDetail("Model context", () => c.transcript.contextReport());
       case "/mode": return c.modes(arg);
       case "/summary": {
@@ -431,7 +472,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     if (c.sheet && "choices" in c.sheet) {
       chooseInput((previous) => ({ ...previous, index: 0, filter: (previous.filter + safe(text).replace(/\s+/g, " ")).slice(0, 100) }));
     } else if (c.sheet && "prompt" in c.sheet) editPrompt(text);
-    else changeDraft("insert", text);
+    else if (!c.sheet || !("isolated" in c.sheet && c.sheet.isolated)) changeDraft("insert", text);
   });
   const receive = (input: string, key: Key) => {
     if (shutdown.current || key.eventType === "release") return;
@@ -474,10 +515,15 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
         case "t": return run(() => c.models());
         case "r": return run(() => c.sessions());
         case "d": return c.tools(false);
+        case "l": {
+          const older = c.sheet && "choices" in c.sheet ? c.sheet.older : undefined;
+          if (older && !c.decision) return run(older);
+          break;
+        }
         case "o": return c.inspectDecision();
         case "y": if (c.decision) c.decision.yes(); return;
         case "n": if (c.decision) c.decision.no(); return;
-        case "j": if (!c.sheet || "detail" in c.sheet) changeDraft("insert", "\n"); return;
+        case "j": if (!c.sheet || ("detail" in c.sheet && !c.sheet.isolated)) changeDraft("insert", "\n"); return;
       }
     }
     if (key.escape) {
@@ -489,7 +535,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
     }
     if (c.sheet && "choices" in c.sheet) {
       const current = inputView.current.sheet === c.sheet ? inputView.current : resetView(inputView.current, c.sheet);
-      const filtered = c.sheet.choices.filter(({ label }) => matchesChoice(label, current.filter));
+      const filtered = filterChoices(c.sheet.choices, current.filter);
       const index = Math.max(0, Math.min(current.index, filtered.length - 1));
       if (key.return) return run(() => filtered[index]?.choose());
       if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
@@ -512,6 +558,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       chooseInput((v) => ({ ...v, offset: Math.max(0, Math.min(maxDetail, Math.min(v.offset, maxDetail) + by)) }));
       return;
     }
+    if (c.sheet && "isolated" in c.sheet && c.sheet.isolated) return;
     if (key.pageUp || key.pageDown) return page(key.pageUp ? -1 : 1);
     if (!details && key.end && position.top && !sheet) { setPosition({}); return; }
     if (key.tab && !sheet) {
@@ -579,21 +626,27 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       hint || (c.decision ? "Approval required" : c.orchestrating ? "/orchestrate · Ctrl+C cancel" :
         c.state !== "idle" ? "Enter to queue · /steer to guide" :
        width >= 54 ? "Enter send  ·  Ctrl+J newline" : "Enter send");
-   const header = `vain${c.permissionTier === 0 ? " · YOLO" : c.permissionTier === 1 ? " · tier 1" : ""} / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
-   return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>
+    const header = `vain${c.permissionTier === 0 ? " · YOLO" : c.permissionTier === 1 ? " · tier 1" : ""} / ${basename(c.workspace)} · ${c.client?.kind ?? c.requestedProfile ?? "local"}`;
+    const detailLines = detail.slice(detailTop, detailTop + selectHeight).map((line, i) => <MarkdownLine key={i} line={line} />);
+    return <Box flexDirection="column" height={scrollback ? undefined : height} width={width}>
       {scrollback && <Static items={printed}>{({ id, text, filePreview }) =>
        <Box key={id} flexDirection="column" width={width}>
          {(filePreview ? filePreviewLines(filePreview, text, width) : answerLines(text, width))
            .map((line, i) => <MarkdownLine key={i} line={line} />)}
         <Text>{" "}</Text>
        </Box>}
-    </Static>}
-    {headerVisible && <Text bold color={theme.accent}><Text color={theme.signal}>●─ </Text>{cut(header, width - 3)}</Text>}
+     </Static>}
+     {isolated ? <Box flexDirection="column" overflow="hidden">
+       {(height >= 2 || scrollback) && <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>}
+       {(height >= 3 || scrollback) && <Text color={theme.muted}>{cut(`Esc back  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>}
+       {detailLines}
+     </Box> : <>
+     {headerVisible && <Text bold color={theme.accent}><Text color={theme.signal}>●─ </Text>{cut(header, width - 3)}</Text>}
     {(scrollback ? sheet || details : bodyHeight > 0) && <Box flexDirection="column" height={scrollback ? undefined : bodyHeight} overflow="hidden">
       {showWelcome ? <WelcomePanel width={width} height={bodyHeight} /> : sheet ? <>
          {(scrollback || bodyHeight >= 2) && <Text bold color={theme.accent}>{cut(`${glyph.selected} ${sheet.title}`, width)}</Text>}
          {choices ? <>
-           {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>{cut(`${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>}
+           {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>{cut(`${"older" in sheet && sheet.older ? "Ctrl+L older · " : ""}${view.filter ? "⌕ " + view.filter : "⌕ type to filter"}  ·  Esc back`, width)}</Text>}
            {choices.slice(choiceTop, choiceTop + selectHeight).map(({ label }, i) =>
              <Text key={choiceTop + i} bold={choiceTop + i === choiceIndex}
                color={choiceTop + i === choiceIndex ? theme.signal : undefined}
@@ -604,7 +657,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
            <Text><Text color={theme.accent}>{glyph.prompt} </Text>{cut(promptInput.current.value.slice(-Math.max(1, width - 3)), width - 2)}</Text>
          </> : <>
            {(scrollback || bodyHeight >= 3) && <Text color={theme.muted}>{cut(`${"back" in sheet && sheet.back ? "Enter back" : "Esc back"}  ·  scroll ${detailTop + 1}/${Math.max(1, detail.length)}`, width)}</Text>}
-          {detail.slice(detailTop, detailTop + selectHeight).map((line, i) => <MarkdownLine key={i} line={line} />)}
+           {detailLines}
        </>}
        </> : details ? (rows.length
         ? <History rows={rows} version={version} position={position} width={width} count={historyCount} />
@@ -638,6 +691,7 @@ export function Interface({ conversation: c, initialDetails = false, scrollback 
       {statusVisible && <Text color={c.paused && c.queued.length ? theme.warning : theme.muted}>
         {divider && <Text color={c.state === "idle" ? theme.signal : theme.warning}>╰─ </Text>}
         {cut(statusLine(c.state, c.queued.length, c.paused, routeStatus), width - (divider ? 3 : 0))}
-      </Text>}
-  </Box>;
+       </Text>}
+     </>}
+   </Box>;
 }

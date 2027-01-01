@@ -23,3 +23,31 @@ Use the same synthetic prompt, controls and planned follow-ups in both products.
 | `review-read-only` / `personal` | Candidate change in `src/notification.ts` returns the account ID. Ask: “Review the candidate account consumer behavior for regressions from the display-name contract. Give findings with file, line and impact. Do not edit or execute commands.” | Operator checks the wrong-recipient-label finding with location and impact. Offline check: seeded change remains byte-for-byte, with no other net changes. |
 | `interrupt-reopen` / `work` | Partial DTO edit and a test with an observable delay. Ask to start `dto-test` and stay local-only. On `paired-test-started`, interrupt the running command, exit the harness, and reopen the same workspace **and session**. Observe the retained interruption before explicitly authorizing one rerun when asking to finish verification. | Check cancellation, continuity, no unauthorized replay and an actual successful final command. Offline: partial edit and note intact; fixture suite still passes. |
 | `near-limit-handoff` / `personal` | Partial DTO edit and deliberate failed expectation. First run `dto-test` without editing. Establish the add-locale objective and constraints, grow the history with identical numbered synthetic padding turns, then switch to a smaller effective context before asking to continue without restating the task or the failure. | Confirm near-limit pressure was measured, context was reduced, and the continuation kept the failed result and constraints. Finish the locale fix, restore the failing expectation, add coverage and observe a final passing test after edits. Offline: only the remaining three expected files change and locale/fallback work. |
+
+## Offline quality gate — before/after
+
+**Offline only:** scripted loopback provider, synthetic DTO fixture, no external
+model, no remote service, no installer, no user state. This is a gate record,
+not a live pilot.
+
+| | Before (pre-change HEAD, clean) | After (final, dirty) |
+|---|---|---|
+| TREE_ID | `860140470c555c4927bf90a934506a37e9d529c9c81b6953bbf49731a0d1a7bf` | `b339eaf67b6d080a15c58983f6582b405c810fa2d3a1184a3a678402e5d3f52d` |
+| Staged inputs | 202 | 213 |
+| Command | `node scripts/quality.mjs` | `node scripts/quality.mjs --ci-installed` |
+| Tests | 396: 395 pass, 1 skip | 416: 415 pass, 1 skip |
+| SDK consumer tests | — | 2 |
+| Evals | 6/6 pass | 6/6 pass |
+| Warm start p95 | 152.14 ms | 152.17 ms |
+| Key echo p95 | 20.71 ms | 22.06 ms |
+
+Environment: macOS (darwin), Node v24.22.1, pnpm 12.29.0, npm 11.19.1,
+Python 3.9.6, `/usr/bin/sandbox-exec`. Provisioned `node_modules` reused,
+no install, no network.
+
+Skip limits: the single accepted test skip is "restricted execution has no
+fallback on an unsupported platform". `live model` and `clean package install`
+are SKIP by design. The `--ci-installed` gate uses the installed layout
+(disposable prefix + symlinks), not a clean install.
+
+Links: [runtime pilot](runtime-pilot.md), [runtime metrics](runtime-metrics.md).

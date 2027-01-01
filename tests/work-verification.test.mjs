@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { WorkEvidence } from "../build/core/work-verification.js";
 import { createCodingApplication } from "../build/host/coding-application.js";
+import { createWindowsPrivateDirectory } from "../build/host/private-state.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { validateRunEvent } from "../build/sdk/index.js";
 import { Transcript, workLines } from "../build/terminal/transcript.js";
@@ -23,8 +24,14 @@ const instruction = "Edit note.txt and preserve the newline.\nKeep the work loca
 
 async function fixture(t, accepted = ["after\n"]) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "vain-work-evidence-")));
-  t.after(() => rm(root, { force: true, recursive: true }));
+  const openApps = new Set();
+  t.after(async () => {
+    for (const app of openApps) app.close();
+    await rm(root, { force: true, recursive: true });
+  });
   const workspace = join(root, "workspace");
+  const state = process.platform === "win32" ? join(root, "state") : root;
+  if (process.platform === "win32") createWindowsPrivateDirectory(state);
   await mkdir(workspace);
   await writeFile(join(workspace, "note.txt"), "before\n");
   await writeFile(join(workspace, "check.test.cjs"), `
@@ -32,9 +39,15 @@ async function fixture(t, accepted = ["after\n"]) {
       require("node:assert/strict").ok(${JSON.stringify(accepted)}.includes(require("node:fs").readFileSync("note.txt", "utf8")));
     });
   `);
-  return { workspace, open: (provider) => createCodingApplication({ workspace, provider,
-    database: join(root, "sessions.sqlite"), profile: { kind: "personal" },
-    modelBudgets: { fixture: { contextTokens: 32768, reserveTokens: 2048 } } }) };
+  return { workspace, async open(provider) {
+    const app = await createCodingApplication({ workspace, provider,
+      database: join(state, "sessions.sqlite"), profile: { kind: "personal" },
+      modelBudgets: { fixture: { contextTokens: 32768, reserveTokens: 2048 } } });
+    const close = app.close.bind(app);
+    app.close = () => { if (openApps.delete(app)) close(); };
+    openApps.add(app);
+    return app;
+  } };
 }
 const input = { sessionId: "work", model: "fixture", instruction, approve: () => "allow" };
 

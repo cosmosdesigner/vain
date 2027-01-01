@@ -1,6 +1,7 @@
 import type { DailyMode, RunEvent, TurnDiagnostics, WorkPlan, WorkSummary } from "../sdk/index.js";
 import { checkLabel } from "../core/work-verification.js";
 import { printable } from "./editor.js";
+import { posix, win32 } from "node:path";
 
 export type FilePreview = { path: string; startLine: number; endLine: number; totalLines: number; truncated: boolean };
 type Completion = Extract<NonNullable<RunEvent["data"]>, { status: string }>;
@@ -46,14 +47,18 @@ export function workLines(work: WorkSummary) {
     ...(work.nextStep ? [`Next: ${short(work.nextStep)}`] : []),
   ];
 }
+function cwdLabel(path: string) {
+  const flavor = /^[a-z]:|^\\\\/iu.test(path) ? win32 : posix;
+  return flavor.basename(path) || flavor.parse(path).root || ".";
+}
 function target(t: Record<string, unknown>) {
-  return t.command ? `${JSON.stringify(t.command)} ${Array.isArray(t.args) ? t.args.map((x) => JSON.stringify(x)).join(" ") : ""} @ ${typeof t.cwd === "string" ? t.cwd.split("/").filter(Boolean).at(-1) ?? "/" : "."}`
+  return t.command ? `${JSON.stringify(t.command)} ${Array.isArray(t.args) ? t.args.map((x) => JSON.stringify(x)).join(" ") : ""} @ ${typeof t.cwd === "string" ? cwdLabel(t.cwd) : "."}`
     : [t.path, t.query, t.pattern].find((item): item is string => typeof item === "string") ?? "";
 }
 function operationTarget(tool: string | undefined, t: Record<string, unknown>) {
   if (tool === "run" && typeof t.command === "string") {
     const word = (value: unknown) => typeof value === "string" && /^[\w./:@-]+$/u.test(value) ? value : JSON.stringify(value);
-    const cwd = typeof t.cwd === "string" && t.cwd !== "." ? ` @ ${t.cwd.split("/").filter(Boolean).at(-1) ?? "/"}` : "";
+    const cwd = typeof t.cwd === "string" && t.cwd !== "." ? ` @ ${cwdLabel(t.cwd)}` : "";
     return short([word(t.command), ...(Array.isArray(t.args) ? t.args.map(word) : [])].join(" ") + cwd);
   }
   if (tool === "search") return short(`${typeof t.path === "string" ? t.path : "."}${typeof t.query === "string" ? `: ${JSON.stringify(t.query)}` : ""}`);
@@ -250,6 +255,15 @@ export class Transcript {
 
   pausedWork() {
     return this.rows.findLast((row) => row.pausedWork || row.completion || beginsTurn(row))?.pausedWork;
+  }
+
+  /** Browsing can merge older pages without changing the view's transcript or scroll anchors. */
+  historySnapshot() {
+    const snapshot = new Transcript();
+    snapshot.beginsWithDelta = this.beginsWithDelta;
+    snapshot.rows = this.rows.map((row) => ({ ...row }));
+    for (const row of snapshot.rows) if (row.kind === "tool") snapshot.tools.set(row.id, row);
+    return snapshot;
   }
 
   prepend(events: readonly RunEvent[]) {

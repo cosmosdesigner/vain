@@ -9,6 +9,7 @@ import type { DailyMode, Decision, PolicyDecisionRequest } from "../sdk/index.js
 import type { AgentModelCandidate } from "../runtime/agents.js";
 import type { EngineArguments, EngineModel, EngineTool, EngineValue, EngineVerification } from "../runtime/engine.js";
 import { createFileOrchestrationJournal } from "../runtime/orchestration-journal.js";
+import { collectOrchestrationUsage } from "../runtime/orchestration-metrics.js";
 import { DEFAULT_LIMITS } from "../runtime/orchestration-scope.js";
 import type { OrchestrationResult, OrchestrationSnapshot as Checkpoint } from "../runtime/orchestration-types.js";
 import { createOrchestrator } from "../runtime/orchestrator.js";
@@ -32,15 +33,8 @@ type CodingServices = {
 
 function project(sessionId: string, value: OrchestrationResult): OrchestrationSnapshot {
   const { status, activeTaskId, plan, tasks, used, limits, allocatedAgents, finalEvidence } = value;
-  const taskUsage = new Map<string, { input: number; output: number }>();
-  for (const recordedTasks of [...(value.superseded ?? []).map(item => item.tasks), tasks]) {
-    for (const task of Object.values(recordedTasks)) {
-      for (const attempt of task.attempts) {
-        if (attempt.result?.usage) taskUsage.set(attempt.turnId, attempt.result.usage);
-      }
-    }
-  }
-  const usage = [...(value.structuredUsage ?? []), ...taskUsage.values()];
+  const { usage, reportedTokens } = collectOrchestrationUsage(value);
+  const reportedRounds = usage.structuredRoundsWithUsage + usage.taskRoundsWithUsage;
   const evidence = Object.values(tasks).flatMap(task => task.evidence ? [task.evidence] : []);
   const completedAnswers = (plan?.tasks ?? []).flatMap(task => tasks[task.id]?.status === "completed"
     ? [{ id: task.id, answer: tasks[task.id].attempts.at(-1)?.result?.answer }] : []);
@@ -66,12 +60,13 @@ function project(sessionId: string, value: OrchestrationResult): OrchestrationSn
       ])],
     usage: [
       { label: "Model operations", value: `${used.model} / ${limits.model}` },
+      { label: "Reported model rounds / reservations", value: `${reportedRounds} / ${used.model}` },
       { label: "Tool operations", value: `${used.tool} / ${limits.tool}` },
       { label: "Verification operations", value: `${used.verification} / ${limits.verification}` },
       { label: "Agent allocations", value: `${allocatedAgents} / ${limits.maxAgents}` },
-      ...(usage.length ? [
-        { label: "Reported tokens in (planning and tasks)", value: usage.reduce((sum, item) => sum + item.input, 0) },
-        { label: "Reported tokens out (planning and tasks)", value: usage.reduce((sum, item) => sum + item.output, 0) },
+      ...(reportedTokens ? [
+        { label: "Reported tokens in (planning and tasks)", value: reportedTokens.input },
+        { label: "Reported tokens out (planning and tasks)", value: reportedTokens.output },
       ] : []),
     ],
   };

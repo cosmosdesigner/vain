@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, symlink, writeFile, rm, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,4 +74,99 @@ test("doctor reports availability and configured capabilities without exposing i
     assert(!error.stdout.includes("private-invalid"));
     return true;
   });
+});
+
+test("offline doctor checks first-run prerequisites without network, child probes or state creation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vain-offline-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace"), state = join(root, "user-state");
+  await mkdir(workspace);
+  const guard = `data:text/javascript,${encodeURIComponent(`
+    import { Socket } from "node:net";
+    import child from "node:child_process";
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const forbidden = () => process.exit(91);
+    globalThis.fetch = Socket.prototype.connect = forbidden;
+    for (const name of ["spawn", "spawnSync", "execFile", "execFileSync"]) child[name] = forbidden;
+    const readFile = fs.readFile;
+    fs.readFile = (file, ...args) => typeof file === "string" && /[\\\\/](config\\.json|profile-[a-f0-9]+)$/.test(file)
+      ? forbidden() : readFile(file, ...args);
+    syncBuiltinESMExports();
+  `)}`;
+  const run = (...args) => exec(process.execPath, ["--import", guard, cli, "doctor", "--offline", ...args], {
+    cwd: workspace, timeout: 8000, env: { NODE_DISABLE_COMPILE_CACHE: "1" },
+  });
+  const report = JSON.parse((await run("--state-dir", state, "--profile", "work")).stdout);
+  assert.equal(report.mode, "offline");
+  assert.equal(report.runtime.supported, true);
+  assert.equal(report.requestedProfile, "work");
+  assert.equal(report.checks.terminal.status, "warning");
+  assert.equal(report.checks.state.status, "ok");
+  assert.match(report.checks.state.message, /does not exist yet/);
+  assert.equal(report.checks.models.status, "not-checked");
+  assert.equal(report.checks.profile.status, "not-checked");
+  assert.notEqual(report.checks.restrictedExecution.status, "ok");
+  assert.deepEqual(await readdir(root), ["workspace"]);
+
+  await mkdir(state, { mode: 0o700 });
+  const config = join(state, "config.json");
+  await writeFile(config, "synthetic-private-invalid-config", { mode: 0o600 });
+  const { stdout, stderr } = await run("--state-dir", state);
+  assert.equal(JSON.parse(stdout).checks.config.status, "not-checked");
+  assert.doesNotMatch(stdout + stderr, /synthetic-private-invalid-config|user-state/);
+  assert.deepEqual(await readdir(state), ["config.json"]);
+  assert.equal(await readFile(config, "utf8"), "synthetic-private-invalid-config");
+  assert.deepEqual(await readdir(workspace), []);
+
+  const help = await run("--help");
+  assert.match(help.stdout, /--offline checks local prerequisites/);
+});
+
+test("offline doctor refuses state inside the workspace without exposing paths", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vain-offline-doctor-paths-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace");
+  await mkdir(workspace);
+  const assertBlocked = (path) => assert.rejects(() => exec(process.execPath, [cli, "doctor", "--offline",
+    "--state-dir", path], { cwd: workspace, timeout: 8000, env: { NODE_DISABLE_COMPILE_CACHE: "1" } }), (error) => {
+    assert.equal(error.code, 1);
+    const { state, config } = JSON.parse(error.stdout).checks;
+    assert.equal(state.status, "blocked");
+    assert.match(state.message, /outside the workspace/);
+    assert.equal(config.status, "not-checked");
+    assert.doesNotMatch(error.stdout + error.stderr, /synthetic-private-path/);
+    return true;
+  });
+  await assertBlocked(join(workspace, "synthetic-private-path"));
+  if (process.platform !== "win32") {
+    const alias = join(root, "alias");
+    await symlink(workspace, alias);
+    await assertBlocked(join(alias, "synthetic-private-path"));
+  }
+  assert.deepEqual(await readdir(workspace), []);
+});
+
+test("offline doctor blocks non-private POSIX state without repairing permissions", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vain-offline-doctor-permissions-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace"), state = join(root, "state");
+  await Promise.all([mkdir(workspace), mkdir(state, { mode: 0o755 })]);
+  await chmod(state, 0o755);
+  const before = (await stat(state)).mode;
+  assert.notEqual(before & 0o077, 0, "fixture must be non-private");
+  await assert.rejects(() => exec(process.execPath, [cli, "doctor", "--offline", "--state-dir", state], {
+    cwd: workspace, timeout: 8000, env: { NODE_DISABLE_COMPILE_CACHE: "1" },
+  }), (error) => {
+    assert.equal(error.code, 1);
+    const { state, config } = JSON.parse(error.stdout).checks;
+    assert.equal(state.status, "blocked");
+    assert.match(state.message, /0700/);
+    assert.equal(config.status, "not-checked");
+    return true;
+  });
+  assert.equal((await stat(state)).mode, before);
+  assert.deepEqual(await readdir(state), []);
 });

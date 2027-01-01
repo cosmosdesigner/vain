@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createEngine } from "../build/runtime/engine.js";
+import { createEngine } from "vain/runtime/v1";
 import { validateRunEvent } from "../build/sdk/index.js";
 
 const objectSchema = { type: "object", properties: {}, additionalProperties: false };
@@ -105,6 +105,75 @@ test("a no-TTY program analyses memory documents and verifies observed evidence"
   assert.equal(child.status, 0, child.stderr);
 });
 
+test("an inventory consumer verifies and records a stock replenishment only after approval", async t => {
+  const openJournal = await fileJournal(t);
+  const resources = { stock: { sku: "FILTER-12", onHand: 3, target: 10 } };
+  const orders = [];
+  const model = ({ messages, tools }) => {
+    assert.deepEqual(tools.map(tool => tool.name), ["stock_level", "write"]);
+    assert.doesNotMatch(messages[0].text, /workspace|file state|declared checks/i);
+    const observed = messages.filter(message => message.role === "tool");
+    if (!observed.length) return { calls: [{ name: "stock_level", input: {} }] };
+    if (observed.length === 1) {
+      const { sku, onHand, target } = observed[0].result;
+      return { calls: [{ name: "write", input: { sku, quantity: target - onHand } }] };
+    }
+    return { text: `Recorded ${observed[1].result.orderId} for ${observed[1].result.quantity} units.` };
+  };
+  const tools = [{
+    name: "stock_level", description: "Read a stock snapshot", effect: "read",
+    permissions: [], inputSchema: objectSchema,
+    execute(_input, context) { return { ok: true, ...context.resources.stock }; },
+  }, {
+    name: "write", description: "Record an order in the inventory ledger", effect: "write",
+    permissions: ["orders:create"], revision: "inventory-v1",
+    inputSchema: { type: "object", properties: { sku: { type: "string" }, quantity: { type: "integer", minimum: 1 } },
+      required: ["sku", "quantity"], additionalProperties: false },
+    execute(input) {
+      const order = { ...input, orderId: `ORDER-${orders.length + 1}` };
+      orders.push(order);
+      return { ...order, ok: true };
+    },
+  }];
+  const verify = ({ answer, events, resources: { stock } }) => {
+    const writes = events.filter(({ type, data }) => type === "tool-intent" && data.toolName === "write");
+    const order = orders[0];
+    const receipt = events.find(({ type, callId }) => type === "tool-result" && callId === writes[0]?.callId);
+    return { ok: orders.length === 1 && writes.length === 1 && order.sku === stock.sku &&
+      order.quantity + stock.onHand === stock.target && !!receipt &&
+      JSON.parse(receipt.data.result).orderId === order.orderId &&
+      answer === `Recorded ${order.orderId} for ${order.quantity} units.`, evidence: order?.orderId };
+  };
+  const engine = createEngine({ model, tools, verify, journal: openJournal() });
+  const paused = await engine.run({
+    objective: "Replenish FILTER-12 to its stock target.\nVerify reorder with `inventory audit`.",
+    resources,
+  }).result;
+  assert.equal(paused.reason, "approval_required");
+  assert.deepEqual(paused.approval.input, { sku: "FILTER-12", quantity: 7 });
+  assert.deepEqual(paused.approval.permissions, ["orders:create"]);
+  assert.equal(orders.length, 0);
+
+  const journal = openJournal();
+  const restarted = createEngine({ model, tools, verify, journal });
+  const result = await restarted.resume({
+    ...identity(paused), approval: { id: paused.approval.id, decision: "allow" },
+  }).result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds, 3);
+  assert.equal(result.calls, 2);
+  assert.deepEqual(result.verification, { ok: true, evidence: "ORDER-1" });
+  assert.deepEqual(await restarted.resume(identity(result)).result, result);
+  assert.equal(orders.length, 1);
+  const events = await journal.readSession(result.sessionId, result.turnId);
+  assert.equal(events[0].data.plan, undefined);
+  assert.equal(events.at(-1).data.work, undefined);
+  const allowed = events.findIndex(({ type, data }) => type === "approval" && data.decision === "allow");
+  const intent = events.findIndex(({ type, data }) => type === "tool-intent" && data.toolName === "write");
+  assert.ok(allowed >= 0 && intent > allowed);
+  for (const event of events) assert.equal(validateRunEvent(event), true);
+});
+
 test("schema-invalid tool arguments never reach policy or execution", async () => {
   let executed = false, evaluated = false;
   const events = [];
@@ -181,6 +250,72 @@ test("current policy and tool revision supersede stale consent", async t => {
   assert.equal(rejected.status, "blocked");
   assert.equal(rejected.reason, "unresolved_tool_failures");
   assert.equal(effects, 0);
+});
+
+test("malformed JavaScript approval cannot settle or change a pending consent", async () => {
+  let effects = 0;
+  const engine = createEngine({ model: publishModel,
+    tools: [effectTool(() => { effects++; return { ok: true }; })] });
+  const outcome = await engine.run({ objective: "Publish a record" }).result;
+  const pending = identity(outcome);
+  await assert.rejects(engine.resume({ ...pending, approval: { id: outcome.approval.id, decision: "pending" } }).result,
+    /explicit allow or deny/);
+  assert.deepEqual(await engine.result(pending), outcome);
+  assert.equal(effects, 0);
+  assert.equal((await engine.resume({ ...pending, approval: { id: outcome.approval.id, decision: "allow" } }).result).status,
+    "completed");
+  assert.equal(effects, 1);
+});
+
+test("an over-budget model batch is never partially dispatched", async () => {
+  let executions = 0;
+  const events = [];
+  const stages = [];
+  const engine = createEngine({
+    budget: { toolCalls: 1 },
+    model: () => ({ calls: [{ name: "publish", input: {} }, { name: "publish", input: {} }] }),
+    tools: [effectTool(() => { executions++; return { ok: true }; })],
+    policy: () => "allow",
+    hooks: { reserve({ kind }) { stages.push(kind); return true; } },
+  });
+  const result = await engine.run({ objective: "Publish a record", onEvent: event => events.push(event) }).result;
+  assert.equal(result.status, "blocked");
+  assert.equal(result.reason, "tool_call_budget");
+  assert.equal(result.calls, 0);
+  assert.equal(executions, 0);
+  assert.deepEqual(stages, ["model"]);
+  assert.equal(events.some(({ type }) => type === "tool-call" || type === "tool-intent"), false);
+});
+
+test("a verifier result survives a failed completion commit without repeating inference or verification", async t => {
+  const openJournal = await fileJournal(t);
+  const backing = openJournal();
+  const observed = [];
+  const engine = createEngine({
+    journal: { ...backing, async appendEvents(sessionId, turnId, events) {
+      if (events.some(({ type }) => type === "complete")) throw new Error("completion unavailable");
+      await backing.appendEvents(sessionId, turnId, events);
+    } },
+    hooks: { onEvent(event) { observed.push(event); throw new Error("observer failed"); } },
+    model: () => ({ text: "Stock reconciled." }),
+    verify: () => ({ ok: true, evidence: "signed-off" }),
+  });
+  const handle = engine.run({ objective: "Reconcile a stock count" });
+  await assert.rejects(handle.result, /journal failure: could not append turn event/);
+  assert.equal(await engine.result(handle), null);
+  const committed = await backing.readSession(handle.sessionId, handle.turnId);
+  assert.deepEqual(JSON.parse(JSON.stringify(observed)), committed);
+  assert.equal(observed.some(event => event.data?.runtimeVerification?.ok), true);
+  assert.equal(observed.some(event => event.type === "complete"), false);
+
+  const restarted = createEngine({
+    journal: openJournal(), model: () => assert.fail("candidate already committed"),
+    verify: () => assert.fail("verification already committed"),
+  });
+  const result = await restarted.resume(identity(handle)).result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds, 1);
+  assert.deepEqual(result.verification, { ok: true, evidence: "signed-off" });
 });
 
 test("cancellation interrupts an uncooperative model; resume retains the turn and resources", async t => {

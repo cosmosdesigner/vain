@@ -49,6 +49,8 @@ export interface PortableProcess {
   readonly contribution: string;
   readonly executable: string;
   readonly args: readonly string[];
+  /** Omitted by SDK 1 legacy manifests; these use the same Seatbelt-only policy. */
+  readonly requires?: "macos-seatbelt";
   /** One explicitly approved hidden metadata directory under the workspace. */
   readonly metadata?: string;
 }
@@ -76,9 +78,15 @@ export interface PortableReadResult {
   readonly truncated: boolean;
 }
 
+export type PortableCapabilityQuery =
+  | { readonly type: "read" | "search"; readonly path: string }
+  | { readonly type: "process" | "storage-read" | "storage-write" };
+
 /** A script assigns this shape to globalThis.vainAddon. No imports are loaded. */
 export interface PortableAddon {
   invoke(name: string, input: Readonly<Record<string, unknown>>, host: {
+    /** Informational only: authorization is checked again on every operation. */
+    capability?(query: PortableCapabilityQuery): boolean;
     read(path: string): PortableReadResult;
     search(path: string, query: string): { entries: { path: string; line?: number; text?: string }[]; truncated: boolean };
     process(): { ok: boolean; stdout: string; stderr: string; exitCode: number | null; truncated: { stdout: boolean; stderr: boolean } };

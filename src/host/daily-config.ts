@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { lstat, mkdir, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { hostPlatform } from "./native-platform.js";
+import { createWindowsPrivateDirectory, openNewPrivateFile, ownerControlled } from "./private-state.js";
 import { setTimeout as delay } from "node:timers/promises";
 import * as AjvNamespace from "ajv";
-import type { CatalogModel } from "../core/routing.js";
+import { validModelMeasurements, type CatalogModel } from "../core/routing.js";
 import { checkModelBudget } from "../core/session-context.js";
 import type { TurnBudget } from "../core/coding-turn.js";
 import type { Profile } from "./coding-application.js";
@@ -62,6 +64,14 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
         model: text, endpoint: text, evidence: text, digest: { type: "string", pattern: "^(sha256:)?[a-f0-9]{64}$" },
         contextTokens: { type: "integer", maximum: 10_000_000 }, reserveTokens: { type: "integer" },
         tested: { type: "array", uniqueItems: true, items: { enum: ["read", "edit", "run"] } },
+        measurements: { type: "array", minItems: 1, maxItems: 3, items: {
+          type: "object", required: ["capability", "attempts", "successes"], additionalProperties: false,
+          properties: {
+            capability: { enum: ["read", "edit", "run"] },
+            attempts: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            successes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+          },
+        } },
         chatOnly: { const: true },
         functionTools: { const: true },
         think: { oneOf: [{ type: "boolean" }, { type: "string" }] },
@@ -78,12 +88,20 @@ const validate = new AjvNamespace.default({ strictTypes: true }).compile<DailyCo
   },
 });
 
+function validateMeasurements({ models }: DailyConfig) {
+  for (const model of models) {
+    if (!validModelMeasurements(model)) {
+      throw new Error(`Invalid Vain config.json: ${model.key} measurements require unique task-validated capabilities and successes <= attempts`);
+    }
+  }
+}
+
 export const isProfile = (value: unknown): value is ProfileKind => value === "personal" || value === "work";
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 async function trustedFile(path: string) {
   try {
     const info = await lstat(path);
-    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 64 * 1024) {
+    if (!info.isFile() || info.nlink !== 1 || !ownerControlled(path, info, 0o022) || info.size > 64 * 1024) {
       throw new Error("Untrusted Vain configuration file; require a small owner-controlled regular file");
     }
     return await readFile(path, "utf8");
@@ -92,7 +110,7 @@ async function trustedFile(path: string) {
 export async function openDailyConfig(path: string, workspace: string, { readOnly = false } = {}) {
   const outside = (directory: string) => {
     const rel = relative(workspace, directory);
-    if (rel !== ".." && !rel.startsWith(`..${sep}`)) throw new Error("Vain state must be outside the workspace");
+    if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) throw new Error("Vain state must be outside the workspace");
   };
   outside(path);
   // Resolve the closest existing ancestor before creating anything; a symlink can otherwise
@@ -105,7 +123,10 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       existing = join(existing, "..");
     }
   }
-  if (!readOnly) await mkdir(path, { mode: 0o700, recursive: true });
+  if (!readOnly) {
+    if (hostPlatform === "win32") createWindowsPrivateDirectory(path);
+    else await mkdir(path, { mode: 0o700, recursive: true });
+  }
   const directory = await realpath(path).catch((error: unknown) => {
     if (readOnly && absent(error)) return undefined;
     throw error;
@@ -113,8 +134,8 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
   if (directory) {
     outside(directory);
     const info = await lstat(directory);
-    if (!info.isDirectory() || (info.mode & 0o077) || info.uid !== process.getuid?.()) {
-      throw new Error("Vain state directory must be owned by you and private (0700)");
+    if (!info.isDirectory() || !ownerControlled(directory, info, 0o077)) {
+      throw new Error("Vain state directory must be owned by you and private (0700 or private Windows ACL)");
     }
   }
   const location = directory ?? path;
@@ -125,6 +146,7 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     try { config = JSON.parse(raw); } catch { throw new Error("Invalid JSON in Vain config.json"); }
   }
   if (!validate(config)) throw new Error(`Invalid Vain config.json: ${validate.errors?.[0]?.instancePath || "/"} ${validate.errors?.[0]?.message}`);
+  validateMeasurements(config);
   const keys = new Set<string>();
   const identities = new Set<string>();
   for (const model of config.models) {
@@ -156,7 +178,7 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       const lockPath = join(location, ".config-write.lock");
       const acquire = async () => {
         for (let attempt = 0; ; attempt++) {
-          try { return await open(lockPath, "wx", 0o600); }
+          try { return await openNewPrivateFile(lockPath); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
             if (attempt === 20) throw new Error("Vain config is locked. Close other settings editors and retry.");
@@ -168,12 +190,13 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
       try {
         const fresh = await openDailyConfig(location, workspace, { readOnly: true });
         if (fresh.binding !== profile) throw new Error("ChatGPT settings require the active bound profile.");
-        const next = edit(fresh.config);
-        if (!validate(next)) throw new Error("Invalid settings or model catalogue limit reached.");
+         const next = edit(fresh.config);
+         if (!validate(next)) throw new Error("Invalid settings or model catalogue limit reached.");
+         validateMeasurements(next);
         const contents = `${JSON.stringify(next, null, 2)}\n`;
         if (Buffer.byteLength(contents) > 64 * 1024) throw new Error("Updated Vain config.json exceeds 64 KiB.");
         const temporary = join(location, `.config-${randomUUID()}.tmp`);
-        const output = await open(temporary, "wx", 0o600);
+        const output = await openNewPrivateFile(temporary);
         try {
           try { await output.writeFile(contents); }
           finally { await output.close(); }
@@ -233,7 +256,11 @@ export async function openDailyConfig(path: string, workspace: string, { readOnl
     },
     async bind(profile: ProfileKind) {
       if (readOnly) throw new Error("Cannot bind a profile in read-only mode");
-      try { await writeFile(bindingFile, `${profile}\n`, { flag: "wx", mode: 0o600 }); }
+      try {
+        const output = await openNewPrivateFile(bindingFile);
+        try { await output.writeFile(`${profile}\n`); }
+        finally { await output.close(); }
+      }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       if (await readBinding() !== profile) throw new Error("This workspace is already bound to another profile");
     },

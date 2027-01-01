@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import {
   requiredEvals, requiredTests, runStages, unsupportedTest, verifyEvalReport, verifyPackedManifest, verifyTestReport,
 } from "../scripts/gates-evidence.mjs";
 import { offlinePackageManagerEnv, stageDependencies } from "../scripts/gates-dependencies.mjs";
+import { verifyPackedSdk } from "../scripts/gates-sdk.mjs";
 import { isGateInput, stageTree } from "../scripts/gates-tree.mjs";
 
 function tap({ names = requiredTests, extra = [], skips = 1, total = names.length + 1 + extra.length } = {}) {
@@ -28,6 +29,19 @@ test("gate accepts TAP only with required tests and the specific platform skip",
   assert.throws(() => verifyTestReport(tap({ extra: ["new case # EXPECTED FAILURE"] })), /non-passing/);
   assert.throws(() => verifyTestReport(tap().replace("# todo 0", "    ok 1 - nested test # SKIP\n# todo 0")), /unexpected skipped/);
   assert.throws(() => verifyTestReport("TAP version 13\n1..0"), /missing TAP tests/);
+});
+
+test("gate requires real passing SDK consumer TAP without accepting any skips", () => {
+  const options = { required: ["consumer case"], expectedSkips: [] };
+  const report = [
+    "TAP version 13", "ok 1 - consumer case", "1..1", "# tests 1", "# pass 1", "# fail 0",
+    "# cancelled 0", "# skipped 0", "# todo 0",
+  ].join("\n");
+  assert.deepEqual(verifyTestReport(report, options), { passed: 1, skipped: [] });
+  assert.throws(() => verifyTestReport(report.replace("consumer case", "different case"), options), /missing.*consumer case/);
+  assert.throws(() => verifyTestReport(report.replace("consumer case", "consumer case # SKIP")
+    .replace("# pass 1", "# pass 0").replace("# skipped 0", "# skipped 1"), options), /unexpected skipped/);
+  assert.throws(() => verifyTestReport("TAP version 13\n1..0", options), /missing TAP tests/);
 });
 
 const evals = () => ({
@@ -115,7 +129,7 @@ test("gate stages all eligible TypeScript under src and rejects incomplete typec
 
 test("gate tree includes offline support and never silently drops a test matched by pnpm", async (t) => {
   const support = [
-    "scripts/gates-dependencies.mjs",
+    "scripts/gates-dependencies.mjs", "scripts/offline-baseline.mjs",
     "tests/dto-acceptance.mjs", "tests/evals/paired.mjs", "tests/evals/paired-fixture.mjs",
     "tests/paired-baseline.test.mjs", "tests/knowledge-pty.py", "tests/terminal-replay.py", "tests/release-replay.py",
     "tests/fixtures/observe-network.mjs", "tests/fixtures/terminal-provider.mjs",
@@ -137,6 +151,69 @@ test("gate tree includes offline support and never silently drops a test matched
   const excluded = "tests/unsafe name.test.mjs";
   await writeFile(join(source, excluded), "// should never be staged\n");
   await assert.rejects(() => stageTree(source, join(temp, "excluded"), [testPath, excluded]), /outside the safe gate allowlist/);
+});
+
+test("gate stages only explicit SDK consumer inputs, not neighboring files", async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "vain-gates-sdk-inputs-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const source = join(temp, "source");
+  const stage = join(temp, "staged");
+  const allowed = [
+    "packages/sdk/README.md",
+    "packages/sdk/tsconfig.consumer.json",
+    "packages/sdk/examples/word-count.ts",
+    "packages/sdk/tests/consumer.test.ts",
+  ];
+  const excluded = [
+    "packages/sdk/README.private.md",
+    "packages/sdk/tsconfig.private.json", "packages/sdk/examples/other.ts", "packages/sdk/tests/other.test.ts",
+    "packages/sdk/tests/credentials.ts", "packages/sdk/examples/.env", "packages/sdk/dist/consumer.test.ts",
+    "packages/sdk/.consumer-build/tests/consumer.test.js",
+  ];
+  const candidates = [...allowed, ...excluded];
+  assert.deepEqual(candidates.filter(isGateInput), allowed);
+  for (const relative of candidates) {
+    const path = join(source, relative);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "synthetic input\n");
+  }
+  assert.equal((await stageTree(source, stage, candidates)).count, allowed.length);
+  for (const relative of allowed) assert.equal(await readFile(join(stage, relative), "utf8"), "synthetic input\n");
+  for (const relative of excluded) await assert.rejects(() => lstat(join(stage, relative)), { code: "ENOENT" });
+});
+
+test("packed SDK requires declaration and ESM targets for each public export with no linked or source payload", async (t) => {
+  const pkg = await realpath(await mkdtemp(join(tmpdir(), "vain-gates-packed-sdk-")));
+  t.after(() => rm(pkg, { recursive: true, force: true }));
+  const manifest = {
+    name: "@vain/sdk", version: "1.1.0", type: "module", dependencies: { ajv: "^8.20.0" },
+    exports: Object.fromEntries([[".", "index"], ["./bundle", "bundle"], ["./schemas", "schemas"], ["./testing", "testing"]]
+      .map(([name, file]) => [name, { types: `./dist/${file}.d.ts`, import: `./dist/${file}.js` }])),
+  };
+  const writeManifest = (value) => writeFile(join(pkg, "package.json"), JSON.stringify(value));
+  await writeManifest(manifest);
+  await mkdir(join(pkg, "dist"));
+  for (const entry of Object.values(manifest.exports)) {
+    for (const file of Object.values(entry)) await writeFile(join(pkg, file), "export {};");
+  }
+  await verifyPackedSdk(manifest, pkg);
+
+  const withoutTesting = structuredClone(manifest);
+  delete withoutTesting.exports["./testing"];
+  await writeManifest(withoutTesting);
+  await assert.rejects(() => verifyPackedSdk(manifest, pkg), /manifest mismatch: exports/);
+  await assert.rejects(() => verifyPackedSdk(withoutTesting, pkg), /missing packed SDK \.\/testing types/);
+  await writeManifest(manifest);
+
+  const declaration = join(pkg, manifest.exports["./testing"].types);
+  await rm(declaration);
+  await assert.rejects(() => verifyPackedSdk(manifest, pkg), { code: "ENOENT" });
+  await symlink("index.d.ts", declaration, "file");
+  await assert.rejects(() => verifyPackedSdk(manifest, pkg), /unexpected packed SDK entry: package\/dist\/testing\.d\.ts/);
+  await rm(declaration);
+  await writeFile(declaration, "export {};");
+  await writeFile(join(pkg, "dist", "testing.ts"), "export {};");
+  await assert.rejects(() => verifyPackedSdk(manifest, pkg), /unexpected packed SDK entry: package\/dist\/testing\.ts/);
 });
 
 test("package smoke rejects any packed bin or dependency drift", () => {

@@ -1,7 +1,7 @@
 import { lookup, normalize, section, topics, type Language, type Topic } from "./manual.js";
 import { inspectionScopes, vain_inspect, type Inspector, type Scope } from "../sdk/inspection.js";
 import { identifier } from "./knowledge.js";
-import type { CodingTool } from "./coding-turn.js";
+import type { ExecutionTool } from "./execution-turn.js";
 
 type Subject = Topic | Scope;
 const automatic = () => process.env.VAIN_SELF_KNOWLEDGE !== "0";
@@ -118,7 +118,7 @@ export function guidance(text: string, model: string, provider: string, client?:
   return `\nVain facts for this request: ${JSON.stringify({ model: identifier(model), provider: identifier(provider), docs })}`;
 }
 
-export function inspectionTool(client: Inspector, text: string): CodingTool | undefined {
+export function inspectionTool(client: Inspector, text: string): ExecutionTool | undefined {
   if (!automatic() || !split(text).some(Boolean)) return;
   return {
     definition: { name: "vain_inspect", description: "Read a safe Vain fact or installed manual topic.",

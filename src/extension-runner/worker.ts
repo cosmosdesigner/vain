@@ -44,6 +44,7 @@ async function run() {
     const __vainInvoke = ((broker, parse, stringify, freeze) => {
       const request = data => parse(broker(stringify(data)));
       const host = freeze({
+        capability: query => request({ op: "capability", query }).available === true,
         read: path => request({ op: "read", path }),
         search: (path, query) => request({ op: "search", path, query }),
         process: () => request({ op: "process" }),

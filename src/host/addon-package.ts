@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, parse, resolve, sep } from "node:path";
 import { validateManifest, validateTool, type PortableManifest } from "../sdk/index.js";
-import { ToolError } from "../core/coding-turn.js";
+import { ToolError } from "../core/tool-error.js";
+import { sensitivePathName, unsafeWindowsComponent } from "./workspace-path-policy.js";
 
 const manifestLimit = 24 * 1024;
 const sourceLimit = 256 * 1024;
@@ -96,7 +97,8 @@ function manifestOf(raw: string): PortableManifest {
       if (!Array.isArray(s.processes) || s.processes.length > 16) return invalid("Invalid process declarations");
       const used = new Set<string>();
       for (const op of s.processes) {
-        if (!fields(op, ["contribution", "executable", "args"], ["metadata"]) ||
+        if (!fields(op, ["contribution", "executable", "args"], ["metadata", "requires"]) ||
+            (op.requires !== undefined && op.requires !== "macos-seatbelt") ||
             typeof op.contribution !== "string" || !names.has(op.contribution) || used.has(op.contribution) ||
             !text(op.executable, 256) || !/^\/(?:usr\/bin|bin|Library\/Developer\/CommandLineTools\/usr\/bin)\/[a-zA-Z0-9_-]+$/.test(op.executable) ||
             !Array.isArray(op.args) || op.args.length > 48 || op.args.some(arg => !text(arg, 256) || !/^[ -~]+$/.test(arg)) ||
@@ -150,6 +152,23 @@ export async function inspectPackage(path: string, pin?: string): Promise<Packag
     return verifiedPackage(raw, source, pin);
   }
   return decodeArchive(await boundedFile(path, archiveLimit), pin);
+}
+
+/** Authoring validation accepts archive files only, not bundle directories or links. */
+export async function inspectArchiveFile(input: string): Promise<Package> {
+  const path = resolve(input);
+  const root = parse(path).root;
+  const windows = process.platform === "win32";
+  const components = path.slice(root.length).split(sep);
+  if (!components.at(-1)?.endsWith(".vain-addon") || (windows && root.startsWith("\\\\")) ||
+      components.some(part => sensitivePathName.test(part) || part.toLowerCase() === ".vain" ||
+        (windows && unsafeWindowsComponent(part)))) {
+    return invalid("Select a local .vain-addon archive outside sensitive paths.");
+  }
+  if (await realpath(path) !== path || !(await lstat(path)).isFile()) {
+    return invalid("Select a regular .vain-addon file without symbolic links.");
+  }
+  return decodeArchive(await boundedFile(path, archiveLimit));
 }
 
 export function decodeArchive(rawArchive: string, pin?: string): Package {

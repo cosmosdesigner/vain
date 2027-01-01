@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createCodingApplication } from "../build/host/coding-application.js";
+import { restrictedCandidate } from "../build/host/native-platform.js";
 import { InMemorySessionStore } from "../build/host/composition.js";
 import { ScriptedProvider } from "../build/providers/scripted-provider.js";
 import { OllamaProvider } from "../build/providers/ollama-provider.js";
@@ -239,7 +240,7 @@ test("mixed rounds with repeated inspections receive guidance before the tool bu
     final,
   ]);
   assert.equal(outcome.status, "completed");
-  assert.match(provider.requests.at(-1).messages[0].content, /2; 27 tool calls left/);
+  assert.match(provider.requests.at(-1).messages[0].content, /2; 123 tool calls left/);
   assert.ok(provider.requests.at(-1).tools.length > 0);
 });
 
@@ -659,7 +660,7 @@ test("work commands actually run on macOS, with external reads, workspace writes
 });
 
 test("restricted execution has no fallback on an unsupported platform", {
-  skip: process.platform === "darwin" || process.platform === "win32",
+  skip: process.platform === "darwin" || restrictedCandidate(),
 }, async (t) => {
   const directory = await fixture(t);
   const { outcome, results } = await turn(directory, [batch(run("node", ["--version"])), final],

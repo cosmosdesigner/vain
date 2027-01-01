@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Guia de estudo do Vain, o agente de programação local-first para o terminal.">
+  <title>Vain — Guia de estudo</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="content.js"></script>
+  <script defer src="project-history.js"></script>
+  <script defer src="study-core.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Saltar para o conteúdo</a>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#inicio">
+        <img src="mark.svg" width="38" height="38" alt="">
+        <span><strong>VAIN<span class="brand-cursor">_</span></strong><small>Guia de estudo</small></span>
+      </a>
+      <nav class="navigation" aria-label="Navegação principal">
+        <p class="nav-label">ESPAÇO DE ESTUDO</p>
+        <a href="#inicio" data-nav="inicio"><span data-icon="grid"></span> Visão geral</a>
+        <a href="#licoes" data-nav="licoes"><span data-icon="book"></span> Lições</a>
+        <a href="#fluxo" data-nav="fluxo"><span data-icon="branch"></span> Fluxo do Vain</a>
+        <a href="#pratica" data-nav="pratica"><span data-icon="cards"></span> Prática de entrevista</a>
+      </nav>
+      <div class="sidebar-progress">
+        <p class="nav-label">O TEU PROGRESSO</p>
+        <p class="sidebar-count" id="sidebar-count">—</p>
+        <progress id="sidebar-progress" value="0" max="1" aria-label="Lições concluídas"></progress>
+        <p class="sidebar-note" id="storage-note">Guardado neste navegador, quando disponível.</p>
+      </div>
+      <div class="sidebar-footer"><span class="status-dot"></span> DISPONÍVEL OFFLINE</div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="page-location">
+            <button type="button" class="menu-button" id="menu-button" aria-expanded="false" aria-controls="sidebar">
+              <span data-icon="menu"></span><span class="visually-hidden">Menu</span>
+            </button>
+            <a class="top-brand" href="#inicio">VAIN<span class="brand-cursor">_</span></a>
+            <span class="breadcrumb"><span>Estudo</span><span aria-hidden="true">/</span><strong id="breadcrumb">Visão geral</strong></span>
+          </div>
+          <form class="search-form" role="search" id="search-form">
+            <label for="search" class="visually-hidden">Pesquisar lições</label>
+            <span data-icon="search"></span>
+            <input id="search" name="q" type="search" placeholder="Pesquisar lições…" autocomplete="off">
+            <button class="search-submit" type="submit"><span data-icon="arrow"></span><span class="visually-hidden">Pesquisar</span></button>
+            <kbd aria-hidden="true">/</kbd>
+          </form>
+        </div>
+      </header>
+      <main id="main" tabindex="-1">
+        <noscript><p class="empty">Ativa o JavaScript para explorar as lições e guardar o progresso.</p></noscript>
+        <div id="view"></div>
+      </main>
+      <footer class="footer"><span>VAIN<span class="brand-cursor">_</span> / GUIA DE ESTUDO</span><a href="index.html">Voltar ao caso de engenharia <span aria-hidden="true">↗</span></a></footer>
+    </div>
+  </div>
+  <div id="announcement" class="visually-hidden" role="status"></div>
+</body>
+</html>

@@ -1,0 +1,233 @@
+name: Native platform quality
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      npm_config_manage_package_manager_versions: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Provision locked build dependencies
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund pnpm@10.11.0
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Provision system Bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap util-linux
+          /usr/bin/bwrap --version
+          bwrap_help="$(/usr/bin/bwrap --help)"
+          grep -F -- --disable-userns <<< "$bwrap_help"
+          # Use Ubuntu's scoped profile for namespace and loopback setup. Do not
+          # compete with another attachment for /usr/bin/bwrap or change the sysctl.
+          userns_policy=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -r "$userns_policy" ] && [ "$(cat "$userns_policy")" = 1 ]; then
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+            if [ ! -f "$profile" ]; then
+              sudo apt-get install -y apparmor-profiles
+            fi
+            # Ubuntu 24.04 ships this as an extra profile; newer images may include it in /etc.
+            if [ ! -f "$profile" ]; then
+              profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            fi
+            test -r "$profile"
+            sudo apparmor_parser -r "$profile"
+            test "$(cat "$userns_policy")" = 1
+          fi
+      - name: Compile the Windows SDK helper and ConPTY fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          & ./scripts/build-windows-helper.ps1 -WithTests
+      - name: Build, typecheck and pack real artifacts
+        shell: pwsh
+        run: |
+          pnpm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run pack:release (Join-Path $env:RUNNER_TEMP 'vain release')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: POSIX clean install and CLI lifecycle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          release="$RUNNER_TEMP/vain release"
+          prefix="$RUNNER_TEMP/vain prefix"
+          project="$RUNNER_TEMP/vain workspace"
+          state="$RUNNER_TEMP/vain state"
+          mkdir -m 700 "$project" "$state"
+          sh "$release/install.sh" --sdk --prefix "$prefix"
+          bin="$prefix/node_modules/.bin/vain"
+          (cd "$project"; "$bin" --version; "$bin" doctor --profile work --state-dir "$state")
+          VAIN_TEST_BUILD="$prefix/node_modules/vain/build" node --test tests/native-platform.mjs tests/doctor-platform.test.mjs
+          python3 tests/knowledge-pty.py "$bin" "$project" "$RUNNER_TEMP"
+          node tests/fixtures/installed-session.mjs "$prefix/node_modules/vain/build" "$project" "$state" write
+          sh "$release/install.sh" --prefix "$prefix"
+          node tests/fixtures/installed-session.mjs "$prefix/node_modules/vain/build" "$project" "$state" read
+          before="$(git hash-object "$state/sessions.sqlite")"
+          sh "$release/install.sh" --uninstall --prefix "$prefix"
+          test ! -x "$bin"
+          test "$(git hash-object "$state/sessions.sqlite")" = "$before"
+      - name: Windows clean install, ConPTY and native security (opt-in)
+        if: runner.os == 'Windows' && vars.ENABLE_WINDOWS_NATIVE_SMOKE == 'true'
+        shell: pwsh
+        run: |
+          $root = $env:RUNNER_TEMP
+          $installer = Join-Path $root 'vain release\install.ps1'
+          $prefix = Join-Path $root 'vain prefix'
+          $repo = Join-Path $root 'vain workspace'
+          $state = Join-Path $root 'vain state'
+          # Exercise duplicate Application matches without introducing another executable.
+          $firstNode = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $nodeAlias = Join-Path $root 'vain node alias'
+          New-Item -ItemType Junction -Path $nodeAlias -Target (Split-Path -LiteralPath $firstNode) | Out-Null
+          $env:PATH += ";$nodeAlias"
+          if (@(Get-Command node.exe -CommandType Application -All -ErrorAction Stop).Count -lt 2) {
+            throw 'The Windows install smoke requires two Node Application matches'
+          }
+          New-Item -ItemType Directory -Path $repo | Out-Null
+          & $installer -Prefix $prefix -Sdk
+          $bin = Join-Path $prefix 'node_modules\.bin\vain.cmd'
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VAIN_TEST_BUILD = Join-Path $prefix 'node_modules\vain\build'
+          node --test tests/native-platform.mjs tests/doctor-platform.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          if ($node -ne $firstNode) { throw 'Node Application resolution did not preserve PATH precedence' }
+          $cli = Join-Path $env:VAIN_TEST_BUILD 'terminal\cli.js'
+          & .\build\native\windows\conpty-smoke.exe $node $cli $repo $state
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/fixtures/installed-session.mjs $env:VAIN_TEST_BUILD $repo $state write
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $installer -Prefix $prefix
+          node tests/fixtures/installed-session.mjs $env:VAIN_TEST_BUILD $repo $state read
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $database = Join-Path $state 'sessions.sqlite'
+          $before = (Get-FileHash -LiteralPath $database).Hash
+          & $installer -Prefix $prefix -Uninstall
+          if ((Test-Path -LiteralPath $bin) -or (Get-FileHash -LiteralPath $database).Hash -ne $before) {
+            throw 'Uninstall did not remove the bin or preserve state'
+          }
+      - name: Installed SDK, headless Runtime and SQLite crash recovery
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP 'vain release'
+          $prefix = Join-Path $env:RUNNER_TEMP 'vain consumer'
+          if ($env:RUNNER_OS -eq 'Windows') {
+            & (Join-Path $release 'install.ps1') -Prefix $prefix -Sdk
+          } else {
+            & sh (Join-Path $release 'install.sh') --prefix $prefix --sdk
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:VAIN_TEST_BUILD = Join-Path $prefix 'node_modules/vain/build'
+          Push-Location $prefix
+          try {
+          @'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { pathToFileURL } from "node:url";
+          import { bundle } from "@vain/sdk/bundle";
+          import { createEngine } from "vain/runtime/v1";
+          assert.equal(typeof bundle, "function");
+          assert.ok(!process.stdin.isTTY);
+          const engine = createEngine({
+            model: ({ resources }) => ({ text: resources.memo }),
+            verify: ({ answer }) => ({ ok: answer === "installed runtime sentinel" }),
+          });
+          const result = await engine.run({ objective: "Read the supplied memo",
+            resources: { memo: "installed runtime sentinel" } }).result;
+          assert.equal(result.status, "completed");
+          assert.equal(result.answer, "installed runtime sentinel");
+          assert.equal(result.verification.ok, true);
+
+          const build = pathToFileURL(`${process.env.VAIN_TEST_BUILD}/`);
+          const appModule = new URL("host/coding-application.js", build).href;
+          const providerModule = new URL("providers/scripted-provider.js", build).href;
+          const { openDailyConfig } = await import(new URL("host/daily-config.js", build));
+          const { createCodingApplication } = await import(appModule);
+          const { ScriptedProvider } = await import(providerModule);
+          const root = await realpath(await mkdtemp(join(tmpdir(), "vain-native-crash-")));
+          try {
+            const workspace = join(root, "workspace");
+            await mkdir(workspace);
+            const { database } = await openDailyConfig(join(root, "state"), workspace);
+            const model = "fixture";
+            const options = { workspace, database, profile: { kind: "personal", commands: "disabled", approveWrites: true },
+              modelBudgets: { [model]: { contextTokens: 16000, reserveTokens: 1000 } } };
+            const sessionId = "installed-crash";
+            // Exit abruptly at the persisted approval boundary, without closing the application.
+            const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+              import { createCodingApplication } from ${JSON.stringify(appModule)};
+              import { ScriptedProvider } from ${JSON.stringify(providerModule)};
+              const provider = new ScriptedProvider([[{ type: "tool-call", name: "write", callId: "create-once",
+                argumentsRaw: JSON.stringify({ path: "note.txt", content: "recovered once" }) }, { type: "complete" }]]);
+              const app = await createCodingApplication({ ...${JSON.stringify(options)}, provider });
+              await app.runTurn({ sessionId: ${JSON.stringify(sessionId)}, model: ${JSON.stringify(model)},
+                instruction: "Create note.txt with the supplied text.", approve: () => process.exit(73) });
+            `], { encoding: "utf8", timeout: 15_000 });
+            assert.ifError(child.error);
+            assert.equal(child.status, 73, child.stderr);
+            const note = join(workspace, "note.txt");
+            await assert.rejects(() => stat(note), { code: "ENOENT" });
+            const app = await createCodingApplication({ ...options, provider: new ScriptedProvider([[
+              { type: "delta", content: "The file was written." }, { type: "complete" },
+            ]]) });
+            try {
+              const [pending] = await app.listResumable();
+              assert.equal(pending.sessionId, sessionId);
+              assert.equal((await app.resumeTurn({ sessionId })).reason, "approval_required");
+              const resumed = await app.resumeTurn({ sessionId, approve: () => "allow" });
+              assert.equal(resumed.status, "completed");
+              assert.equal(resumed.turnId, pending.turnId);
+              assert.equal(await readFile(note, "utf8"), "recovered once");
+              assert.equal((await app.readHistory(sessionId)).filter(({ type }) => type === "tool-intent").length, 1);
+              assert.deepEqual(await app.listResumable(), []);
+            } finally { app.close(); }
+          } finally { await rm(root, { force: true, recursive: true }); }
+          '@ | node --input-type=module
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Portable scripted engine, recovery and work verification
+        shell: pwsh
+        run: |
+          # The eval harness tolerates missing command backends outside CI. This gate does not.
+          @'
+          import { commandPlatform, restrictedCandidate } from "./build/host/native-platform.js";
+          if (!commandPlatform().personal || !restrictedCandidate()) throw new Error("Required command backend is unavailable");
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-reporter=tap tests/runtime-engine.test.mjs tests/tool-recovery.test.mjs tests/work-verification.test.mjs tests/evals.test.mjs | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($report -notcontains '# skipped 0' -or $report -notcontains '# todo 0') {
+            throw 'The portable test gate requires zero skipped or TODO tests'
+          }
+      - name: macOS Seatbelt security, process lifecycle and stricter add-ons
+        if: runner.os == 'macOS'
+        run: node --test tests/coding-loop.test.mjs tests/addon-services.test.mjs

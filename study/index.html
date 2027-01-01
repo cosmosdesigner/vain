@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Vain engineering case study: a local-first AI coding agent for the terminal, with explicit permissions and verifiable execution.">
+  <title>Vain — Engineering case study</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="showcase.css">
+  <script defer src="showcase.js"></script>
+</head>
+<body id="top">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="masthead wrap">
+    <a class="wordmark" href="#top" aria-label="Vain — home"><img src="mark.svg" alt="" width="32" height="32"> VAIN<span>_</span></a>
+    <nav aria-label="Primary navigation">
+      <a class="nav-feature" href="#sdk">SDK architecture</a>
+      <a href="#demo">Demo</a>
+      <a href="#product">Product</a>
+      <a href="#results">Results</a>
+    </nav>
+  </header>
+
+  <main id="content" tabindex="-1">
+    <section class="hero wrap" aria-labelledby="title">
+      <div>
+        <p class="eyebrow"><span class="signal" aria-hidden="true"></span> Engineering case study</p>
+        <h1 id="title">The model proposes.<br><em>Vain enforces<br class="hero-break"> the boundary.</em></h1>
+        <p class="lead">A local-first AI coding agent for the terminal. It works within your existing project, requests approval for sensitive operations, and records an auditable trace of what happened.</p>
+        <a class="cta" href="#sdk">Explore the SDK <span aria-hidden="true">↓</span></a>
+      </div>
+      <figure class="turn-map">
+        <svg viewBox="0 0 480 366" role="img" aria-labelledby="map-title map-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="map-title">The path of a turn in Vain</title>
+          <desc id="map-desc">The request goes to an eligible model, with local preference. A proposed tool passes through the host. An approval decision allows execution; a denial prevents the action. Execution returns evidence to the journal.</desc>
+          <defs>
+            <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#262b23"/></pattern>
+            <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto" viewBox="0 0 7 6"><path d="m0 0 7 3-7 3z" fill="#c6ff00"/></marker>
+            <marker id="arrow-stop" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto" viewBox="0 0 7 6"><path d="m0 0 7 3-7 3z" fill="#ffb28e"/></marker>
+          </defs>
+          <rect width="480" height="366" fill="url(#grid)"/>
+          <g fill="none" stroke="#c6ff00" stroke-width="2" marker-end="url(#arrow)">
+            <path d="M163 61H275"/>
+            <path d="M352 88v27q0 17-17 17H104q-28 0-28 26v14"/>
+            <path d="M181 201h94"/>
+            <path d="M352 228v62"/>
+          </g>
+          <path d="M112 228v39q0 22 22 22h48" fill="none" stroke="#ffb28e" stroke-width="2" stroke-dasharray="4 5" marker-end="url(#arrow-stop)"/>
+          <g fill="#131610" stroke="#697451">
+            <rect x="28" y="34" width="135" height="54" rx="5"/>
+            <rect x="282" y="34" width="170" height="54" rx="5"/>
+            <rect x="28" y="176" width="153" height="52" rx="5" stroke="#c6ff00"/>
+            <rect x="282" y="176" width="170" height="52" rx="5"/>
+            <rect x="282" y="296" width="170" height="46" rx="5"/>
+          </g>
+          <circle cx="328" cy="132" r="4" fill="#c6ff00"/>
+          <g fill="#eef1e8" font-size="16" font-weight="700">
+            <text x="46" y="66">&gt; Request</text>
+            <text x="300" y="66">Eligible model</text>
+            <text x="46" y="207">Host policy</text>
+            <text x="300" y="207">Tool</text>
+            <text x="300" y="325">SQLite journal</text>
+          </g>
+          <g class="map-label" fill="#c6ff00" font-size="13">
+            <text x="186" y="51">routing</text>
+            <text x="161" y="121">proposes action</text>
+            <text x="197" y="192">authorizes</text>
+            <text x="364" y="267">outcome</text>
+          </g>
+          <text class="map-label" x="28" y="316" fill="#ffb28e" font-size="13">denied / no execution</text>
+        </svg>
+        <figcaption><span>FIG. 01</span> Turn with a tool call</figcaption>
+      </figure>
+    </section>
+
+    <div class="thesis">
+      <div class="wrap thesis-inner">
+        <p class="eyebrow">The design</p>
+        <p>The model proposes tools. The host applies workspace policy. The journal records decisions and outcomes.</p>
+      </div>
+    </div>
+
+    <section class="section sdk-section" id="sdk" aria-labelledby="sdk-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow"><span>01</span> / SDK architecture</p>
+          <h2 id="sdk-title">From manifest to outcome.</h2>
+          <p>The <code>@vain/sdk</code> defines the authoring contracts. The host installs and authorizes. The worker executes each call in a fresh QuickJS environment. Start at the C4 context and zoom in to code.</p>
+        </header>
+
+        <section class="c4" id="sdk-map" aria-labelledby="c4-title">
+          <h3 id="c4-title">C4 architecture</h3>
+          <p class="c4-help" id="c4-help">Select with the keyboard arrows or by touch. If the diagram does not fit, scroll horizontally or focus it and use the arrow keys.</p>
+          <ul class="c4-key" role="list" aria-label="Legend">
+            <li><span class="key-owned"></span> Vain / internal element</li>
+            <li><span class="key-external"></span> Person / external system</li>
+            <li><span class="key-boundary"></span> Boundary</li>
+            <li><span class="key-edge" aria-hidden="true">→</span> Directed relation</li>
+          </ul>
+          <fieldset class="c4-select" aria-describedby="c4-help">
+            <legend>Detail level</legend>
+            <input id="level-c1" type="radio" name="c4-level" aria-controls="c4-c1" checked>
+            <label for="level-c1">C1 · Context</label>
+            <input id="level-c2" type="radio" name="c4-level" aria-controls="c4-c2">
+            <label for="level-c2">C2 · Containers</label>
+            <input id="level-c3" type="radio" name="c4-level" aria-controls="c4-c3">
+            <label for="level-c3">C3 · Components</label>
+            <input id="level-c4" type="radio" name="c4-level" aria-controls="c4-c4">
+            <label for="level-c4">C4 · Code</label>
+
+            <figure class="c4-panel" id="c4-c1">
+              <figcaption id="caption-c1"><strong>C1 / System context</strong> People who use or extend Vain, and the inference systems it communicates with.</figcaption>
+              <div class="c4-canvas" tabindex="0" role="region" aria-labelledby="caption-c1">
+                <svg viewBox="0 0 920 374" role="img" aria-labelledby="title-c1 desc-c1">
+                  <title id="title-c1">C1: Vain context</title>
+                  <desc id="desc-c1">The operator uses the terminal. The author provides a local package to Vain. Vain sends requests to a local engine via loopback HTTP or, if policy allows, to a remote service via HTTPS.</desc>
+                  <defs><marker id="arrow-c1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z"/></marker></defs>
+                  <g class="c4-edges" marker-end="url(#arrow-c1)"><path d="M198 100H216V154H337"/><path d="M198 276H216V218H337"/><path d="M583 154H699V100H722"/><path d="M583 218H699V276H722"/></g>
+                  <g class="c4-nodes">
+                    <rect class="external" x="22" y="46" width="176" height="108" rx="8"/><text x="36" y="70" class="c4-tag">PERSON</text><text x="36" y="99" class="c4-name">Operator</text><text x="36" y="126">Works in the terminal</text>
+                    <rect class="external" x="22" y="222" width="176" height="108" rx="8"/><text x="36" y="246" class="c4-tag">PERSON</text><text x="36" y="275" class="c4-name">Add-on author</text><text x="36" y="302">Uses @vain/sdk</text>
+                    <rect x="337" y="122" width="246" height="128" rx="8"/><text x="355" y="149" class="c4-tag">SYSTEM IN FOCUS</text><text x="355" y="182" class="c4-name">Vain</text><text x="355" y="209">Local-first coding agent</text><text x="355" y="230">with policy and session journal</text>
+                    <rect class="external" x="722" y="46" width="176" height="108" rx="8"/><text x="736" y="70" class="c4-tag">EXTERNAL SYSTEM</text><text x="736" y="99" class="c4-name">Local inference</text><text x="736" y="126">Ollama / llama-server</text>
+                    <rect class="external" x="722" y="222" width="176" height="108" rx="8"/><text x="736" y="246" class="c4-tag">EXTERNAL SYSTEM</text><text x="736" y="275" class="c4-name">Remote inference</text><text x="736" y="302">OpenAI / OpenRouter</text>
+                  </g>
+                  <g class="c4-edge-label"><text x="226" y="142">asks / decides</text><text x="226" y="208">provides package</text><text x="594" y="142">HTTP loopback</text><text x="594" y="208">optional HTTPS</text></g>
+                </svg>
+              </div>
+            </figure>
+
+            <figure class="c4-panel" id="c4-c2">
+              <figcaption id="caption-c2"><strong>C2 / Vain containers</strong> Executable processes and storage on an add-on's path. The QuickJS guest lives inside the child process and is not an independent container.</figcaption>
+              <div class="c4-canvas" tabindex="0" role="region" aria-labelledby="caption-c2">
+                <svg viewBox="0 0 920 460" role="img" aria-labelledby="title-c2 desc-c2">
+                  <title id="title-c2">C2: Vain processes and stores</title>
+                  <desc id="desc-c2">The CLI's Node process, terminal and host read and write the SQLite journal, the profile's SQLite lock and the workspace's local files. It is also a client of the C1 inference systems. It launches the Node worker and exchanges JSON over pipes. The QuickJS guest lives inside the worker. The host can launch a pinned executable in a macOS sandbox.</desc>
+                  <defs><marker id="arrow-c2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z"/></marker></defs>
+                  <rect class="c4-boundary" x="16" y="18" width="888" height="424" rx="12"/><text x="32" y="45" class="c4-tag">VAIN BOUNDARY</text>
+                  <g class="c4-edges" marker-end="url(#arrow-c2)"><path d="M390 166V222H144V277"/><path d="M459 166V277"/><path d="M562 166V203H777V277"/><path d="M286 147H26V393H206"/><path d="M506 166V253H607V367"/></g>
+                  <g class="c4-nodes">
+                    <rect x="286" y="60" width="348" height="106" rx="8"/><text x="304" y="84" class="c4-tag">NODE.JS PROCESS</text><text x="304" y="113" class="c4-name">CLI / terminal / host</text><text x="304" y="141">Turn, policy and inference request (C1)</text>
+                    <rect x="36" y="277" width="216" height="83" rx="8"/><text x="50" y="302" class="c4-tag">SQLITE STORE</text><text x="50" y="328" class="c4-name">Session journal</text><text x="50" y="348">Events and resume</text>
+                    <rect x="354" y="277" width="211" height="83" rx="8"/><text x="368" y="302" class="c4-tag">SQLITE STORE</text><text x="368" y="328" class="c4-name">Per-profile lock</text><text x="368" y="348">Packages, grants and storage</text>
+                    <rect x="656" y="277" width="232" height="142" rx="8"/><text x="670" y="302" class="c4-tag">NODE.JS CHILD PROCESS</text><text x="670" y="329" class="c4-name">Add-on worker</text>
+                    <rect class="c4-nested" x="670" y="346" width="204" height="58" rx="6"/><text x="680" y="369" class="c4-tag">INSIDE THE PROCESS</text><text x="680" y="389">Guest QuickJS / WASM</text>
+                    <rect x="206" y="367" width="250" height="52" rx="8"/><text x="220" y="388" class="c4-tag">OPTIONAL PROCESS</text><text x="220" y="408">Pinned executable in macOS sandbox</text>
+                    <rect x="473" y="367" width="166" height="52" rx="8"/><text x="487" y="388" class="c4-tag">LOCAL FILES</text><text x="487" y="408" class="c4-name">Workspace</text>
+                  </g>
+                  <g class="c4-edge-label"><text x="155" y="247">records / reads</text><text x="392" y="248">writes / reads</text><text x="644" y="191">launches; JSON over pipes ↔</text><text x="48" y="135">launches with permission</text><text x="614" y="276">accesses</text></g>
+                </svg>
+              </div>
+            </figure>
+
+            <figure class="c4-panel" id="c4-c3">
+              <figcaption id="caption-c3"><strong>C3 / Add-on host components</strong> Extension of the CLI process. Adapters, manager, runner and services live in the same Node process.</figcaption>
+              <div class="c4-canvas" tabindex="0" role="region" aria-labelledby="caption-c3">
+                <svg viewBox="0 0 920 455" role="img" aria-labelledby="title-c3 desc-c3">
+                  <title id="title-c3">C3: components that integrate add-ons into the host</title>
+                  <desc id="desc-c3">Terminal and coding application query the Addons manager. Addons verifies packages with addon-package, consults and persists revisions with AddonLock, applies policies with the workspace and launches the worker with runAddon. The runner delivers worker requests to the Addons broker and returns the result.</desc>
+                  <defs><marker id="arrow-c3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z"/></marker></defs>
+                  <rect class="c4-boundary" x="16" y="16" width="888" height="312" rx="12"/><text x="32" y="42" class="c4-tag">CLI / HOST PROCESS · TYPESCRIPT ON NODE.JS BUILD</text>
+                  <g class="c4-edges" marker-end="url(#arrow-c3)"><path d="M221 177H359"/><path d="M568 149H617V92H712"/><path d="M568 177H712"/><path d="M568 207H617V264H712"/><path d="M400 227V259"/><path d="M527 259V227"/><path d="M463 312V368"/></g>
+                  <g class="c4-nodes">
+                    <rect x="32" y="130" width="189" height="94" rx="8"/><text x="46" y="155" class="c4-tag">ADAPTERS</text><text x="46" y="182" class="c4-name">Terminal / coding</text><text x="46" y="205">Commands and tools</text>
+                    <rect x="359" y="126" width="209" height="101" rx="8"/><text x="373" y="151" class="c4-tag">MANAGEMENT AND BROKER</text><text x="373" y="178" class="c4-name">Addons</text><text x="373" y="203">Lifecycle, permissions and invocation</text>
+                    <rect x="712" y="58" width="176" height="68" rx="8"/><text x="726" y="84" class="c4-name">addon-package</text><text x="726" y="108">Ajv / content digest</text>
+                    <rect x="712" y="144" width="176" height="68" rx="8"/><text x="726" y="170" class="c4-name">AddonLock</text><text x="726" y="194">SQLite per profile</text>
+                    <rect x="712" y="230" width="176" height="68" rx="8"/><text x="726" y="256" class="c4-name">Workspace</text><text x="726" y="280">Local services and policy</text>
+                    <rect x="359" y="259" width="209" height="53" rx="7"/><text x="373" y="282" class="c4-name">runAddon</text><text x="373" y="301">Runner and protocol v1</text>
+                    <rect x="359" y="368" width="209" height="60" rx="7"/><text x="373" y="392" class="c4-tag">PROCESS OUTSIDE THE HOST</text><text x="373" y="414" class="c4-name">QuickJS worker</text>
+                  </g>
+                  <g class="c4-edge-label"><text x="231" y="165">reviews / invokes</text><text x="629" y="81">validates</text><text x="584" y="166">consults / writes</text><text x="652" y="253">mediates</text><text x="312" y="247">executes</text><text x="540" y="247">broker / output</text><text x="476" y="351">launches; JSON frames ↔</text></g>
+                </svg>
+              </div>
+            </figure>
+
+            <figure class="c4-panel" id="c4-c4">
+              <figcaption id="caption-c4"><strong>C4 / Portable boundary code</strong> TypeScript contracts, package validation and the guest entry point. Arrows indicate type extension, dependencies or real calls.</figcaption>
+              <div class="c4-canvas" tabindex="0" role="region" aria-labelledby="caption-c4">
+                <svg viewBox="0 0 920 521" role="img" aria-labelledby="title-c4 desc-c4">
+                  <title id="title-c4">C4: types and functions of the portable boundary</title>
+                  <desc id="desc-c4">PortableManifest extends ExtensionManifest, and bundle receives a PortableManifest without entrySha256. verifiedPackage validates the manifest with manifestOf and Ajv. Addons.invoke receives the installed package through AddonLock, which uses verifiedPackage, and calls runAddon. The runner sends invoke to the worker. The worker calls globalThis.vainAddon.invoke per the PortableAddon contract.</desc>
+                  <defs><marker id="arrow-c4" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z"/></marker></defs>
+                  <rect class="c4-boundary" x="16" y="15" width="888" height="126" rx="12"/><text x="32" y="36" class="c4-tag">SRC/SDK · PACKAGE CONTRACTS AND AUTHORING</text>
+                  <rect class="c4-boundary" x="16" y="156" width="888" height="199" rx="12"/><text x="32" y="181" class="c4-tag">SRC/HOST · VALIDATION AND EXECUTION</text>
+                  <rect class="c4-boundary" x="16" y="370" width="888" height="136" rx="12"/><text x="32" y="394" class="c4-tag">SRC/EXTENSION-RUNNER · BOOTSTRAP AND GUEST CONTRACT</text>
+                  <g class="c4-edges" marker-end="url(#arrow-c4)"><path d="M225 86H365"/><path d="M565 86H692"/><path d="M788 201V113"/><path d="M225 230H365"/><path d="M596 230H692"/><path d="M128 281V258"/><path d="M225 309H365"/><path d="M480 335V422"/><path d="M596 450H705"/></g>
+                  <g class="c4-nodes">
+                    <rect x="32" y="59" width="193" height="54" rx="7"/><text x="46" y="83" class="c4-name">bundle()</text><text x="46" y="103">Produces archive and digest</text>
+                    <rect x="365" y="59" width="200" height="54" rx="7"/><text x="378" y="83" class="c4-name">PortableManifest</text><text x="378" y="103">Entry and contributions</text>
+                    <rect x="692" y="59" width="196" height="54" rx="7"/><text x="705" y="83" class="c4-name">ExtensionManifest</text><text x="705" y="103">Identity and capabilities</text>
+                    <rect x="692" y="201" width="196" height="57" rx="7"/><text x="705" y="225" class="c4-name">manifestOf()</text><text x="705" y="247">validateManifest / Ajv</text>
+                    <rect x="365" y="201" width="231" height="57" rx="7"/><text x="378" y="225" class="c4-name">verifiedPackage()</text><text x="378" y="247">Validates manifest and integrity</text>
+                    <rect x="32" y="201" width="193" height="57" rx="7"/><text x="46" y="225" class="c4-name">AddonLock</text><text x="46" y="247">Reads the installed version</text>
+                    <rect x="32" y="281" width="193" height="54" rx="7"/><text x="46" y="304" class="c4-name">Addons.invoke()</text><text x="46" y="325">Validates arguments</text>
+                    <rect x="365" y="281" width="231" height="54" rx="7"/><text x="378" y="304" class="c4-name">runAddon()</text><text x="378" y="325">Receives broker callback</text>
+                    <rect x="365" y="422" width="231" height="57" rx="7"/><text x="378" y="447" class="c4-name">worker.ts → __vainInvoke</text><text x="378" y="468">Injects host and calls the script</text>
+                    <rect x="705" y="422" width="183" height="57" rx="7"/><text x="718" y="447" class="c4-name">PortableAddon</text><text x="718" y="468">invoke(name, input, host)</text>
+                  </g>
+                  <g class="c4-edge-label"><text x="239" y="76">receives type*</text><text x="600" y="76">extends</text><text x="802" y="148">validates base</text><text x="613" y="218">calls</text><text x="240" y="218">revalidates</text><text x="141" y="274">consults</text><text x="242" y="298">calls</text><text x="492" y="409">sends invoke</text><text x="609" y="439">calls invoke</text><text x="32" y="493">* No entrySha256; bundle() computes it.</text></g>
+                </svg>
+              </div>
+            </figure>
+          </fieldset>
+        </section>
+
+        <figure class="sdk-map" id="sdk-flow">
+          <figcaption><span>FIG. 02</span> Navigable flow of a portable add-on <small>Authoring → installation → invocation → return · select a stage to see the details</small></figcaption>
+          <ol class="sdk-flow" role="list">
+            <li class="sdk-zone zone-author">
+              <p class="zone-label">A / Authoring · Node.js</p>
+              <ol role="list">
+                <li><a href="#sdk-api"><span>01</span><strong>Public SDK</strong><small>Types, schemas and <code>bundle()</code></small></a></li>
+              </ol>
+            </li>
+            <li class="sdk-zone zone-host">
+              <p class="zone-label">B / Host · authority</p>
+              <ol start="2" role="list">
+                <li><a href="#sdk-package"><span>02</span><strong>Validate package</strong><small>Manifest, entry and digest</small></a></li>
+                <li><a href="#sdk-lifecycle"><span>03</span><strong>Review and install</strong><small>Permissions and revision in SQLite</small></a></li>
+                <li><a href="#sdk-invocation"><span>04</span><strong>Prepare invocation</strong><small>Model tool or command</small></a></li>
+              </ol>
+            </li>
+            <li class="sdk-zone zone-worker">
+              <p class="zone-label">C / Worker · child process</p>
+              <ol start="5" role="list">
+                <li><a href="#sdk-worker"><span>05</span><strong>Execute in QuickJS</strong><small><code>vainAddon.invoke()</code></small></a></li>
+              </ol>
+            </li>
+          </ol>
+          <div class="sdk-return">
+            <a href="#sdk-broker"><small>C ↔ B · during the invocation</small><strong>Host broker</strong><span>Request and JSON response over pipes</span></a>
+            <a href="#sdk-return"><small>C → B · at the end of the invocation</small><strong>Result → consumer</strong><span>Turn event and context, or command output</span></a>
+          </div>
+        </figure>
+
+        <nav class="sdk-jumps" aria-label="Other SDK details">
+          <a href="#sdk-boundaries">SDK vs. runtime</a>
+          <a href="#sdk-consumers">Consumers and tests</a>
+        </nav>
+
+        <ol class="sdk-detail" role="list">
+          <li id="sdk-api" tabindex="-1">
+            <p class="eyebrow"><span>01</span> / Authoring</p>
+            <h3>Public API and distribution</h3>
+            <p><code>@vain/sdk</code> 1.1.0 is an ESM package for Node.js ≥24. The build compiles <code>src/sdk</code> into <code>packages/sdk/dist</code>; the package ships JavaScript and TypeScript declarations, without maps. Ajv is the validators' dependency. The release produces two tarballs: CLI and SDK.</p>
+            <dl class="sdk-ports">
+              <div><dt><code>@vain/sdk</code></dt><dd><code>PortableAddon</code>, <code>PortableManifest</code>, contribution and service types; <code>Message</code>, <code>ToolDefinition</code>, <code>RunEvent</code> contracts and host interfaces. It exports <code>validateManifest</code>, <code>validateTool</code>, <code>validateMessage</code>, <code>validateRunEvent</code>, <code>validatePolicyDecisionRequest</code>, <code>assertValid</code>, <code>inspectionScopes</code> and <code>vain_inspect</code>. The last one receives an <code>Inspector</code> from an authorized client.</dd></div>
+              <div><dt><code>@vain/sdk/schemas</code></dt><dd>Five draft-07 JSON Schemas and their types: manifest, tool, message, event and policy decision request.</dd></div>
+              <div><dt><code>@vain/sdk/bundle</code></dt><dd><code>bundle(manifest, source)</code> computes <code>entrySha256</code> and returns <code>{ sha256, archive }</code>. It is an authoring function in Node, not a guest execution API.</dd></div>
+            </dl>
+            <p class="sdk-sources"><a href="../packages/sdk/package.json">Exports and metadata</a><a href="../packages/sdk/tsconfig.json">Build</a><a href="../release.md">Release packaging</a><a href="../src/sdk/index.ts">API</a><a href="../src/sdk/schemas.ts">Schemas</a><a href="../src/sdk/bundle.ts">Bundle</a></p>
+          </li>
+          <li id="sdk-package" tabindex="-1">
+            <p class="eyebrow"><span>02</span> / Entry into the host</p>
+            <h3>Portable package and contracts</h3>
+            <p>The host accepts a local folder or a <code>.vain-addon</code> (JSON envelope <code>format: 1</code> with <code>sha256</code> and <code>files</code>). It reads <code>manifest.json</code> and a UTF-8 JavaScript entry; the archive is validated in memory. Limits: 24 KiB manifest, 256 KiB code and 384 KiB archive.</p>
+            <p>The manifest requires <code>id</code>, <code>name</code>, a SemVer version, <code>sdkVersion: 1</code>, <code>entry</code>, <code>entrySha256</code>, read <code>capabilities</code> and tool/command <code>contributions</code>. It can declare search, storage and processes. Each contribution has a name, a description and a flat schema: up to 16 <code>string</code>, <code>integer</code> or <code>boolean</code> properties, with <code>additionalProperties: false</code>.</p>
+            <p>The host applies portable rules on top of the generic Ajv validators. It verifies the entry digest and computes the package digest over manifest, entry name and code. It compares them with the archive digest and the pin, when indicated. The digest identifies bytes; authorization is a separate decision.</p>
+            <p class="sdk-sources"><a href="../src/host/addon-package.ts">Validation and format</a><a href="../src/sdk/validation.ts">Ajv validators</a></p>
+          </li>
+          <li id="sdk-lifecycle" tabindex="-1">
+            <p class="eyebrow"><span>03</span> / Profile state</p>
+            <h3>Install, update and manage permissions</h3>
+            <p>The operator selects a local package or one from the embedded catalog. The host presents manifest, digest and new scopes for review before installing, updating or reverting. It can enable, disable, grant, revoke and remove; the host rejects collisions with active or reserved tool names.</p>
+            <p><code>addons-&lt;profile&gt;.lock.sqlite</code> stores the package, the previous version, the state, the permissions and the revision in one transaction. There are up to 16 add-ons per profile. A change invalidates the revision in use; process permissions are tied to the package digest. The <code>trusted</code> and <code>third-party</code> labels use the same runner and broker.</p>
+            <p class="sdk-sources"><a href="../src/host/addon-lock.ts">Lock and permissions</a><a href="../src/host/addons.ts">Lifecycle</a><a href="../src/terminal/addon-cli.ts">CLI commands</a></p>
+          </li>
+          <li id="sdk-invocation" tabindex="-1">
+            <p class="eyebrow"><span>04</span> / Entry into execution</p>
+            <h3>Tools and commands converge</h3>
+            <p>The coding application adds tools from active add-ons to the model catalog. The operator can also invoke a command contribution with <code>/addon</code> in the terminal or <code>vain addons invoke</code> in the CLI. In both cases, <code>Addons</code> verifies the state and the revision and validates the arguments against the contribution schema before starting the worker. Each <code>Addons</code> instance allows one active invocation.</p>
+            <p>A contribution with a process requires Code mode. The host prepares an absolute executable and literal arguments from the manifest; the model and the guest do not provide <code>argv</code>. The general case requires a profile and Personal command mode, the <code>addonExecutables</code> rule, a permission tied to the digest, an applicable policy and invocation approval. Catalog queries reviewed by digest have their own path, subject to configuration, policy and permissions.</p>
+            <p class="sdk-sources"><a href="../src/host/coding-application.ts">Turn integration</a><a href="../src/terminal/conversation.ts">Command and approval in the terminal</a><a href="../src/host/addons.ts">Preparation and invocation</a></p>
+          </li>
+          <li id="sdk-worker" tabindex="-1">
+            <p class="eyebrow"><span>05</span> / Execution boundary</p>
+            <h3>One child process per invocation</h3>
+            <p>The host launches a Node child with an empty environment and sends an <code>invoke</code> frame. The worker loads a global script in a fresh QuickJS/WASM and calls <code>globalThis.vainAddon.invoke(name, input, host)</code>. The script does not import the SDK and receives no Node, network, shell or database APIs. The injected interface is frozen and the broker is only active during the invocation.</p>
+            <p>The host limits the invocation to 1 800 ms; the runtime sets a 350 ms deadline from context preparation, 8 MiB of memory and a 256 KiB stack. Protocol v1 uses line-delimited JSON and a budget of 12 requests to the broker; arguments, requests, responses and results have 32 KiB limits.</p>
+            <p class="sdk-sources"><a href="../src/host/addon-runner.ts">Process and cancellation</a><a href="../src/extension-runner/worker.ts">QuickJS</a><a href="../src/extension-runner/protocol.ts">Protocol and limits</a></p>
+          </li>
+          <li id="sdk-broker" tabindex="-1">
+            <p class="eyebrow"><span>C ↔ B</span> / During the invocation</p>
+            <h3>Broker: the authority stays in the host</h3>
+            <p>The host validates each request, reconsults the active revision and applies the profile permissions. Outside Code, the broker allows inspection services, not storage writes or processes.</p>
+            <dl class="sdk-ports">
+              <div><dt><code>read(path)</code> / <code>search(path, query)</code></dt><dd>Distinct read and search scopes, paths relative to the workspace and host policy. Reading returns content, total lines and a truncation indicator; search returns entries and truncation.</dd></div>
+              <div><dt><code>storage.get(key)</code> / <code>storage.set(key, value)</code></dt><dd><code>storage:local</code> permission. Data separated by profile, add-on and workspace. Up to 128 keys per add-on, values up to 2 048 bytes.</dd></div>
+              <div><dt><code>process()</code></dt><dd>Returns the output of the pinned executable already run by the host, with exit code and truncation, without letting the guest launch another. The host runs it via <code>sandbox-exec</code> on macOS, without network, workspace writes or unrestricted fallback; 5 s timeout and an 8 KiB limit per channel. An unsuccessful process result is returned before opening the worker.</dd></div>
+            </dl>
+            <p class="sdk-sources"><a href="../src/host/addons.ts">Broker validation</a><a href="../src/host/workspace-path-policy.ts">Workspace boundary</a><a href="../src/host/workspace-command.ts">Process sandbox</a></p>
+          </li>
+          <li id="sdk-return" tabindex="-1">
+            <p class="eyebrow"><span>C → B</span> / Output</p>
+            <h3>Validate, return and shut down</h3>
+            <p>The output is a JSON object with <code>ok: boolean</code>, an optional <code>code</code> and data fields. Worker and host validate the result; timeout, cancellation and failures are handled in the host. The child is terminated after the invocation.</p>
+            <p>In the turn, the core records <code>tool-result</code> and uses the result in the model context. In a command, the result goes to the interface that invoked it. These are separate paths: the guest return contract is not a <code>RunEvent</code>.</p>
+            <p class="sdk-sources"><a href="../src/extension-runner/protocol.ts">Result contract</a><a href="../src/core/coding-turn.ts">Result in the turn</a><a href="../src/terminal/addon-cli.ts">Output in the CLI</a></p>
+          </li>
+        </ol>
+
+        <div class="sdk-context">
+          <section id="sdk-boundaries" tabindex="-1" aria-labelledby="sdk-boundaries-title">
+            <p class="eyebrow">Boundaries / three surfaces</p>
+            <h3 id="sdk-boundaries-title">Public SDK, internal contracts and runtime</h3>
+            <dl class="sdk-ports">
+              <div><dt><code>@vain/sdk</code></dt><dd>Package for authors. The portable contract is declarative and the guest receives only the broker.</dd></div>
+              <div><dt><code>src/sdk</code> / <code>vain/build/sdk</code></dt><dd>Vain also compiles the same source in its build and uses relative imports in the core, host, terminal and runtime. <code>SessionStore</code>, <code>ToolRegistry</code> and <code>ExtensionHost</code> are host-side interfaces; <code>HostComposition</code> implements those composition contracts with in-memory components, separately from the portable <code>Addons</code> → runner path.</dd></div>
+              <div><dt><code>vain/runtime/v1</code></dt><dd>Experimental, versioned headless API of the <code>vain</code> package, for host applications. It exposes <code>createEngine</code>, <code>createRegistry</code>, <code>selectAgentModel</code>, <code>createOrchestrator</code>, in-memory/file orchestration journal factories and <code>JournalConflictError</code>. It shares types like <code>RunEvent</code>; it integrates the consumer's models, tools and policy, without being the add-ons' QuickJS runtime.</dd></div>
+            </dl>
+            <p class="sdk-sources"><a href="../package.json">Vain exports</a><a href="../src/host/composition.ts">Host composition</a><a href="../src/runtime/v1.ts">Headless API</a></p>
+          </section>
+          <section id="sdk-consumers" tabindex="-1" aria-labelledby="sdk-consumers-title">
+            <p class="eyebrow">Consumers / integration evidence</p>
+            <h3 id="sdk-consumers-title">Who uses each boundary</h3>
+            <p><strong>Authors:</strong> <code>vain-git</code>, <code>vain-search</code>, <code>vain-test</code> and <code>vain-docs</code> build packages with <code>@vain/sdk/bundle</code>. The smoke test packages the SDK, builds the Git add-on in an external consumer and confirms the digest and five tools in the CLI.</p>
+            <p><strong>Host and terminal:</strong> add-on tests exercise installation, collisions, revision, isolation and definitions sent to the model; service tests exercise separate permissions, revocation and restricted execution.</p>
+            <p><strong>Headless applications:</strong> engine tests use in-memory documents and validate events; orchestration tests exercise dependencies between tasks, policy and final verification.</p>
+            <p class="sdk-sources"><a href="../tests/addon-sdk-smoke.mjs">Package smoke</a><a href="../tests/addons.test.mjs">Lifecycle and isolation</a><a href="../tests/addon-services.test.mjs">Services</a><a href="../tests/first-party-addons.test.mjs">Catalog add-ons</a><a href="../tests/runtime-engine.test.mjs">Engine</a><a href="../tests/runtime-orchestration.test.mjs">Orchestration</a></p>
+          </section>
+        </div>
+        <a class="sdk-back" href="#sdk-map">Back to the C4 <span aria-hidden="true">↑</span></a>
+      </div>
+    </section>
+
+    <section class="section wrap" id="demo" aria-labelledby="demo-title">
+      <header class="section-head">
+        <p class="eyebrow"><span>02</span> / Product in action</p>
+        <h2 id="demo-title">One command, three outcomes.</h2>
+        <p>After a synthetic change to <code>AccountDto</code>, the model proposes <code>npm test</code>. See how approval and the result change what Vain can claim.</p>
+      </header>
+      <div class="demo">
+        <div class="demo-copy">
+          <p class="demo-label"><span class="signal" aria-hidden="true"></span> Offline simulation</p>
+          <p>Synthetic scenario, without command execution, network or access to Vain's state.</p>
+          <fieldset id="demo-choices" hidden>
+            <legend>Choose an outcome</legend>
+            <label><input type="radio" name="outcome" value="approved" checked aria-controls="approved"> Approve and complete</label>
+            <label><input type="radio" name="outcome" value="denied" aria-controls="denied"> Deny</label>
+            <label><input type="radio" name="outcome" value="interrupted" aria-controls="interrupted"> Approve and interrupt</label>
+          </fieldset>
+          <p class="sr-only" id="demo-status" role="status"></p>
+          <a class="reference" href="../acceptance-matrix.md">Matrix and synthetic scenario <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="terminal">
+          <div class="terminal-bar"><span aria-hidden="true">● ● ●</span> VAIN / ILLUSTRATIVE TERMINAL</div>
+          <ol class="trace">
+            <li><span>request</span><div>Runs the tests for the change to <code>AccountDto</code>.</div></li>
+            <li><span>route</span><div>Local model eligible for <code>run</code> and for the context.</div></li>
+            <li><span>proposal</span><div><code>run · npm test</code> → The host asks for approval.</div></li>
+          </ol>
+          <article class="outcome" id="approved" data-outcome>
+            <h3>Test completed</h3>
+            <p class="event">Approved → intent recorded → exit code 0</p>
+            <p><strong>Evidence:</strong> verification links the check to the covered files and the versions the test observed.</p>
+            <a class="reference" href="../src/core/work-verification.ts">How verification is decided <span aria-hidden="true">↗</span></a>
+          </article>
+          <article class="outcome" id="denied" data-outcome>
+            <h3>Command not executed</h3>
+            <p class="event event-caution">Denied → no execution → no test result</p>
+            <p><strong>Evidence:</strong> the denial decision is recorded. The previous change remains.</p>
+            <a class="reference" href="../src/host/coding-application.ts">Policy and execution in the host <span aria-hidden="true">↗</span></a>
+          </article>
+          <article class="outcome" id="interrupted" data-outcome>
+            <h3>Result not confirmed</h3>
+            <p class="event event-caution">Approved → intent recorded → execution interrupted</p>
+            <p><strong>Evidence:</strong> on reopen, the journal distinguishes intent from result. A new run requires a new decision.</p>
+            <a class="reference" href="../durable-sessions.md">Recovery contract <span aria-hidden="true">↗</span></a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section architecture" id="product" aria-labelledby="architecture-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow"><span>03</span> / Product architecture</p>
+          <h2 id="architecture-title">Who proposes does not authorize.</h2>
+          <p>The terminal presents the conversation and the decisions. The core runs the turn, the host applies the policy and SQLite preserves the technical trail.</p>
+        </header>
+        <ol class="layers">
+          <li><span class="layer-id">01 / Interface</span><h3>Terminal</h3><p>Ask, Plan, Code and Review modes scope the request. The interface shows approvals, tools and changes without requiring a Git repository.</p><a class="reference" href="../daily-interface.md">Daily interface <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">02 / Core</span><h3>Routing and lifecycle</h3><p>Auto prefers an eligible local model. Registered capacity and context budget count; choosing a model explicitly does not bypass eligibility.</p><a class="reference" href="../src/core/routing.ts">Model selection <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">03 / Execution</span><h3>Host and policy</h3><p>The host decides what the workspace allows. Remote inference is optional and off by default; at the default level, each remote send asks for approval.</p><a class="reference" href="../src/host/coding-application.ts">Coding application <span aria-hidden="true">↗</span></a></li>
+          <li><span class="layer-id">04 / Persistence</span><h3>SQLite journal</h3><p>Events, intents and results make the session resumable. The record separates what was proposed from what was executed and verified.</p><a class="reference" href="../src/host/sqlite-session-store.ts">Session persistence <span aria-hidden="true">↗</span></a></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section results" id="results" aria-labelledby="results-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow"><span>04</span> / Cutover measurements</p>
+          <h2 id="results-title">The terminal, measured in PTY.</h2>
+          <p>CLI installed from the release package: Apple M5 Pro, 48 GiB, arm64, macOS 27.2.1, Node 24.22.1. Startup measured until the first character appears in the editable prompt. The metrics are from the candidate and the environment recorded in the report.</p>
+        </header>
+        <div class="result-grid">
+          <article><p class="result-label">First use · n=1</p><h3>154.62 ms</h3><p>First measured launch. The filesystem cache was kept.</p></article>
+          <article><p class="result-label">Warm launch · n=30</p><h3>182.40 ms <small>p95</small></h3><p>Range 174.00–184.13 ms. Target ≤300 ms; samples in Auto and with a pinned model.</p></article>
+          <article><p class="result-label">Key echo · n=33 characters</p><h3>20.92 ms <small>p95</small></h3><p>During output streaming. Max 20.95 ms; target &lt;50 ms; 0 lost characters.</p></article>
+        </div>
+        <p class="measurement-note"><strong>31 launches with an unavailable endpoint:</strong> 0 startup HTTP attempts detected. The replay made no inference calls for routing. <a class="reference" href="../tests/terminal-replay.py">PTY instrumentation <span aria-hidden="true">↗</span></a></p>
+        <div class="replay">
+          <h3>Five scenarios with controlled responses</h3>
+          <p>Replays of the installed CLI with a protocol fixture, not measurements of a real model. Times from submission: the first milestone is the visible lookup, the approval or the subprocess output.</p>
+          <table>
+            <caption>Times per scenario (ms)</caption>
+            <thead><tr><th scope="col">Scenario</th><th scope="col">First milestone</th><th scope="col">Verified completion</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Call sites lookup</th><td>66.28</td><td>134.23</td></tr>
+              <tr><th scope="row">DTO · Auto</th><td>81.35</td><td>223.47</td></tr>
+              <tr><th scope="row">DTO · pinned model</th><td>77.43</td><td>218.51</td></tr>
+              <tr><th scope="row">Test repair</th><td>67.06</td><td>359.59</td></tr>
+              <tr><th scope="row">Interrupt, reopen and rerun</th><td>230.43</td><td>5,200.88</td></tr>
+            </tbody>
+          </table>
+          <p>In the five scenarios, the report records 0 user corrections and 0 unintended paths. The DTO's independent checks ran after the timed interval. The work scenarios include an independent <code>npm test</code> in that interval; the planned rerun includes a 2 s fixture delay.</p>
+          <a class="reference" href="../cutover-report.md">Cutover report and full conditions <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap footer">
+    <span><strong>VAIN<span class="accent">_</span></strong> <span class="footer-caption">/ Engineering case study</span></span>
+    <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+  </footer>
+</body>
+</html>

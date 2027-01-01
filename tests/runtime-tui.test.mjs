@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { codingOrchestration } from "../build/host/coding-orchestration.js";
 import { Conversation } from "../build/terminal/conversation.js";
 import { createFileOrchestrationJournal } from "../build/runtime/orchestration-journal.js";
 
@@ -110,9 +111,51 @@ test("lazy orchestration leaves ordinary flow alone and displays real direct evi
   await choice(ui, /^Consumption$/);
   const consumption = ui.sheet.detail();
   assert.match(consumption, /Model operations: 3 \/ /);
+  assert.match(consumption, /^Reported model rounds \/ reservations: 2 \/ 3$/m);
   // Only the planning reply and the final task reply report tokens; the ordinary turn is a separate session.
   assert.match(consumption, /^Reported tokens in \(planning and tasks\): 14$/m);
   assert.match(consumption, /^Reported tokens out \(planning and tasks\): 6$/m);
+});
+
+test("coding host projects unique reported rounds and subtotals from current and legacy journals", async t => {
+  const state = await mkdtemp(join(tmpdir(), "vain-runtime-usage-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const workspace = join(state, "fixture-workspace");
+  const profile = "local";
+  const runId = "usage-fixture";
+  const consumerId = createHash("sha256").update(JSON.stringify([workspace, profile])).digest("hex");
+  const key = { consumerId, runId };
+  const journal = createFileOrchestrationJournal(join(state, "orchestration"));
+  const host = codingOrchestration(state, workspace, profile);
+  const attempt = (turnId, rounds, input, output) => ({
+    status: "completed", attempts: [{ turnId, result: { rounds, usage: { reportedRounds: 1, input, output } } }],
+  });
+  const retained = attempt("retained-turn", 2, 7, 3);
+  const planning = { turnId: "planning-turn", input: 13, output: 7 };
+  const legacy = {
+    version: 1, consumerId, runId, status: "completed", reason: "Synthetic checkpoint", objective: "Inspect usage",
+    used: { model: 5, tool: 0, verification: 2 }, limits: { model: 10, tool: 0, verification: 4, maxAgents: 4 },
+    allocatedAgents: 0, tasks: { retained },
+  };
+  const entry = await journal.commit(key, null, {
+    ...legacy,
+    structuredUsage: [planning, planning],
+    superseded: [{ tasks: { retained, archived: attempt("archived-turn", 1, 11, 5) } }],
+  });
+  const reported = async () => (await host.status(runId)).usage.filter(({ label }) => label.startsWith("Reported "));
+  assert.deepEqual(await reported(), [
+    { label: "Reported model rounds / reservations", value: "3 / 5" },
+    { label: "Reported tokens in (planning and tasks)", value: 31 },
+    { label: "Reported tokens out (planning and tasks)", value: 15 },
+  ]);
+  const older = await journal.commit(key, entry.revision, legacy);
+  assert.deepEqual(await reported(), [
+    { label: "Reported model rounds / reservations", value: "1 / 5" },
+    { label: "Reported tokens in (planning and tasks)", value: 7 },
+    { label: "Reported tokens out (planning and tasks)", value: 3 },
+  ]);
+  await journal.commit(key, older.revision, { ...legacy, tasks: {} });
+  assert.deepEqual(await reported(), [{ label: "Reported model rounds / reservations", value: "0 / 5" }]);
 });
 
 test("a delegated plan persists its exact approval and resumes after reopening the session", async t => {

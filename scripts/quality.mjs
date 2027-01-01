@@ -7,6 +7,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runStages, verifyEvalReport, verifyPackedManifest, verifyTestReport } from "./gates-evidence.mjs";
 import { offlinePackageManagerEnv, stageDependencies } from "./gates-dependencies.mjs";
+import { smokePackedSdk } from "./gates-sdk.mjs";
 import { stageTree } from "./gates-tree.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -78,6 +79,10 @@ async function main() {
         return `Node ${process.versions.node}, pnpm ${version}; isolated copy of provisioned node_modules, no install`;
       } },
       { id: "typecheck", after: ["prerequisites"], run: () => { pnpm("typecheck"); } },
+      { id: "SDK consumer", after: ["prerequisites"], run() {
+        run(process.execPath, ["--run", "test"], { cwd: join(cwd, "packages/sdk") });
+        return "checkout SDK build and consumer scripts; exercised public exports and the bundled word-count example";
+      } },
       { id: "tests (includes build)", after: ["prerequisites"], run() {
         const report = verifyTestReport(pnpm("test"));
         record(report.skipped[0], { status: "SKIP", detail: "only applicable on unsupported POSIX platforms" });
@@ -129,6 +134,17 @@ async function main() {
         await symlink(await realpath(join(cwd, "node_modules")), join(pkg, "node_modules"), "dir");
         binary = entry;
         return `${archive}; extracted CLI with dependency symlink (not an installer check)`;
+      } },
+      { id: "packed SDK consumer", after: ["packed release"], run() {
+        return smokePackedSdk({
+          source: cwd,
+          release,
+          consumer: join(temp, "sdk-consumer"),
+          run,
+          runNode: (args, options) => run("/usr/bin/sandbox-exec", [
+            "-p", "(version 1) (allow default) (deny network*)", process.execPath, ...args,
+          ], options),
+        });
       } },
       { id: installed ? "installed package smoke" : "extracted package smoke", after: ["packed release"], async run() {
         assert.equal(run(binary, ["--version"], { cwd: workspace }).trim(), packedVersion);

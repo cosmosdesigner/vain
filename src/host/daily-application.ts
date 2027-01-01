@@ -1,4 +1,5 @@
-import { inferDailyMode, modelEvidenceLevel, selectRoute, taskCapabilities, type Candidate, type CatalogModel, type ModelEvidenceLevel } from "../core/routing.js";
+import { inferDailyMode, modelEvidenceLevel, routeAvailabilityMessage, RouteSelectionError, selectRoute, taskCapabilities,
+  type Candidate, type CatalogModel, type ModelEvidenceLevel, type RouteAvailabilityFailure, type RouteRejection } from "../core/routing.js";
 import { providerFailureKind, providerSwitchSuggestion, type ProviderFailureKind } from "../core/provider-retry.js";
 import { continuationObjective, continuationParent } from "../core/continuation.js";
 import { ToolError, type ResumeInput, type TurnInput, type TurnOutcome } from "../core/coding-turn.js";
@@ -12,7 +13,7 @@ import { createCodingApplication, providerPolicy, type HostTurnInput, type Profi
 import { openDailyConfig, type ChatGPTSettings, type ProfileKind } from "./daily-config.js";
 import { inspector, type Observation, type KnowledgeState } from "../core/knowledge.js";
 import { Workspace } from "./workspace.js";
-import { accessSync, constants } from "node:fs";
+import { commandPlatform, restrictedCandidate, windowsRunnerAvailable } from "./native-platform.js";
 import { createHash } from "node:crypto";
 import type { DailyMode } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
@@ -33,6 +34,19 @@ type ModelOption = { model: CatalogModel; evidenceLevel: ModelEvidenceLevel; dis
   setFunctionTools?: (enable: boolean, signal: AbortSignal) => Promise<void> };
 type DailyTurnOutcome = TurnOutcome & { routeSuggestion?: string };
 const localModelContext = 8192;
+function discoveryFailure(error: unknown): RouteAvailabilityFailure {
+  if (error instanceof ChatGPTDiscoveryError) {
+    switch (error.code) {
+      case "chatgpt_signed_out": return "chatgpt-signed-out";
+      case "chatgpt_expired": return "chatgpt-expired";
+      case "chatgpt_account_changed": return "chatgpt-account-changed";
+      case "chatgpt_plan_incompatible": return "chatgpt-plan-incompatible";
+      case "chatgpt_credential_unavailable": return "chatgpt-credential-unavailable";
+    }
+  }
+  return providerFailureKind(error) === "rate-limit" ? "rate-limit" : "endpoint-unavailable";
+}
+
 function routeIdentity({ backend, destination, model }: Entry) {
   return JSON.stringify([backend, destination, model.key, model.model, model.digest,
     model.contextTokens, model.reserveTokens, model.think]);
@@ -91,12 +105,14 @@ export async function openDailyApplication(workspace: string, directory: string,
           return { id, access: "blocked" as const, reason: "profile" };
         }
         if (id === "run") {
-          if (mode === "disabled" || process.platform === "win32") return { id, access: "blocked" as const, reason: "disabled" };
-          if (mode === "restricted") {
-            try {
-              if (process.platform !== "darwin") throw new Error();
-              accessSync("/usr/bin/sandbox-exec", constants.X_OK);
-            } catch { return { id, access: "blocked" as const, reason: "sandbox_unavailable" }; }
+          if (mode === "disabled" || (mode === "personal" && !commandPlatform().personal)) {
+            return { id, access: "blocked" as const, reason: "disabled" };
+          }
+          if (mode === "personal" && commandPlatform().backend === "appcontainer" && !windowsRunnerAvailable()) {
+            return { id, access: "blocked" as const, reason: "sandbox_unavailable" };
+          }
+          if (mode === "restricted" && !restrictedCandidate()) {
+            return { id, access: "blocked" as const, reason: "sandbox_unavailable" };
           }
         }
         return { id, access: id === "run" || (definition.capabilityType === "write" && profile.approveWrites)
@@ -211,13 +227,13 @@ export async function openDailyApplication(workspace: string, directory: string,
 
     function checkAvailability(signal: AbortSignal, requireOllamaArtifact = false) {
       const probes = new Map<string, Promise<Awaited<ReturnType<Provider["discover"]>>>>();
-      return async (entry: Entry) => {
+      return async (entry: Entry): Promise<RouteAvailabilityFailure | undefined> => {
         signal.throwIfAborted();
         try {
           const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
           if (entry.model.functionTools && entry.provider instanceof OpenAILogin &&
               !await entry.provider.hasToolVerification(entry.model.model, probeSignal)) {
-            return "validate function tools for the connected account in /models";
+            return "function-verification-required";
           }
           const key = `${entry.backend}:${entry.destination}`;
           if (!probes.has(key)) {
@@ -238,17 +254,17 @@ export async function openDailyApplication(workspace: string, directory: string,
           const models = await probes.get(key)!;
           signal.throwIfAborted();
           const model = models.find(({ id }) => id === entry.model.model);
-          if (!model) return entry.model.runtime === "openai" ? "login required or model not eligible" : "model not installed/served";
-           if ((kind === "local" || requireOllamaArtifact) && entry.model.runtime === "ollama" &&
-              (!("localArtifact" in model) || !model.localArtifact)) return "Ollama did not report an installed local artifact";
+          if (!model) return entry.model.runtime === "openai" ? "login-or-model-ineligible" : "model-not-served";
+          if ((kind === "local" || requireOllamaArtifact) && entry.model.runtime === "ollama" &&
+              (!("localArtifact" in model) || !model.localArtifact)) return "local-artifact-required";
           if (entry.model.digest && (!("digest" in model) || entry.model.digest.replace(/^sha256:/i, "").toLowerCase() !==
               model.digest?.replace(/^sha256:/i, "").toLowerCase())) {
-            return "model digest changed; retest capabilities";
+            return "digest-changed";
           }
           return undefined;
         } catch (error) {
           signal.throwIfAborted();
-          return error instanceof ChatGPTDiscoveryError ? error.message : "endpoint unavailable";
+          return discoveryFailure(error);
         }
       };
     }
@@ -377,9 +393,9 @@ export async function openDailyApplication(workspace: string, directory: string,
          if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
          const application = await getApp();
          if (id && (await application.routingHistory(id)).active) throw new Error("Resume the active turn before orchestrating.");
-         const { item, remaining } = await selectRoute({
-            candidates: [...byKey.values()].filter(item => orchestrationProtocol(item, pin) && (!localOnly || !item.remote)),
-           pin, required: ["read"], signal, availability: checkAvailability(signal, true),
+          const { item, remaining, reason, rejections, rejectedCount } = await selectRoute({
+            candidates: [...byKey.values()].filter(item => orchestrationProtocol(item, pin)),
+            pin, required: ["read"], signal, localOnly: localOnly || kind === "local", availability: checkAvailability(signal, true),
            remaining: item => application.contextRemaining({
              instruction: input.objective, model: item.model.model, sessionId: "new", mode: "plan",
            }, [], selection(item)),
@@ -390,9 +406,11 @@ export async function openDailyApplication(workspace: string, directory: string,
          const session = await application.createOrchestrationSession();
          const route = orchestrationRoute(item, mode, localOnly);
          return application.runOrchestration(session, item.model.model, selection(item), "plan", (services) => {
-           signal.throwIfAborted();
-           routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend,
-             remaining, mode, reason: "Experimental orchestration · separate session · read-only workspace access." });
+            signal.throwIfAborted();
+            routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend,
+              remaining, mode, rejections, rejectedCount,
+              reason: `Experimental orchestration · separate session · read-only workspace access. ${
+                localOnly ? "Ambiguous request · Ask, local only. " : ""}${reason}` });
            return host.drive(session, route, services, input, { objective: input.objective }, assertBinding);
          });
        },
@@ -407,7 +425,7 @@ export async function openDailyApplication(workspace: string, directory: string,
            throw new Error("Restore the original eligible backend and model before resuming the orchestration.");
          }
          const unavailable = await checkAvailability(controls.signal, true)(item);
-         if (unavailable) throw new Error(`Cannot resume ${item.model.key}: ${unavailable}`);
+          if (unavailable) throw new Error(`Cannot resume ${item.model.key}: ${routeAvailabilityMessage(unavailable)}`);
          const application = await getApp();
          await assertBinding();
          controls.signal.throwIfAborted();
@@ -423,6 +441,13 @@ export async function openDailyApplication(workspace: string, directory: string,
        get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
       listSessions: async () => (await getApp()).listSessions(),
       historyPage: async (id: string, before?: number) => (await getApp()).readHistoryPage(id, before),
+      async forkSession(id: string, throughTurnId?: string): Promise<string> {
+        if (id.startsWith("orchestration-")) throw new Error("Cannot fork an orchestration session.");
+        await assertBinding();
+        const application = await getApp();
+        await assertBinding();
+        return application.forkSession(id, throughTurnId);
+      },
       output: async (id: string, ref: string) => (await getApp()).readOutput(id, ref),
       toolOutput: async (id: string, turnId: string, callId: string) => (await getApp()).readToolOutput(id, turnId, callId),
        async models(signal: AbortSignal): Promise<ModelOption[]> {
@@ -434,7 +459,10 @@ export async function openDailyApplication(workspace: string, directory: string,
            } catch (error) {
              signal.throwIfAborted();
              updateDiscovery([]);
-             chatGPTDiscovery = error instanceof ChatGPTDiscoveryError ? error.message : "Could not discover ChatGPT models.";
+              const failure = discoveryFailure(error);
+              chatGPTDiscovery = failure === "endpoint-unavailable" && error instanceof ChatGPTDiscoveryError
+                ? "Could not discover ChatGPT models (request failed or invalid model catalogue)."
+                : routeAvailabilityMessage(failure);
            }
         }
         if (openrouter) {
@@ -445,7 +473,7 @@ export async function openDailyApplication(workspace: string, directory: string,
           } catch (error) {
             signal.throwIfAborted();
             updateOpenRouterDiscovery([]);
-            openRouterDiscovery = error instanceof Error ? error.message : "Could not discover OpenRouter models.";
+             openRouterDiscovery = `Could not discover OpenRouter models: ${routeAvailabilityMessage(discoveryFailure(error))}.`;
           }
         }
         const { byKey, unavailable } = catalog();
@@ -464,7 +492,8 @@ export async function openDailyApplication(workspace: string, directory: string,
                 configured = state.config.models = next.models;
                 populated = undefined;
               } : undefined;
-             const reason = entry ? await probe(entry) : unavailable.get(model.key) ?? "unconfigured";
+              const failure = entry ? await probe(entry) : undefined;
+              const reason = entry ? failure && routeAvailabilityMessage(failure) : unavailable.get(model.key) ?? "unconfigured";
              return { model, displayName: model.runtime === "openai" || model.runtime === "openrouter" ? displayNames.get(model.model) : undefined,
                evidenceLevel: model.functionTools && reason ? "discovered"
                  : modelEvidenceLevel(model, !reason && !!entry && observedProtocol.has(routeIdentity(entry))),
@@ -568,32 +597,35 @@ export async function openDailyApplication(workspace: string, directory: string,
           const originalMode = parent ? storedDailyBinding(history.events, parent) : undefined;
           const inferred = originalMode?.mode ?? input.mode ?? inferDailyMode(objective);
          if (parent && input.mode !== undefined && input.mode !== inferred) throw new Error("Continuation must use the original mode.");
-          const mode = inferred === "ambiguous" ? "ask" : inferred;
+           // An ambiguous new turn permits only the explicitly reported, read-only local Ask path.
+           const mode = inferred === "ambiguous" ? "ask" : inferred;
           const modeLocalOnly = inferred === "ambiguous" || originalMode?.modeLocalOnly ? true as const : undefined;
          const previous = history.previous;
          const { byKey, unavailable } = catalog();
          if (pin && !byKey.has(pin)) throw new Error(`Pinned model ${pin}: ${unavailable.get(pin) ?? "not configured"}. Use /models.`);
           if (modeLocalOnly && pin && byKey.get(pin)?.remote) {
-           throw new Error("Ambiguous request with a remote pin. Choose an explicit /mode or select a local model.");
+            throw new RouteSelectionError("Ambiguous request with a remote pin. Choose an explicit /mode or select a local model.",
+              [{ key: pin, code: "local-only" }], 1);
          }
           const required = mode !== "code" ? ["read" as const] : parent ? taskCapabilities(continuationObjective(history.events, parent)) :
             taskCapabilities(objective, previous ? taskCapabilities(previous.instruction) : []);
          const availability = checkAvailability(signal);
-         const { item, remaining, reason: routeReason, rejected } = await selectRoute({
-             candidates: [...byKey.values()].filter(item => !modeLocalOnly || !item.remote).map(item =>
-              observedProtocol.has(routeIdentity(item)) ? { ...item, protocolCompatible: true as const } : item), pin, previous, required,
-           signal, availability,
+          const { item, remaining, reason: routeReason, rejections, rejectedCount } = await selectRoute({
+              candidates: [...byKey.values()].map(item =>
+               observedProtocol.has(routeIdentity(item)) ? { ...item, protocolCompatible: true as const } : item), pin, previous, required,
+            signal, localOnly: !!modeLocalOnly || kind === "local", availability,
            remaining: (item) => application.contextRemaining({
              ...input, mode, sessionId: id ?? "new", model: item.model.model,
            }, history.events, selection(item, id, pin)) });
-          const reason = modeLocalOnly ? `Ambiguous request · Ask, local only. ${routeReason}` :
+           const reason = modeLocalOnly ? `${originalMode?.modeLocalOnly ? "Original binding" : "Ambiguous request"} · Ask, local only. ${routeReason}` :
            `${mode[0].toUpperCase()}${mode.slice(1)} · ${routeReason}`;
          const session = id ?? await application.createSession();
          signal.throwIfAborted();
          await assertBinding();
-         routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining, mode });
+          routed({ session, model: item.model.key, modelId: item.model.model, provider: item.backend, reason, remaining, mode,
+            rejections, rejectedCount });
           const turn = measured({ budget: state.config.turnBudget, ...input, mode, modeLocalOnly, model: item.model.model, sessionId: session, signal },
-          item, reason, remaining, rejected.length);
+           item, reason, remaining, rejectedCount);
          const selected = selection(item, session, pin, reason);
          return turn.record(parent ? await application.continueTurn(turn.hooks, selected, parent)
            : await application.runRoutedTurn(turn.hooks, selected));
@@ -614,7 +646,7 @@ export async function openDailyApplication(workspace: string, directory: string,
          const unavailable = await checkAvailability(signal)(entry);
          signal.throwIfAborted();
          await assertBinding();
-        if (unavailable) throw new Error(`Cannot resume ${entry.model.key}: ${unavailable}`);
+         if (unavailable) throw new Error(`Cannot resume ${entry.model.key}: ${routeAvailabilityMessage(unavailable)}`);
          routed({ session: input.sessionId, turnId: started.turnId, model: entry.model.key, modelId: entry.model.model,
            provider: entry.backend, reason: "Resume · original backend (not rerouted).", mode });
         const turn = measured(input, entry, "Resume · original backend");
@@ -624,5 +656,6 @@ export async function openDailyApplication(workspace: string, directory: string,
     };
   }
 }
-export type RouteInfo = { session: string; turnId?: string; model: string; modelId: string; provider: string; reason: string; remaining?: number; mode?: DailyMode };
+export type RouteInfo = { session: string; turnId?: string; model: string; modelId: string; provider: string; reason: string;
+  remaining?: number; mode?: DailyMode; rejections?: readonly RouteRejection[]; rejectedCount?: number };
 export type DailyClient = NonNullable<Awaited<ReturnType<typeof openDailyApplication>>["client"]>;

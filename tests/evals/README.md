@@ -54,6 +54,29 @@ an unexpected write to verify that an apparently successful turn can fail evalua
 
 These results measure harness regressions, not model quality or a comparison
 with OpenChamber. The live cutover remains a separate milestone.
+
+## Context builder benchmark
+
+Build the before and after revisions separately with `pnpm run build`. Keep the
+artifacts in their respective checkouts (the module reads its package assets
+relative to the build). From the checkout containing this benchmark, run the
+same script against both modules with Node 24+:
+
+```bash
+node tests/evals/context-benchmark.mjs "$BEFORE/build/core/session-context.js" 7
+node tests/evals/context-benchmark.mjs "$AFTER/build/core/session-context.js" 7
+```
+
+Use the same Node version, hardware and package version. Each process runs two
+warm-ups per case, then reports individual samples and the median for a wide
+history, 16K and 8K compaction, and further compaction after reopening a 16K
+checkpoint. Compare fingerprints, estimates and evidence before timings:
+fingerprints cover the entire serialized result, including the request and
+checkpoint. Fixtures are deterministic and synthetic; timings are diagnostic,
+not pass/fail criteria. No provider or database is used.
+
+Focused checks after building: `node --test tests/context-performance.test.mjs`.
+
 ## Milestone 3: live calibration
 
 The scripted suite and the offline PTY replay are regression gates, not evidence

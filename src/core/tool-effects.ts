@@ -1,4 +1,4 @@
-import type { ToolResult } from "./coding-turn.js";
+import type { ToolResult } from "./execution-turn.js";
 
 export const isInspection = (tool: string) => ["read", "search", "vain_inspect"].includes(tool);
 export const isFileEdit = (tool: string) => ["patch", "write", "mkdir"].includes(tool);

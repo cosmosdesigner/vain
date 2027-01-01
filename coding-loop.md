@@ -17,6 +17,18 @@ Work sessions only send requests to local numeric loopback endpoints; remote per
 
 Personal commands are not sandboxed unless configured as restricted. Work commands use the macOS Seatbelt wrapper, with workspace reads and runtime access but no ordinary file writes or network. Restricted mode never falls back to unrestricted execution. Command cancellation targets the POSIX process group and escalates to `SIGKILL`; deliberately detached descendants that leave that group are outside this guarantee. File guards reject links and stale preimages and recheck before replacement; they cannot provide a portable atomic compare-and-swap against an adversarial filesystem writer during the final rename.
 
+## Daily routing
+
+Auto prefers an eligible local route, keeping the previous route within its local/remote tier when it still qualifies; otherwise it follows catalog order within that tier. A pin never falls back to another model. Auto requires catalog task evidence for the requested capabilities; explicitly pinned chat-only, function-protocol and local trial models keep their separate eligibility rules. Context headroom is estimated from the existing context budget and must be finite and non-negative before any availability probe.
+
+To opt into evidence ranking, add `measurements` to individual task-validated `models` entries in `config.json`, for example `"measurements": [{"capability": "read", "attempts": 10, "successes": 9}]`. Use aggregate counts for the configured model and comparable offline tasks; each record must name a unique capability already in that model's `tested` list. Counts must be safe integers, with positive attempts and successes from zero through attempts. These operator-supplied counts do not validate new capabilities.
+
+After checking the previous local route, Auto ranks the remaining local alternatives only when at least two pass the task and context filters and **all** of those alternatives have measurements for **every** required capability. It tries the highest unweighted mean of per-capability success rates first, breaking ties by total attempts, then catalog order. Otherwise catalog order still applies. The ranked route reason names the required capabilities, mean and sample count. This is a comparison of the supplied offline samples, not a measured live improvement; normal availability checks still apply in selection order. Pins and remote fallback are not ranked by measurements.
+
+Local-only routing rejects remote candidates before context estimation or metadata probes, even if a remote model is pinned. This is a destination policy, not a sandbox for the local server. Inferred ambiguous requests in the daily host are labelled **Ask, local only**: they cannot silently promote to Code or a remote route. Choose an explicit `/mode` if that restriction is not appropriate. Continuation and resume keep the original binding. Routing otherwise uses GET metadata, not inference or token refresh; remote inference still requires the existing outbound approval. A provider failure after selection does not switch destinations.
+
+Route diagnostics show up to three rejected candidates with model keys and fixed reason categories (including missing capabilities where applicable), plus the total number rejected. The same bounded evidence is available on selection errors and successful route notifications. Provider error text is not copied into these diagnostics. Skipped counts still feed the existing turn inspection; no new model calls, benchmark claims or ranking metrics are introduced.
+
 ## Verification
 
 Run in the existing development environment (Node 24+ for the fixture; the planned distribution targets Node 26):

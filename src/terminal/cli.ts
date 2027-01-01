@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { channel } from "node:diagnostics_channel";
+import { enableInteractiveCompileCache } from "./compile-cache.js";
+import { importInteractiveInk } from "./interactive-ink.js";
 
 async function main() {
   const stateDirectory = (path?: string) => resolve(path ?? join(homedir(), ".vain"));
@@ -47,9 +49,33 @@ async function main() {
     return;
   }
   if (process.argv[2] === "doctor") {
-    const { values } = parseArgs({ args: process.argv.slice(3), options: {
-      profile: { type: "string" }, "state-dir": { type: "string" },
-    } });
+    const usage = "Usage: vain doctor [--offline] [--profile personal|work] [--state-dir DIR]";
+    const { values } = (() => {
+      try {
+        return parseArgs({ args: process.argv.slice(3), options: {
+          profile: { type: "string" }, "state-dir": { type: "string" },
+          offline: { type: "boolean" }, help: { type: "boolean", short: "h" },
+        } });
+      } catch {
+        throw new Error(usage);
+      }
+    })();
+    if (values.help) {
+      console.log(`${usage}
+  --offline checks local prerequisites without contacting providers, reading configuration
+  contents or changing state. Without it, doctor also runs loopback and disposable probes.`);
+      return;
+    }
+    if (values.offline) {
+      if (values.profile !== undefined && values.profile !== "personal" && values.profile !== "work") {
+        throw new Error("Use --profile personal or work");
+      }
+      const { offlineDoctor } = await import("./offline-doctor.js");
+      const report = await offlineDoctor(stateDirectory(values["state-dir"]), values.profile);
+      console.log(JSON.stringify(report, null, 2));
+      if (Object.values(report.checks).some(({ status }) => status === "blocked")) process.exitCode = 1;
+      return;
+    }
     const { doctor } = await import("../host/doctor.js");
     const report = await doctor(realpathSync(process.cwd()), stateDirectory(values["state-dir"]), values.profile);
     console.log(JSON.stringify(report, null, 2));
@@ -57,6 +83,14 @@ async function main() {
     return;
   }
   if (process.argv[2] === "addons") {
+    const action = process.argv[3];
+    if (action === "validate" || action === "pack" || action === "template") {
+      const { addonAuthoring } = await import("./addon-authoring.js");
+      const output = await addonAuthoring(action, process.argv.slice(4));
+      // The exact SDK bytes matter at the host's maximum archive size.
+      process.stdout.write(action === "pack" ? output : `${output}\n`);
+      return;
+    }
     const { addonCli } = await import("./addon-cli.js");
     console.log(JSON.stringify(await addonCli(process.argv.slice(3), realpathSync(process.cwd()), stateDirectory), null, 2));
     return;
@@ -68,15 +102,20 @@ async function main() {
   } });
   if (values.help) {
     console.log(`Usage: vain [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
-Run in a repository with an interactive terminal. In Vain, type /help or /addons.
+Run from the target workspace in an interactive terminal. First run? Start with vain doctor --offline.
+In Vain, use /help for first steps, /status for current state, /history for activity, or /report for sanitized counts.
       --scrollback writes answers to the terminal history for native scrolling.
   vain --version
   vain login [--profile personal|work] [--state-dir DIR]
   vain logout [--profile personal|work] [--state-dir DIR]
-  vain doctor [--profile personal|work] [--state-dir DIR]
-vain addons list | info ID | inspect PATH | install PATH | update PATH | rollback ID
-vain addons enable ID | disable ID | remove ID | grant ID SCOPE | revoke ID SCOPE | invoke ID COMMAND JSON
-Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/install/update),
+  vain doctor [--offline] [--profile personal|work] [--state-dir DIR]
+      --offline checks onboarding prerequisites without contacting providers or changing state.
+ vain addons list | info ID | inspect PATH | install PATH | update PATH | rollback ID
+ vain addons enable ID | disable ID | remove ID | grant ID SCOPE | revoke ID SCOPE | invoke ID COMMAND JSON
+ Offline authoring (no profile or state): vain addons validate FILE.vain-addon
+   vain addons pack < input.json      JSON {manifest, source} in; archive out
+   vain addons template               starter JSON to stdout
+ Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/install/update),
 --grants allow|deny (install/update/rollback), --trusted (install label only).`);
     return;
   }
@@ -90,6 +129,7 @@ Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/inst
   if (values.model !== undefined && !/^[\w-]{1,48}$/.test(values.model)) throw new Error("Invalid --model key");
   const workspace = realpathSync(process.cwd());
   const directory = stateDirectory(values["state-dir"]);
+  enableInteractiveCompileCache(workspace);
   const outbound = channel("undici:request:create");
   let startupRequests = 0;
   let providerRequested: (() => boolean) | undefined;
@@ -97,7 +137,7 @@ Options: --profile personal|work, --state-dir DIR, --digest SHA256 (inspect/inst
   if (values.metrics) outbound.subscribe(observe);
   try {
     const [{ render }, { createElement }, { Interface }, { Conversation }] = await Promise.all([
-      import("ink"), import("react"), import("./interface.js"), import("./conversation.js"),
+      importInteractiveInk(), import("react"), import("./interface.js"), import("./conversation.js"),
     ]);
     const conversation = new Conversation(workspace, directory, profile, values.model);
     providerRequested = () => conversation.providerRequested;

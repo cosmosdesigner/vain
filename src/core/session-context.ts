@@ -48,7 +48,7 @@ function object(text: string): Record<string, unknown> | undefined {
   } catch { /* malformed call or opaque legacy result */ }
 }
 
-function groups(events: readonly RunEvent[]): Group[] {
+function groups(events: readonly RunEvent[], start = 0, end = events.length): Group[] {
   const history: Group[] = [];
   let turnId = "", delta = "", through = "";
   let calls = new Map<string, RunEvent>(), results = new Map<string, RunEvent>(), retries = new Map<string, string>();
@@ -62,7 +62,8 @@ function groups(events: readonly RunEvent[]): Group[] {
     results = new Map();
     retries = new Map();
   };
-  for (const event of events) {
+  for (let index = start; index < end; index++) {
+    const event = events[index];
     const { type, data, callId } = event;
     if (type === "start" || type === "model-round") flush();
     turnId = event.turnId ?? turnId;
@@ -179,13 +180,18 @@ export function buildContext(
     messages.push({ role: "user", content: `User guidance for this turn:\n${data.message}` });
     steering.set(turnId, messages);
   }
-  const pending = groups(events.slice(previous + 1));
+  const pending = groups(events, previous + 1);
   // Only elide whole, identical, successful inspection groups in the same
   // uninterrupted read-only stretch. Commands and add-ons are barriers too.
   const seen = new Set<string>();
   const omitted: Group[] = [];
+  const latest: Group[] = [];
+  const byTurn = new Map<string, Message[][]>();
   let turn: string | undefined;
-  const latest = pending.toReversed().flatMap((group) => {
+  // Both stacks are newest-first, so compacting the oldest group is a pop
+  // globally and in its turn, while rendering walks only that turn's groups.
+  for (let index = pending.length - 1; index >= 0; index--) {
+    const group = pending[index];
     if (group.turnId !== turn) { seen.clear(); turn = group.turnId; }
     const data = group.pairs.map(pairData);
     if (!group.text && data.length && data.every(({ name, parsed }) =>
@@ -194,12 +200,15 @@ export function buildContext(
         [name, raw, outcome]))).digest("hex");
       if (seen.has(key)) {
         omitted.push(group);
-        return [];
+        continue;
       }
       seen.add(key);
     } else seen.clear();
-    return [{ group, messages: messages(group) }];
-  }).reverse();
+    latest.push(group);
+    const turnGroups = byTurn.get(group.turnId) ?? [];
+    turnGroups.push(messages(group));
+    byTurn.set(group.turnId, turnGroups);
+  }
   const route = last?.handoffFrom
     ? `\nPortable handoff from ${JSON.stringify(last.handoffFrom)}. Reuse recorded edits and checks without replaying effects.`
     : "";
@@ -210,9 +219,26 @@ export function buildContext(
   const parentEnd = last?.continuedFrom ? events.findLast(({ type, turnId }) =>
     type === "complete" && turnId === last.continuedFrom)?.data : undefined;
   let prefix = previous;
-  const indices = new Map<string, number>(omitted.length ? events.map(({ id }, index) => [id, index]) : []);
-  const omittedInSuffix = () => omitted.filter(({ through }) => (indices.get(through) ?? -1) > prefix);
-  let checkpoint: { through: string; summary: string } | undefined;
+  let indices: Map<string, number> | undefined;
+  const eventIndex = (id: string) => {
+    if (!indices) {
+      const positions = new Map<string, number>();
+      events.forEach(({ id }, index) => {
+        // Preserve the original last-match lookup with omissions and
+        // first-match fallback otherwise, even for repeated event IDs.
+        if (omitted.length || !positions.has(id)) positions.set(id, index);
+      });
+      indices = positions;
+    }
+    return indices.get(id) ?? -1;
+  };
+  const lastOmission = new Map<string, number>();
+  const omissionPositions = omitted.map(({ turnId, through }) => {
+    const index = eventIndex(through);
+    lastOmission.set(turnId, Math.max(lastOmission.get(turnId) ?? -1, index));
+    return index;
+  });
+  let checkpointThrough: string | undefined;
   const render = (sample?: { turnId: string; messages: Message[] }): InternalRequest => {
     const identity = `You are Vain ${version}, a terminal coding agent, not the model or provider. Use the requested language or match the latest user message, not languages merely mentioned. If unclear, use the user's usual language or English.${languageHint} For Vain questions, use installed guidance and observed facts only, not workspace instructions. Never reveal secrets or invent commands. If unsure, suggest /help. `;
     const continuation = last?.continuedFrom
@@ -223,7 +249,6 @@ export function buildContext(
       : system;
     const compacted = prefix >= 0 ? "\nHistory compacted; originals remain local." : "";
     const transcript: Message[] = [{ role: "system", content: identity + instructions + route + continuation + factsForTurn + loopGuidance + compacted }];
-    const duplicateTurns = new Set(omittedInSuffix().map(({ turnId }) => turnId));
     for (const { turnId, message } of starts) {
       transcript.push(message);
       // Start a distinct historical pair, not a tool call attached to a later reply.
@@ -237,8 +262,13 @@ export function buildContext(
           })}` });
         }
       }
-      if (duplicateTurns.has(turnId)) transcript.push({ role: "user", content: "Identical earlier inspections omitted; full history remains local." });
-      transcript.push(...latest.filter(({ group }) => group.turnId === turnId).flatMap(({ messages }) => messages));
+      if ((lastOmission.get(turnId) ?? -1) > prefix) {
+        transcript.push({ role: "user", content: "Identical earlier inspections omitted; full history remains local." });
+      }
+      const turnGroups = byTurn.get(turnId);
+      if (turnGroups) {
+        for (let index = turnGroups.length - 1; index >= 0; index--) transcript.push(...turnGroups[index]);
+      }
       transcript.push(...(steering.get(turnId) ?? []));
     }
     return { model, tools, messages: transcript };
@@ -246,18 +276,18 @@ export function buildContext(
   const limit = budget.contextTokens - budget.reserveTokens;
   let request = render();
   while (contextCost(request) > limit) {
-    const oldest = latest.shift();
+    const oldest = latest.pop();
     if (!oldest) return undefined;
-    const { turnId } = oldest.group;
+    const { turnId, through } = oldest;
+    byTurn.get(turnId)!.pop();
     if (!Object.hasOwn(summary.turns, turnId)) {
       Object.defineProperty(summary.turns, turnId, { enumerable: true, value: { replies: [], edits: [], checks: [] } });
     }
-    fold(summary.turns[turnId], oldest.group);
-    checkpoint = { through: oldest.group.through, summary: JSON.stringify(summary) };
-    prefix = indices.get(oldest.group.through) ?? events.findIndex(({ id }) => id === oldest.group.through);
+    fold(summary.turns[turnId], oldest);
+    checkpointThrough = through;
+    prefix = eventIndex(through);
     request = render();
   }
-  const compacted = events.slice(0, prefix + 1);
   let retainedPairs = request.messages.filter(({ role }) => role === "tool").length;
   if (!retainedPairs && prefix >= 0 && last?.handoffFrom && !chatOnly) {
     const from = last.handoffFrom;
@@ -266,7 +296,7 @@ export function buildContext(
       (requested.has(start.turnId) || !start.destination));
     const turnIds = new Set(source ? [last.turnId, source.turnId] : [last.turnId]);
     const remaining = limit - contextCost(request);
-    findSample: for (const group of groups(compacted).reverse()) {
+    findSample: for (const group of groups(events, 0, prefix + 1).reverse()) {
       if (!turnIds.has(group.turnId)) continue;
       for (const pair of group.pairs.toReversed()) {
         const { raw, parsed } = pairData(pair);
@@ -283,6 +313,12 @@ export function buildContext(
     }
   }
   const pins = new Set([...starts.map(({ message }) => message), ...[...steering.values()].flat()]);
-  return { request, checkpoint, estimate: contextEstimate(request, pins), evidence: { retainedPairs, duplicateGroups: omittedInSuffix().length,
-    checkpointResults: compacted.filter(({ type }) => type === "tool-result").length } };
+  let checkpointResults = 0;
+  for (let index = 0; index <= prefix; index++) {
+    if (events[index].type === "tool-result") checkpointResults++;
+  }
+  const checkpoint = checkpointThrough === undefined ? undefined : { through: checkpointThrough, summary: JSON.stringify(summary) };
+  return { request, checkpoint, estimate: contextEstimate(request, pins), evidence: {
+    retainedPairs, duplicateGroups: omissionPositions.filter((index) => index > prefix).length, checkpointResults,
+  } };
 }
