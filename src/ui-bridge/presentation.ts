@@ -1,6 +1,6 @@
 import type { Choice, Conversation, Sheet } from "../terminal/conversation.js";
 import { printable } from "../terminal/editor.js";
-import { filePreviewTitle, type Row } from "../terminal/transcript.js";
+import { filePreviewTitle, inferSessionName, type Row } from "../terminal/transcript.js";
 import { actionNames } from "./actions.js";
 
 // Strip styling/control sequences and common credential literals. Only explicitly
@@ -149,9 +149,11 @@ export function present(c: Conversation, visible: VisibleSheet | undefined, rout
   const sheet = visible?.source;
   const pin = c.pinLabel ?? c.pin;
   const routed = routeCurrent && (!pin || c.model === pin || !!c.activeMode);
+  const name = inferSessionName(c.transcript.rows);
   return {
     workspace: display(c.workspace, 4096),
     ...(c.session && { session: display(c.session, 256) }),
+    ...(name && { sessionName: display(name, 256) }),
     profile: c.client?.kind ?? "local",
     agent: "Vain",
     mode: c.activeMode ?? c.mode ?? "infer",
