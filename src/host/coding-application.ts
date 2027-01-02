@@ -14,7 +14,7 @@ import type { StreamProvider } from "../providers/internal-types.js";
 import type { DailyMode, Decision, ExtensionPolicy, RunEvent, SessionStore } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { InMemorySessionStore, InMemoryToolRegistry } from "./composition.js";
-import { SqliteSessionStore } from "./sqlite-session-store.js";
+import { SqliteSessionStore, type SessionSettings } from "./sqlite-session-store.js";
 import { Workspace } from "./workspace.js";
 import type { CommandMode } from "./workspace-command.js";
 import type { Addons } from "./addons.js";
@@ -225,6 +225,8 @@ export async function createCodingApplication(options: {
       exclusive(() => requireStore().forkSession(sessionId, throughTurnId)),
     listSessions: () => requireStore().listSessions(),
     listResumable: () => requireStore().listResumable(),
+    readSessionSettings: (id: string) => requireStore().readSessionSettings(id),
+    saveSessionSettings: (id: string, settings: SessionSettings) => requireStore().saveSessionSettings(id, settings),
     readHistory: (sessionId: string) => requireStore().readHistory(sessionId),
     readHistoryPage: (sessionId: string, before?: number) => requireStore().readHistoryPage(sessionId, before),
     readOutput: (sessionId: string, ref: string) => requireStore().readOutput(sessionId, ref),

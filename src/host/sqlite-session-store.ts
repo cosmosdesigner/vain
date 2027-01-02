@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createPrivateFileSync, privateSessionFile } from "./private-state.js";
 import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { validatePolicyDecisionRequest, validateRunEvent, type RunEvent, type SessionStore } from "../sdk/index.js";
+import { validatePolicyDecisionRequest, validateRunEvent, type DailyMode, type RunEvent, type SessionStore } from "../sdk/index.js";
 import { confirmedChange, isFileEdit, isInspection, parseToolResult, uncertainEffect } from "../core/tool-effects.js";
 import { isDailyMode } from "./daily-mode.js";
 
@@ -32,6 +32,10 @@ const migrations = [`
   CREATE TABLE outputs (
     event_id TEXT PRIMARY KEY REFERENCES events(id), content TEXT NOT NULL
   ) STRICT;
+`, `
+  ALTER TABLE sessions ADD COLUMN mode TEXT;
+  ALTER TABLE sessions ADD COLUMN permission_tier INTEGER;
+  ALTER TABLE sessions ADD COLUMN pin TEXT;
 `];
 
 export class SessionBusyError extends Error {
@@ -314,6 +318,13 @@ export interface SessionListing {
   status?: string;
 }
 
+/** Per-session user choices; absent fields mean infer/default/Auto. */
+export interface SessionSettings {
+  mode?: DailyMode;
+  permissionTier?: 0 | 1 | 2;
+  pin?: string;
+}
+
 /** One connection is scoped to a canonical workspace and one trusted profile. */
 export class SqliteSessionStore implements SessionStore {
   private readonly db: DatabaseSync;
@@ -366,7 +377,7 @@ export class SqliteSessionStore implements SessionStore {
     if (this.held.has(id)) throw new SessionBusyError();
     const key = [...this.namespace, id] as const;
     this.transaction(() => {
-      if (create) this.db.prepare("INSERT OR IGNORE INTO sessions VALUES (?, ?, ?)").run(...key);
+      if (create) this.db.prepare("INSERT OR IGNORE INTO sessions (workspace, profile, id) VALUES (?, ?, ?)").run(...key);
       if (!this.db.prepare("SELECT 1 FROM sessions WHERE workspace = ? AND profile = ? AND id = ?").get(...key)) {
         throw new Error("Session not found in this workspace and profile");
       }
@@ -412,7 +423,7 @@ export class SqliteSessionStore implements SessionStore {
       const insertTurn = this.db.prepare("INSERT INTO turns (workspace, profile, session_id, id) VALUES (?, ?, ?, ?)");
       const insertEvent = this.db.prepare("INSERT INTO events (turn_seq, id, type, body) VALUES (?, ?, ?, ?)");
       const insertOutput = this.db.prepare("INSERT INTO outputs VALUES (?, ?)");
-      this.db.prepare("INSERT INTO sessions VALUES (?, ?, ?)").run(...destinationKey);
+      this.db.prepare("INSERT INTO sessions (workspace, profile, id) VALUES (?, ?, ?)").run(...destinationKey);
       for (const row of this.db.prepare(`
         SELECT seq, id FROM turns WHERE workspace = ? AND profile = ? AND session_id = ? AND seq <= ? ORDER BY seq
       `).all(...sourceKey, checkpoint.seq)) {
@@ -476,6 +487,37 @@ export class SqliteSessionStore implements SessionStore {
   async listResumable(): Promise<{ sessionId: string; turnId: string }[]> {
     return (await this.listSessions()).flatMap(({ sessionId, latestTurnId, resumable }) =>
       resumable && latestTurnId !== null ? [{ sessionId, turnId: latestTurnId }] : []);
+  }
+
+  /** User choices remembered per session; missing or unrecognized values stay unset. */
+  async readSessionSettings(sessionId: string): Promise<SessionSettings> {
+    if (!validId(sessionId)) throw new Error("Invalid session ID");
+    const row = this.db.prepare("SELECT mode, permission_tier AS permissionTier, pin FROM sessions " +
+      "WHERE workspace = ? AND profile = ? AND id = ?").get(...this.namespace, sessionId);
+    if (!row) throw new Error("Session not found in this workspace and profile");
+    const record = row as Record<string, unknown>;
+    const settings: SessionSettings = {};
+    if (isDailyMode(record.mode)) settings.mode = record.mode;
+    const tier = record.permissionTier;
+    if (tier === 0 || tier === 1 || tier === 2) settings.permissionTier = tier;
+    if (typeof record.pin === "string" && record.pin) settings.pin = record.pin;
+    return settings;
+  }
+
+  async saveSessionSettings(sessionId: string, settings: SessionSettings): Promise<void> {
+    if (!validId(sessionId)) throw new Error("Invalid session ID");
+    const { mode, permissionTier, pin } = settings ?? {};
+    if (mode !== undefined && !isDailyMode(mode)) throw new Error("Invalid session mode");
+    if (permissionTier !== undefined && ![0, 1, 2].includes(permissionTier)) {
+      throw new Error("Invalid session permission tier");
+    }
+    if (pin !== undefined && typeof pin !== "string") throw new Error("Invalid session pin");
+    this.transaction(() => {
+      const result = this.db.prepare("UPDATE sessions SET mode = ?, permission_tier = ?, pin = ? " +
+        "WHERE workspace = ? AND profile = ? AND id = ?")
+        .run(mode ?? null, permissionTier ?? null, pin ?? null, ...this.namespace, sessionId);
+      if (!result.changes) throw new Error("Session not found in this workspace and profile");
+    });
   }
 
   async readSession(sessionId: string, turnId: string): Promise<RunEvent[] | null> {
