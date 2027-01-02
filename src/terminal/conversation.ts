@@ -117,6 +117,7 @@ export class Conversation {
   private orchestration?: OrchestrationSnapshot;
   private running?: Promise<void>;
   private previewing?: Promise<string | undefined>;
+  get submissionPending() { return !!(this.turn || this.previewing || (!this.paused && this.queued.length)); }
   private closing?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
   private exiting = false;
@@ -1197,7 +1198,7 @@ export class Conversation {
             item.latestTurnId === null ? "Empty" : "Saved",
           item.sessionId === this.session ? "current" : "", item.model, item.status, item.sessionId,
         ].filter(Boolean).join(" · "),
-        choose: () => void this.selectSession(item.sessionId, item.resumable).catch((error: unknown) => this.report(error)),
+        choose: () => this.selectSession(item.sessionId, item.resumable).catch((error: unknown) => this.report(error)),
       })),
     ] };
     this.changed();
@@ -1372,6 +1373,7 @@ export class Conversation {
       }
     })().finally(() => {
       this.previewing = undefined;
+      this.changed();
       this.pump();
     });
   }

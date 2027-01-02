@@ -10,7 +10,8 @@ work without automatically repeating commands.
 [Platform support](#platform-support) ·
 [Quick start](#quick-start) ·
 [Explore the SDK](https://cosmosdesigner.github.io/vain/sdk.html) ·
-[Terminal guide](daily-interface.md)
+[Terminal guide](daily-interface.md) ·
+[Toad UI migration (experimental, checkout-only)](toad-ui-migration.md)
 
 ## Platform support
 
