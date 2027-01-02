@@ -68,7 +68,10 @@ test("permission tiers remember only an approved session route and keep tool pro
   await decide(remote, false, true);
   c.provider = undefined;
   c.newSession();
-  await decide(remote, false, true);
+  // A new conversation starts from defaults: the tier resets and the remembered
+  // route is gone, so the next remote send prompts without a trust shortcut.
+  assert.equal(c.permissionTier, 2);
+  await decide(remote, false);
   c.permissions("2");
   await decide(remote, false);
   assert.throws(() => c.permissions("-1"), /Use \/permissions/);

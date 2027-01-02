@@ -21,6 +21,7 @@ import { discoverSkills, type Skill } from "./skills.js";
 import type { DailyMode } from "../sdk/index.js";
 import { validateCapability } from "../sdk/policy.js";
 import { isDailyMode, storedDailyBinding } from "./daily-mode.js";
+import type { SessionSettings } from "./sqlite-session-store.js";
 import { workspaceReferences } from "./workspace-references.js";
 import type { OrchestrationControls, OrchestrationInput } from "./orchestration-contract.js";
 
@@ -462,6 +463,8 @@ export async function openDailyApplication(workspace: string, directory: string,
        },
        get runnerStarts() { return openedAddons?.runnerStarts ?? 0; },
       listSessions: async () => (await getApp()).listSessions(),
+      readSessionSettings: async (id: string) => (await getApp()).readSessionSettings(id),
+      saveSessionSettings: async (id: string, settings: SessionSettings) => (await getApp()).saveSessionSettings(id, settings),
       historyPage: async (id: string, before?: number) => (await getApp()).readHistoryPage(id, before),
       async forkSession(id: string, throughTurnId?: string): Promise<string> {
         if (id.startsWith("orchestration-")) throw new Error("Cannot fork an orchestration session.");

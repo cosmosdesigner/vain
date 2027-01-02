@@ -201,6 +201,12 @@ export class Conversation {
     if (!this.client) throw new Error("Fix the configuration and restart Vain.");
     return this.client;
   }
+  /** Persist the user's per-session choices; failures never block the conversation. */
+  private persistSessionSettings() {
+    if (!this.session || !this.client) return;
+    const settings = { mode: this.mode, permissionTier: this.tier, pin: this.pin };
+    void this.client.saveSessionSettings(this.session, settings).catch(() => {});
+  }
   send(text: string) {
     if (this.exiting || this.binding || this.forking || !text.trim() || this.queued.length >= 16) return false;
     this.queuedModes[this.queued.length] = this.mode;
@@ -252,6 +258,7 @@ export class Conversation {
   modes(mode?: string) {
     const set = (value?: DailyMode) => {
       this.mode = value;
+      this.persistSessionSettings();
       this.dismiss();
       this.message(value ? `Mode: ${value} · applies to new submissions, not queued prompts.` :
         "Mode: infer · ambiguous prompts use local Ask.");
@@ -305,6 +312,7 @@ export class Conversation {
     })();
   }
   private routed(info: RouteInfo) {
+    const created = !this.session && !!info.session;
     this.session = info.session;
     if (info.turnId) this.operationTurn = info.turnId;
     this.model = this.pin === info.model ? this.pinLabel ?? info.model : info.model;
@@ -315,6 +323,7 @@ export class Conversation {
     this.activeModel = info.modelId;
     this.notice = info.reason;
     this.changed();
+    if (created) this.persistSessionSettings();
   }
   private routedOrchestration(info: RouteInfo) {
     if (this.session !== info.session) {
@@ -474,6 +483,7 @@ export class Conversation {
     const apply = (tier: 0 | 1 | 2) => {
       this.canSwitch();
       this.tier = tier;
+      this.persistSessionSettings();
       this.trustedRoute = undefined;
       this.dismiss();
       this.message(`Permissions · tier ${tier} · ${tier === 0 ? "YOLO" : tier === 1 ? "trust approved route" : "ask per request"} · this launch`);
@@ -677,6 +687,7 @@ export class Conversation {
   setPin(key?: string, label?: string) {
     this.pin = key;
     this.pinLabel = label;
+    this.persistSessionSettings();
     this.dismiss();
     this.message(key ? `Pinned ${label ?? key} for the next turn.` : "Auto for the next turn.");
   }
@@ -1208,6 +1219,9 @@ export class Conversation {
     this.trustedRoute = undefined;
     this.subjects.delete("");
     this.session = this.model = this.provider = undefined;
+    this.mode = this.activeMode = undefined;
+    this.tier = 2;
+    this.pin = this.pinLabel = undefined;
     this.orchestration = undefined;
     this.remaining = this.before = undefined;
     this.transcript = new Transcript();
@@ -1232,6 +1246,15 @@ export class Conversation {
     this.before = page.before;
     this.model = this.provider = undefined;
     this.remaining = undefined;
+    try {
+      const settings = await client.readSessionSettings(id);
+      this.mode = settings.mode;
+      this.tier = settings.permissionTier ?? 2;
+      this.pin = settings.pin;
+      this.pinLabel = undefined;
+    } catch {
+      this.mode = undefined; this.tier = 2; this.pin = this.pinLabel = undefined;
+    }
     this.dismiss();
     this.message(resumable ? "Session opened · /resume continues the original turn." :
       orchestration ? `${statusLabel(orchestration)} · /orchestrate${orchestration.resumable ? " · /resume" : ""}` : "Session opened.");
