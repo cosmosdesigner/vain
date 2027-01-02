@@ -97,14 +97,16 @@ async function main() {
   }
   const { values } = parseArgs({ options: {
     help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" },
-    profile: { type: "string" }, model: { type: "string" },
+    ui: { type: "string" }, profile: { type: "string" }, model: { type: "string" },
     "state-dir": { type: "string" }, metrics: { type: "boolean" }, details: { type: "boolean" }, scrollback: { type: "boolean" },
   } });
   if (values.help) {
-    console.log(`Usage: vain [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
-Run from the target workspace in an interactive terminal. First run? Start with vain doctor --offline.
-In Vain, use /help for first steps, /status for current state, /history for activity, or /report for sanitized counts.
-      --scrollback writes answers to the terminal history for native scrolling.
+    console.log(`Usage: vain [--ui toad|ink] [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
+ Run from the target workspace in an interactive terminal. First run? Start with vain doctor --offline.
+ In Vain, use /help for first steps, /status for current state, /history for activity, or /report for sanitized counts.
+       Toad is the default; --ui ink or --ui toad switches explicitly. Toad is experimental and requires a prepared checkout.
+       --details, --scrollback and --metrics are Ink-only.
+       --scrollback writes answers to the terminal history for native scrolling.
   vain --version
   vain login [--profile personal|work] [--state-dir DIR]
   vain logout [--profile personal|work] [--state-dir DIR]
@@ -123,12 +125,23 @@ In Vain, use /help for first steps, /status for current state, /history for acti
     console.log(JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version);
     return;
   }
+  const ui = values.ui ?? "toad";
+  if (ui !== "ink" && ui !== "toad") throw new Error("Use --ui ink or toad");
+  if (ui === "toad") {
+    const unsupported = (["details", "scrollback", "metrics"] as const).filter((flag) => values[flag]);
+    if (unsupported.length) throw new Error(`--ui toad does not support ${unsupported.map((flag) => `--${flag}`).join(", ")}`);
+  }
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Vain needs an interactive terminal. See vain --help.");
   const profile = values.profile;
   if (profile !== undefined && profile !== "personal" && profile !== "work") throw new Error("Use --profile personal or work");
   if (values.model !== undefined && !/^[\w-]{1,48}$/.test(values.model)) throw new Error("Invalid --model key");
   const workspace = realpathSync(process.cwd());
   const directory = stateDirectory(values["state-dir"]);
+  if (ui === "toad") {
+    const { launchToad } = await import("./launch-toad.js");
+    process.exitCode = await launchToad(workspace, directory, profile, values.model);
+    return;
+  }
   enableInteractiveCompileCache(workspace);
   const outbound = channel("undici:request:create");
   let startupRequests = 0;

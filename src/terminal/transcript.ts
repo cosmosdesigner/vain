@@ -20,6 +20,19 @@ export type Row = {
   steering?: boolean;
 };
 const beginsTurn = (row: Row) => row.kind === "you" && !row.steering;
+const namePrefix = 48;
+/**
+ * Infer a short display name for a session from the conversation itself.
+ * A name is only meaningful once the user has sent enough messages to reveal a
+ * topic: the first `nameAfterMessages` user turns. Returns undefined before then.
+ */
+export function inferSessionName(rows: readonly Row[], nameAfterMessages = 3): string | undefined {
+  const turns = rows.filter((row) => row.kind === "you");
+  if (turns.length < nameAfterMessages) return undefined;
+  // Summarize the topic from the most recent user turn, collapsing whitespace
+  // and capping length to a single readable label.
+  return short(turns[turns.length - 1].text).slice(0, namePrefix).trim() || undefined;
+}
 export function filePreviewTitle({ path, startLine, endLine, totalLines, truncated }: FilePreview) {
   const range = totalLines ? `lines ${startLine}–${endLine} of ${totalLines}${truncated ? " (partial)" : ""}` : "empty file";
   return `Local file · ${path} · ${range}`;

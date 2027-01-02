@@ -1,0 +1,191 @@
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+#header {
+    height: 1;
+    padding: 0 1;
+    background: $surface;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#workspace, #decision {
+    height: 1fr;
+    min-height: 1;
+}
+
+#history {
+    height: 1fr;
+    min-height: 1;
+    padding: 0 2;
+    scrollbar-size-vertical: 1;
+}
+
+#history.empty { align: center middle; }
+.short #history.empty { align: center top; }
+#welcome {
+    width: 30;
+    max-width: 100%;
+    height: auto;
+    align-horizontal: center;
+}
+#mark {
+    width: 100%;
+    text-align: center;
+    margin-bottom: 1;
+}
+#branches { width: 26; max-width: 100%; }
+#branches Button {
+    width: 100%;
+    height: 2;
+    content-align: left middle;
+}
+.wide-mark #welcome {
+    layout: horizontal;
+    align: center middle;
+    width: 58;
+}
+.wide-mark #mark {
+    width: 27;
+    margin: 0 2 0 0;
+}
+.narrow #mark, .short #mark { margin-bottom: 0; }
+.narrow #branches Button, .short #branches Button { height: 1; }
+
+.transcript-row {
+    width: 100%;
+    height: auto;
+    margin: 1 0 0 0;
+}
+.row-card {
+    width: 100%;
+    max-width: 112;
+    height: auto;
+    padding: 0 1;
+    border-left: solid $surface-lighten-2;
+}
+.user .row-card { border-left: solid $accent; background: $surface; }
+.assistant .row-card { border-left: solid $foreground 55%; }
+.row-label { text-style: bold; color: $foreground; }
+.user .row-label { color: $accent; }
+.system .row-label { color: $text-muted; }
+.row-text, .tool-detail { height: auto; }
+Answer {
+    height: auto;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+}
+.tool .row-card { background: $surface; }
+.tool-toggle {
+    width: 100%;
+    height: 1;
+    content-align: left middle;
+    text-align: left;
+}
+.tool-detail { padding: 0 1 1 1; color: $foreground 80%; }
+
+#feedback {
+    height: 1;
+    padding: 0 1;
+    color: $foreground 70%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#composer {
+    height: auto;
+    background: $surface;
+}
+#menu, #send {
+    width: 4;
+    min-width: 1;
+    height: 2;
+    color: $accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#prompt {
+    width: 1fr;
+    height: 2;
+    border: none;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+#prompt:focus { background: $surface-lighten-1; }
+#controls {
+    layout: grid;
+    grid-size: 6;
+    grid-columns: 1fr 4fr 1fr 6 1fr 1.5fr;
+    grid-rows: 1;
+    height: auto;
+    background: $surface;
+}
+.narrow #controls {
+    grid-size: 3;
+    grid-columns: 1fr 2fr 1fr;
+}
+#controls Button {
+    width: 100%;
+    height: 1;
+    min-width: 1;
+    content-align: left middle;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#approval-return {
+    height: 1;
+    padding: 0 1;
+    color: $accent;
+    background: $surface;
+}
+#approval-return:focus { text-style: bold; background: $surface-lighten-1; }
+
+Button {
+    background: $surface;
+    min-width: 1;
+    padding: 0 1;
+}
+Button:focus {
+    background: $accent;
+    color: $background;
+    text-style: bold;
+}
+#decision {
+    align: center middle;
+    padding: 0 1;
+}
+Decision {
+    width: 100%;
+    max-width: 76;
+    height: 100%;
+    max-height: 32;
+    padding: 0 1;
+    background: $surface;
+}
+.decision-title {
+    height: auto;
+    max-height: 3;
+    color: $accent;
+    text-style: bold;
+    padding: 1 0 0 0;
+}
+.short .decision-title { padding: 0; }
+.decision-status { height: 1; color: $foreground 70%; text-overflow: ellipsis; text-wrap: nowrap; }
+#feedback.warning, .decision-status.warning { color: $warning; }
+.decision-body {
+    height: 1fr;
+    min-height: 1;
+    scrollbar-size-vertical: 1;
+}
+.decision-body:focus { background: $surface-lighten-1; }
+.compact-body { height: auto; max-height: 6; }
+.decision-detail { height: auto; }
+#choices { height: 1fr; min-height: 2; scrollbar-size-vertical: 1; }
+Decision Button { width: 100%; height: 2; content-align: left middle; }
+.short Decision Button { height: 1; }
+.approval-scope { height: auto; color: $warning; }
+#deny { text-style: bold; }
+#allow:disabled { color: $text-muted; }
