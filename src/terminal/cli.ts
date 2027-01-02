@@ -101,10 +101,10 @@ async function main() {
     "state-dir": { type: "string" }, metrics: { type: "boolean" }, details: { type: "boolean" }, scrollback: { type: "boolean" },
   } });
   if (values.help) {
-    console.log(`Usage: vain [--ui ink|toad] [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
+    console.log(`Usage: vain [--ui toad|ink] [--profile personal|work] [--model KEY] [--state-dir DIR] [--details] [--scrollback] [--metrics]
  Run from the target workspace in an interactive terminal. First run? Start with vain doctor --offline.
  In Vain, use /help for first steps, /status for current state, /history for activity, or /report for sanitized counts.
-       Ink is the default. Toad is experimental and requires a prepared checkout.
+       Toad is the default; --ui ink or --ui toad switches explicitly. Toad is experimental and requires a prepared checkout.
        --details, --scrollback and --metrics are Ink-only.
        --scrollback writes answers to the terminal history for native scrolling.
   vain --version
@@ -125,7 +125,7 @@ async function main() {
     console.log(JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version);
     return;
   }
-  const ui = values.ui ?? "ink";
+  const ui = values.ui ?? "toad";
   if (ui !== "ink" && ui !== "toad") throw new Error("Use --ui ink or toad");
   if (ui === "toad") {
     const unsupported = (["details", "scrollback", "metrics"] as const).filter((flag) => values[flag]);

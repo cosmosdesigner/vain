@@ -96,8 +96,8 @@ undeclared license and any commercial distribution plans.
 
 ```sh
 pnpm run build                                  # build the bridge server and CLI
-node build/terminal/cli.js                      # Ink UI (current default)
-node build/terminal/cli.js --ui toad             # Toad UI
+node build/terminal/cli.js                      # Toad UI (default)
+node build/terminal/cli.js --ui ink              # Ink UI
 ```
 
 To use a specific Python, set `VAIN_TOAD_PYTHON` to an **absolute** path. No dependencies are
