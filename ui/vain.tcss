@@ -68,14 +68,6 @@ Screen {
 }
 .user .row-card { border-left: solid $accent; background: $surface; }
 .assistant .row-card { border-left: solid $foreground 55%; }
-.desktop .user { align-horizontal: right; }
-.desktop .user .row-card {
-    width: 65%;
-    max-width: 76;
-    border-left: none;
-    border-right: solid $accent;
-}
-.desktop .user .row-label { text-align: right; }
 .row-label { text-style: bold; color: $foreground; }
 .user .row-label { color: $accent; }
 .system .row-label { color: $text-muted; }
