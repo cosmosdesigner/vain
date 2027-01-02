@@ -49,12 +49,26 @@ function answerText(text: string) {
   return marker + tail(low);
 }
 
+// Mirror the Ink transcript's rowDetail diff block for code edits: a `@@ line`
+// header, U+2212 (−) for removed lines and ASCII + for added lines.
+export function diffPreview(value: unknown, tool: string | undefined): string[] {
+  if (tool !== "patch" && tool !== "write") return [];
+  if (!value || typeof value !== "object") return [];
+  const diff = (value as { diff?: unknown }).diff as { before?: unknown; after?: unknown; startLine?: unknown } | undefined;
+  if (!diff || typeof diff.before !== "string" || typeof diff.after !== "string") return [];
+  if (!diff.before.trim() && !diff.after.trim()) return [];
+  const mark = (text: string, marker: string) => text.replace(/\r?\n$/u, "").split(/\r?\n/u).map(line => `${marker} ${line}`);
+  return [`@@ line ${typeof diff.startLine === "number" ? diff.startLine : "?"} @@`, ...mark(diff.before, "−"), ...mark(diff.after, "+")];
+}
+
 function toolDetail(row: Row) {
   const title = [row.tool, row.operationTarget].filter(Boolean).join(" · ");
   const lines = title ? [display(title, 400)] : [];
   if (row.elapsed !== undefined) lines.push(`${Math.round(row.elapsed)} ms`);
-  // Only allowlisted built-in result fields, not raw arguments, diffs, file
-  // content, journal references, or full tool payloads.
+  // Only allowlisted built-in result fields, not raw arguments, file content,
+  // journal references, or full tool payloads. Patch/write results additionally
+  // expose their diff preview; the final detail is scrubbed and truncated by
+  // the display() budget in rowView like every other field.
   if (row.result && row.result.length <= 64 * 1024 && row.tool &&
     ["run", "read", "search", "write", "patch", "mkdir"].includes(row.tool)) {
     try {
@@ -64,6 +78,7 @@ function toolDetail(row: Row) {
           if (typeof value === "string" && value.trim()) lines.push(`${label}: ${display(value.trim(), 400)}`);
         };
         if (result.ok === false) excerpt("Reason", result.message);
+        lines.push(...diffPreview(result, row.tool));
         if (row.tool === "run") {
           if (Number.isSafeInteger(result.exitCode)) lines.push(`Exit code: ${result.exitCode}`);
           excerpt("stdout", result.stdout);
