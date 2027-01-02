@@ -88,6 +88,7 @@ function rowView(row: Row) {
     text: row.kind === "vain" ? answerText(row.text) :
       display(row.kind === "tool" ? row.resultLabel ?? row.phase ?? "pending" : row.text, 4096),
     ...(detail && { detail: display(detail, 1800) }), ...(status && { status }),
+    ...(row.kind === "tool" && row.tool && { tool: display(row.tool, 64) }),
   };
 }
 

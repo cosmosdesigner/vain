@@ -80,13 +80,91 @@ if __name__ == "__main__" and len(sys.argv) == 5:
 
 
 from bridge import permission_options
-from main import Answer, Button, Decision, Prompt, TranscriptRow, Vain, plain
+from main import Answer, Button, Decision, Prompt, TranscriptRow, Vain, group_tools, plain
 
 
 async def until(check):
     async with asyncio.timeout(10):
         while not check():
             await asyncio.sleep(0.01)
+
+
+def tool_row(id, detail, status="", text="completed", tool=""):
+    row = {"id": id, "kind": "tool", "text": text, "detail": detail}
+    if status:
+        row["status"] = status
+    if tool:
+        row["tool"] = tool
+    return row
+
+
+class GroupToolsTest(unittest.TestCase):
+    def test_collapses_run_of_same_tool(self):
+        rows = [
+            tool_row("t1", "read · a.py\nLines 1–2 of 3", "ok"),
+            tool_row("t2", "read · b.py\nLines 1–4 of 9", "ok"),
+            tool_row("t3", "read · c.py\nLines 1–1 of 2", "failed"),
+        ]
+        grouped = group_tools(rows)
+        self.assertEqual(len(grouped), 1)
+        merged = grouped[0]
+        self.assertEqual(merged["id"], "t1")
+        self.assertEqual(merged["kind"], "tool")
+        self.assertEqual(merged["tool"], "read")
+        self.assertEqual(merged["count"], 3)
+        self.assertEqual(merged["text"], "completed")
+        self.assertEqual(merged["status"], "failed")
+        self.assertEqual(merged["detail"],
+                         "read · a.py\nLines 1–2 of 3\n\nread · b.py\nLines 1–4 of 9\n\nread · c.py\nLines 1–1 of 2")
+
+    def test_user_row_splits_runs_and_non_tool_rows_pass_through(self):
+        rows = [
+            {"id": "u0", "kind": "user", "text": "Primeiro pedido"},
+            tool_row("t1", "read · a.py", "ok"),
+            tool_row("t2", "read · b.py", "ok"),
+            {"id": "u1", "kind": "user", "text": "Pergunta"},
+            tool_row("t3", "read · c.py", "ok"),
+            tool_row("t4", "read · d.py", "ok"),
+            {"id": "a1", "kind": "assistant", "text": "Resposta"},
+            {"id": "s1", "kind": "system", "text": "estado"},
+        ]
+        grouped = group_tools(rows)
+        self.assertEqual([row["id"] for row in grouped], ["u0", "t1", "u1", "t3", "a1", "s1"])
+        self.assertEqual(grouped[0], rows[0])
+        self.assertEqual(grouped[1]["id"], "t1")
+        self.assertEqual(grouped[1]["count"], 2)
+        self.assertEqual(grouped[1]["detail"], "read · a.py\n\nread · b.py")
+        self.assertEqual(grouped[3]["id"], "t3")
+        self.assertEqual(grouped[3]["count"], 2)
+        self.assertEqual(grouped[2], rows[3])
+        self.assertEqual(grouped[4], rows[6])
+        self.assertEqual(grouped[5], rows[7])
+
+    def test_single_tool_row_and_unnamed_rows_pass_through(self):
+        single = [tool_row("t1", "read · a.py", "ok")]
+        self.assertEqual(group_tools(single), single)
+        unnamed = [{"id": "t1", "kind": "tool", "text": "pending"}]
+        self.assertEqual(group_tools(unnamed), unnamed)
+
+    def test_adjacent_different_tools_and_field_preference(self):
+        rows = [
+            tool_row("t1", "run · ls", "ok", tool="run"),
+            tool_row("t2", "write · c.py", "ok"),
+            # Explicit field wins over an unresolvable detail title.
+            tool_row("t3", "outcome unknown", "ok", tool="read"),
+            tool_row("t4", "read · b.py", "ok"),
+        ]
+        grouped = group_tools(rows)
+        self.assertEqual([row["id"] for row in grouped], ["t1", "t2", "t3"])
+        self.assertNotIn("count", grouped[0])
+        self.assertNotIn("count", grouped[1])
+        self.assertEqual(grouped[2]["count"], 2)
+        self.assertEqual(grouped[2]["tool"], "read")
+        self.assertEqual(grouped[2]["detail"], "outcome unknown\n\nread · b.py")
+
+    def test_joined_detail_is_capped(self):
+        rows = [tool_row(f"t{i}", f"read · f{i}.py\n" + "x" * 4000, "ok") for i in range(3)]
+        self.assertEqual(len(group_tools(rows)[0]["detail"]), 8000)
 
 
 class UITest(unittest.IsolatedAsyncioTestCase):

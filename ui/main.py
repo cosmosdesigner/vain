@@ -54,6 +54,52 @@ def label(text):
     return Content(line(text))
 
 
+def tool_name(row):
+    """Resolve a row's tool name: explicit field first, then the detail title."""
+    name = line(row.get("tool"))
+    if name:
+        return name
+    return line(plain(row.get("detail")).partition("\n")[0]).partition(" · ")[0]
+
+
+def group_tools(rows):
+    """Collapse each run of consecutive same-tool rows into one synthetic row."""
+    grouped, run = [], []
+
+    def flush():
+        if not run:
+            return
+        first = run[0]
+        if len(run) > 1:
+            detail = "\n\n".join(filter(None, (plain(row.get("detail")) for row in run)))[:8000]
+            merged = dict(first, tool=tool_name(first), count=len(run), detail=detail)
+            status = line(run[-1].get("status"))
+            if status:
+                merged["status"] = status
+            else:
+                merged.pop("status", None)
+            grouped.append(merged)
+        else:
+            grouped.append(first)
+        run.clear()
+
+    name = ""
+    for row in rows:
+        tool = tool_name(row) if row.get("kind") == "tool" else ""
+        if tool and (not run or tool == name):
+            run.append(row)
+            name = tool
+        else:
+            flush()
+            if tool:
+                run.append(row)
+                name = tool
+            else:
+                grouped.append(row)
+    flush()
+    return grouped
+
+
 def mark(full):
     parts = []
     if full:
@@ -126,10 +172,14 @@ class TranscriptRow(VerticalGroup):
 
     def tool_label(self):
         row = self.row
-        title = line(row.get("text")) or "Operação"
         status = line(row.get("status"))
         detail = plain(row.get("detail"))
         edge = "▾" if self.expanded and detail else "▸" if detail else "·"
+        count = row.get("count")
+        if isinstance(count, int) and count > 1:
+            parts = dict.fromkeys(filter(None, (tool_name(row), f"{count} operações", status)))
+            return label(f"{edge}  Ferramenta · " + " · ".join(parts))
+        title = line(row.get("text")) or "Operação"
         operation = line(detail.partition("\n")[0]).partition(" · ")[0]
         parts = dict.fromkeys(filter(None, (operation, title, status)))
         return label(f"{edge}  Ferramenta · " + " · ".join(parts))
@@ -483,6 +533,7 @@ class Vain(App):
             return
         rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)
                 and r.get("kind") in ("user", "assistant", "tool", "system")]
+        rows = group_tools(rows)
         history = self.query_one("#history", VerticalScroll)
         follow = switched or history.scroll_y >= history.max_scroll_y - 1
         prefix = 0
