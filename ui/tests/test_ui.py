@@ -80,7 +80,7 @@ if __name__ == "__main__" and len(sys.argv) == 5:
 
 
 from bridge import permission_options
-from main import Answer, Decision, Prompt, TranscriptRow, Vain, plain
+from main import Answer, Button, Decision, Prompt, TranscriptRow, Vain, plain
 
 
 async def until(check):
@@ -174,6 +174,20 @@ class UITest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("ctrl+q")
             await until(lambda: app.closing)
         self.assertIsNotNone(app.bridge.process.returncode)
+
+    async def test_busy_send_button_renders_single_cell_label(self):
+        # Regression: Textual's default Button line-pad (1) plus our width-4
+        # buttons left 0 content cells for the busy "×" label, crashing rich
+        # (chop_cells with a zero step) in the wrap path. vain.tcss now keeps
+        # #menu/#send on the nowrap path, so rendering the busy state is safe.
+        app = Vain([sys.executable, str(Path(__file__).resolve()), str(UI), str(UI), "", ""])
+        async with app.run_test(size=(110, 30)) as pilot:
+            await until(lambda: app.ready and app.query_one("#send", Button).label.plain == "↑")
+            app.turn = True  # busy is a computed property, not a reactive
+            app.sync_status()
+            await pilot.pause()  # full render; crashed here before the CSS fix
+            self.assertEqual(app.query_one("#send", Button).label.plain, "×")
+            self.assertIsNone(app._exception)
 
     def test_untrusted_option_vocabulary_and_plain_text(self):
         self.assertIsNone(permission_options({"options": [

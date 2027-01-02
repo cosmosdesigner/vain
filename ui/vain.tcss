@@ -110,6 +110,8 @@ Answer {
     min-width: 1;
     height: 2;
     color: $accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 #prompt {
     width: 1fr;
